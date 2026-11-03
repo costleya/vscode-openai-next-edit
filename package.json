@@ -4,9 +4,11 @@
   "scripts": {
     "lint": "vp lint --deny-warnings",
     "format": "vp fmt",
-    "format:check": "vp fmt --check"
+    "format:check": "vp fmt --check",
+    "check": "konsistent validate && konsistent check"
   },
   "devDependencies": {
+    "konsistent": "1.0.0-beta.13",
     "vite-plus": "1.3.0"
   },
   "engines": {
