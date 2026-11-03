@@ -5,9 +5,12 @@
     "lint": "vp lint --deny-warnings",
     "format": "vp fmt",
     "format:check": "vp fmt --check",
-    "check": "konsistent validate && konsistent check"
+    "check": "konsistent validate && konsistent check",
+    "prepare": "husky"
   },
   "devDependencies": {
+    "@vitest/coverage-v8": "5.0.5",
+    "husky": "9.1.7",
     "konsistent": "1.0.0-beta.13",
     "vite-plus": "1.3.0"
   },

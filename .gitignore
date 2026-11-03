@@ -3,3 +3,5 @@
 /.serena/
 # END s-obvious-dev-plugins serena
 node_modules/
+
+/coverage/

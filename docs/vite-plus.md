@@ -36,3 +36,15 @@ vitest-daemon stop extension
 
 Edits trigger reruns. Participating agents use `vitest-daemon snapshot extension`
 to check results and `vitest-daemon output extension` to inspect logs.
+
+## Coverage and commit hooks
+
+Run `vp install --frozen-lockfile` in a clean checkout to install dependencies
+and Husky's Git hooks. If lifecycle scripts were skipped, run `vp run prepare`.
+Confirm `git config --get core.hooksPath` prints `.husky/_`.
+
+The pre-commit hook runs `vp test run --coverage`, requiring 100% line and
+branch coverage for each production JavaScript or TypeScript file under `src/`,
+including files not imported by tests. Declaration and test files are excluded.
+The command requires tests; the repository currently has no production source
+or tests. CI coverage enforcement must be added when CI is configured.
