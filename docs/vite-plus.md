@@ -17,3 +17,22 @@ with any manifest changes. Use `vp fmt` to apply formatting.
 
 Build configuration can be added when the extension source and runtime
 requirements are defined.
+
+## Tests
+
+Run `vp test` for a finite test run and `vp test watch` for interactive watch
+mode. Tests run in Node.js by default; mock the `vscode` module when testing
+code that imports the VS Code API outside an extension host.
+
+For agent work, use the s-obvious-dev-plugins shared watch workflow from the
+repository root. The coordinating agent starts one named daemon per worktree,
+shares its name with the other agents, and stops it after the final snapshot.
+
+```sh
+vitest-daemon start extension
+vitest-daemon snapshot extension
+vitest-daemon stop extension
+```
+
+Edits trigger reruns. Participating agents use `vitest-daemon snapshot extension`
+to check results and `vitest-daemon output extension` to inspect logs.
