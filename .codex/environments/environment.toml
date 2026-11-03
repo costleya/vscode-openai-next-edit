@@ -1,0 +1,7 @@
+version = 1
+name = "vscode-openai-next-edit"
+
+[setup]
+script = '''
+cd "$CODEX_WORKTREE_PATH" && pnpm install --frozen-lockfile
+'''
