@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { ANTICIPATION_CONFIGURATION } from "../../src/anticipation";
 import {
   apiKeyConfiguration,
   createCredentialProvider,
@@ -381,9 +382,17 @@ describe("VS Code credential adapter", () => {
   });
 
   it("registers the machine-scoped API key configuration in the extension manifest", () => {
-    const manifest = JSON.parse(readFileSync("package.json", "utf8"));
-    expect(manifest.contributes.configuration).toEqual(apiKeyConfiguration);
-    expect(manifest.contributes.configuration.properties["openaiNextEdit.apiKey"]).toMatchObject({
+    const manifest = JSON.parse(readFileSync("package.json", "utf8")) as {
+      contributes: { configuration: { properties: Record<string, unknown> } };
+    };
+    const properties = manifest.contributes.configuration.properties;
+    expect(properties["openaiNextEdit.apiKey"]).toEqual(
+      apiKeyConfiguration.properties["openaiNextEdit.apiKey"],
+    );
+    expect(properties["openaiNextEdit.anticipation"]).toEqual(
+      ANTICIPATION_CONFIGURATION["openaiNextEdit.anticipation"],
+    );
+    expect(properties["openaiNextEdit.apiKey"]).toMatchObject({
       type: "string",
       scope: "machine",
     });

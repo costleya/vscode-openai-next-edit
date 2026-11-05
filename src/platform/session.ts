@@ -1,0 +1,2027 @@
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import type * as VSCode from "vscode";
+import { createAcceptanceController, ACCEPTANCE_COMMANDS, ACCEPTANCE_CONTEXT } from "../acceptance";
+import { createAnticipationCoordinator } from "../anticipation";
+import { collectContext, DEFERRED_DOCUMENT, isAllowed, type OutboundContext } from "../context";
+import { getGitContextState } from "../context/git";
+import {
+  createSuggestionControls,
+  createVSCodeControlsHost,
+  type VSCodeControlsOptions,
+} from "../controls";
+import { requestCompletionResult } from "../completion";
+import { createVSCodeCredentialProvider } from "../credentials";
+import {
+  createDiagnostics,
+  DIAGNOSTIC_DOCUMENT_SCHEME,
+  isDiagnosticDocument,
+  type DiagnosticScope,
+  type DiagnosticReason,
+} from "../diagnostics";
+import { generateNextEdit } from "../edits";
+import {
+  HistoryTracker,
+  type HistoryRecord,
+  type HistoryEvent,
+  type HistoryReceipt,
+} from "../history";
+import {
+  createForegroundCoordinator,
+  isForegroundEligible,
+  isSameForegroundSnapshot,
+  type ForegroundEdit,
+  type ForegroundSnapshot,
+  type TriggerKind,
+} from "../lifecycle";
+import { registerInlinePresentation } from "../presentation/inline";
+import { createVSCodeEditPreview } from "../presentation/edits";
+import { createModelProvider, type ProviderOutcome } from "../provider";
+import { reuseCompletion, type CompletedInsertion } from "../reuse";
+import { chooseIntent } from "../routing";
+import type {
+  EditorSnapshot,
+  ExtensionSession,
+  SessionDependencies,
+  SessionObservation,
+  SuggestionResult,
+} from "../shared/contracts";
+
+function providerReason(status: Exclude<ProviderOutcome["status"], "completed">): DiagnosticReason {
+  switch (status) {
+    case "authentication":
+      return "authentication-error";
+    case "rate_limited":
+      return "rate-limit";
+    case "timeout":
+      return "timeout";
+    case "cancelled":
+      return "cancelled";
+    case "refused":
+      return "refusal";
+    case "malformed":
+    case "incomplete":
+      return "invalid-response";
+    case "busy":
+    case "api_error":
+    case "transport_error":
+      return "transport-error";
+  }
+}
+
+export function createSession(
+  v: typeof VSCode,
+  context: Pick<VSCode.ExtensionContext, "subscriptions" | "workspaceState">,
+  dependencies: SessionDependencies,
+): ExtensionSession {
+  const subscriptions: VSCode.Disposable[] = [];
+  let history: HistoryTracker;
+  const editorIds = new WeakMap<VSCode.TextEditor, number>();
+  const observedDocuments = new WeakMap<VSCode.TextDocument, { version: number; text: string }>();
+  let nextEditor = 0,
+    invalidationEpoch = 0,
+    revision = 0,
+    credentialRevision = 0,
+    disposed = false;
+  const recentKey = "openaiNextEdit.recentFiles";
+  const storedRecent = context.workspaceState.get<unknown>(recentKey);
+  let recent: string[] = Array.isArray(storedRecent)
+    ? storedRecent
+        .slice(0, 50)
+        .filter((item): item is string => typeof item === "string" && item.length <= 8192)
+    : [];
+  type ScopeMetadata = { kind: SessionObservation["scopeKind"]; relatedRequestId?: number };
+  const scopeMetadata = new WeakMap<DiagnosticScope, ScopeMetadata>();
+  const diagnostics = createDiagnostics({
+    observe: (event, emittingScope) => {
+      const metadata = scopeMetadata.get(emittingScope);
+      if (!metadata || !dependencies.observeDiagnostic) return;
+      try {
+        const result = dependencies.observeDiagnostic(
+          Object.freeze({
+            ...event,
+            scopeKind: metadata.kind,
+            ...(metadata.relatedRequestId === undefined
+              ? {}
+              : { relatedRequestId: metadata.relatedRequestId }),
+          }),
+        );
+        if (result) void Promise.resolve(result).catch(() => {});
+      } catch {
+        /* Observers cannot affect session behavior. */
+      }
+    },
+  });
+  function beginScope(kind: ScopeMetadata["kind"]): DiagnosticScope {
+    const result = diagnostics.begin();
+    scopeMetadata.set(result, { kind });
+    return result;
+  }
+  const invalidatedScopes = new WeakSet<DiagnosticScope>();
+  function recordInvalidation(target: DiagnosticScope | undefined, reason: "cancelled" | "stale") {
+    if (!target || invalidatedScopes.has(target)) return;
+    invalidatedScopes.add(target);
+    target.record("invalidation", { reason });
+  }
+  let scope: DiagnosticScope | undefined;
+  let pendingTrigger:
+    | { snapshot: EditorSnapshot; scope: DiagnosticScope; promise: Promise<void> }
+    | undefined;
+  let previewScope: DiagnosticScope | undefined;
+  let publicationScope: DiagnosticScope | undefined;
+  const attemptScopes = new WeakMap<ForegroundSnapshot, DiagnosticScope>();
+  const continuationAttempts = new WeakSet<ForegroundSnapshot>();
+  let previewContinuation = false;
+  let remainderContinuation = false;
+  let publicationContinuation = false;
+  let publicationRemainder = false;
+  const diagnosticChanges = new v.EventEmitter<VSCode.Uri>();
+  const diagnosticUri = v.Uri.parse(`${DIAGNOSTIC_DOCUMENT_SCHEME}:/suggestions.jsonl`);
+  subscriptions.push(
+    diagnosticChanges,
+    v.workspace.registerTextDocumentContentProvider(DIAGNOSTIC_DOCUMENT_SCHEME, {
+      onDidChange: diagnosticChanges.event,
+      provideTextDocumentContent: () => diagnostics.render(),
+    }),
+    v.commands.registerCommand("openaiNextEdit.showDiagnostics", async () => {
+      diagnosticChanges.fire(diagnosticUri);
+      await v.window.showTextDocument(await v.workspace.openTextDocument(diagnosticUri));
+    }),
+  );
+  let current: CompletedInsertion | undefined;
+  let nativeItem: object | undefined;
+  let presentationGeneration = 0;
+  let displayedGeneration: number | undefined;
+  const nativeItems = new WeakMap<object, number>();
+  let nativeCandidate: CompletedInsertion | undefined;
+  let nativeToken: string | undefined;
+  let acknowledgingNative = false;
+  let acceptingCommand = false;
+  let suppressAcceptanceSpeculation = false;
+  let preserveSpeculation = false;
+  let commandCandidate: CompletedInsertion | undefined;
+  type ClosedStamp = {
+    uri: string;
+    path: string;
+    dev: bigint;
+    ino: bigint;
+    size: bigint;
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+  };
+  const contextStamps = new WeakMap<OutboundContext, readonly ClosedStamp[]>();
+  const attemptStamps = new WeakMap<ForegroundSnapshot, readonly ClosedStamp[]>();
+  let previewStamps: readonly ClosedStamp[] | undefined;
+  let publicationStamps: readonly ClosedStamp[] | undefined;
+  let commandStamps: readonly ClosedStamp[] | undefined;
+  let commandStampGeneration = 0;
+  let navigationExpected:
+    | { editor: ForegroundSnapshot["editor"]; cursor: number; version: number }
+    | undefined;
+  type NativeEvidence = {
+    before: ForegroundSnapshot;
+    uri: string;
+    edit: ForegroundEdit;
+    token: string;
+    receipt: HistoryReceipt | undefined;
+    tracker: HistoryTracker;
+    selected: boolean;
+    diagnostic: DiagnosticScope | undefined;
+    stamps: readonly ClosedStamp[] | undefined;
+  };
+  let nativeEvidence: NativeEvidence | undefined;
+  type RetiredEvidence = Pick<
+    NativeEvidence,
+    "receipt" | "tracker" | "selected" | "diagnostic" | "stamps" | "uri"
+  >;
+  const nativeReceipts = new Map<string, NativeEvidence | RetiredEvidence>();
+  function retireNative() {
+    const evidence = nativeEvidence;
+    nativeEvidence = undefined;
+    if (!evidence) return;
+    if (!evidence.receipt) {
+      nativeReceipts.delete(evidence.token);
+      return;
+    }
+    nativeReceipts.set(evidence.token, {
+      receipt: evidence.receipt,
+      uri: evidence.uri,
+      tracker: evidence.tracker,
+      selected: evidence.selected,
+      diagnostic: evidence.diagnostic,
+      stamps: evidence.stamps,
+    });
+  }
+  let pendingReuse:
+    | {
+        candidate: CompletedInsertion;
+        changes: ForegroundEdit[];
+        diagnostic: DiagnosticScope | undefined;
+        stamps: readonly ClosedStamp[] | undefined;
+        continuation: boolean;
+      }
+    | undefined;
+  let applying = false,
+    appliedVersion: number | undefined;
+  let pendingApply: CompletedInsertion | undefined;
+  let debounce: ReturnType<typeof setTimeout> | undefined;
+  let automaticIntent: object | undefined;
+  let diagnosticProjection: string | undefined;
+  let documentSelectionPending:
+    | { editor: ForegroundSnapshot["editor"]; version: number; cursor: number }
+    | undefined;
+  let bulkUntil = 0;
+  const config = () => v.workspace.getConfiguration("openaiNextEdit");
+  const numberSetting = (name: string, fallback: number, max: number) => {
+    const value = config().get<unknown>(name, fallback);
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max
+      ? value
+      : fallback;
+  };
+  let historyRecordsLimit = numberSetting("historyRecords", 15, 1000);
+  let historyCharactersLimit = numberSetting("historyCharacters", 12000, 1_000_000);
+  const createHistory = () =>
+    new HistoryTracker({ maxRecords: historyRecordsLimit, maxCharacters: historyCharactersLimit });
+  let historyRevision = 0;
+  history = createHistory();
+  const workspaceFolders = () => v.workspace.workspaceFolders ?? [];
+  const roots = () => workspaceFolders().map((folder) => folder.uri.toString());
+  const exclusions = () => {
+    const value = config().get<unknown>("exclusions", []);
+    return Array.isArray(value) && value.every((x) => typeof x === "string")
+      ? (value as string[])
+      : ["**"];
+  };
+  const approvedPath = (uri: VSCode.Uri): string | undefined => {
+    const folders = workspaceFolders();
+    const patterns = exclusions();
+    if (
+      uri.scheme !== "file" ||
+      !isAllowed(
+        uri.toString(),
+        folders.map((folder) => folder.uri.toString()),
+        patterns,
+        "existing",
+      )
+    )
+      return undefined;
+    try {
+      const actual = realpathSync(uri.fsPath);
+      const actualRoots = folders.map((folder) =>
+        pathToFileURL(realpathSync(folder.uri.fsPath)).toString(),
+      );
+      return isAllowed(pathToFileURL(actual).toString(), actualRoots, patterns, "existing")
+        ? actual
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const allowed = (uri: VSCode.Uri) => approvedPath(uri) !== undefined;
+  function approvedUriPath(value: string): string | undefined {
+    try {
+      return approvedPath(v.Uri.parse(value));
+    } catch {
+      return undefined;
+    }
+  }
+  const matchesApprovedPath = (value: string, approved: string | undefined) =>
+    approved !== undefined && approvedUriPath(value) === approved;
+
+  async function gitEligible(value: string): Promise<string | undefined> {
+    try {
+      const uri = v.Uri.parse(value);
+      const actual = approvedPath(uri);
+      if (!actual) return undefined;
+      const actualUri = pathToFileURL(actual).toString();
+      const actualRoots = workspaceFolders().map((folder) =>
+        pathToFileURL(realpathSync(folder.uri.fsPath)).toString(),
+      );
+      const patterns = exclusions();
+      const lexicalSensitive = !isAllowed(value, roots(), patterns, "unavailable");
+      const canonicalSensitive = !isAllowed(actualUri, actualRoots, patterns, "unavailable");
+      const lexicalState = await getGitContextState(
+        value,
+        lexicalSensitive || (value === actualUri && canonicalSensitive),
+      );
+      const canonicalState =
+        value === actualUri
+          ? lexicalState
+          : await getGitContextState(actualUri, canonicalSensitive);
+      return approvedPath(uri) === actual &&
+        isAllowed(value, roots(), exclusions(), lexicalState) &&
+        isAllowed(actualUri, actualRoots, exclusions(), canonicalState)
+        ? actual
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  type PathChecks = Map<string, Promise<string | undefined>>;
+  function checkPathCached(value: string, checks: PathChecks): Promise<string | undefined> {
+    let pending = checks.get(value);
+    if (!pending) {
+      pending = gitEligible(value);
+      checks.set(value, pending);
+    }
+    return pending;
+  }
+  async function checkPaths(
+    values: readonly string[],
+    current: () => boolean,
+    checks: PathChecks,
+  ): Promise<(string | undefined)[]> {
+    const results: (string | undefined)[] = [];
+    for (let index = 0; index < values.length; index += 8) {
+      if (!current()) break;
+      results.push(
+        ...(await Promise.all(
+          values.slice(index, index + 8).map((value) => checkPathCached(value, checks)),
+        )),
+      );
+    }
+    return results;
+  }
+  let recentRevision = 0;
+  let recentWrites = Promise.resolve();
+  function saveRecent(
+    value: string[],
+    current: () => boolean = () => true,
+    checks = new Map<string, Promise<string | undefined>>(),
+  ) {
+    recent = [...new Set(value)].filter((item) => approvedUriPath(item) !== undefined).slice(0, 50);
+    const revision = ++recentRevision;
+    const candidates = [...recent];
+    const valid = () => !disposed && revision === recentRevision && current();
+    void checkPaths(candidates, valid, checks).then((approved) => {
+      if (!valid()) return;
+      const safe = candidates.filter((value, index) => matchesApprovedPath(value, approved[index]));
+      recentWrites = recentWrites
+        .then(async () => {
+          if (!valid()) return;
+          await context.workspaceState.update(recentKey, safe);
+        })
+        .catch(() => {});
+    });
+  }
+  function remember(uri: VSCode.Uri) {
+    if (!allowed(uri)) return;
+    const id = uri.toString();
+    saveRecent([id, ...recent.filter((item) => item !== id)]);
+  }
+  function loadRecent(value: string, stamps: ClosedStamp[], expectedPath: string | undefined) {
+    try {
+      const uri = v.Uri.parse(value);
+      const path = approvedPath(uri);
+      if (
+        !path ||
+        path !== expectedPath ||
+        typeof constants.O_NONBLOCK !== "number" ||
+        typeof constants.O_NOFOLLOW !== "number"
+      )
+        return undefined;
+      const preOpen = statSync(path, { bigint: true });
+      if (!preOpen.isFile() || preOpen.size > 1_000_000n) return undefined;
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const before = fstatSync(fd, { bigint: true });
+        if (
+          !before.isFile() ||
+          before.size > 1_000_000n ||
+          before.dev !== preOpen.dev ||
+          before.ino !== preOpen.ino ||
+          before.size !== preOpen.size ||
+          before.mtimeNs !== preOpen.mtimeNs ||
+          before.ctimeNs !== preOpen.ctimeNs
+        )
+          return undefined;
+        const verified = statSync(path, { bigint: true });
+        if (
+          verified.dev !== before.dev ||
+          verified.ino !== before.ino ||
+          approvedPath(uri) !== path
+        )
+          return undefined;
+        const bytes = Buffer.alloc(Number(before.size) + 1);
+        let read = 0;
+        while (read < bytes.length) {
+          const count = readSync(fd, bytes, read, bytes.length - read, null);
+          if (!count) break;
+          read += count;
+        }
+        const after = fstatSync(fd, { bigint: true });
+        const current = statSync(path, { bigint: true });
+        if (
+          BigInt(read) !== before.size ||
+          after.size !== before.size ||
+          after.mtimeNs !== before.mtimeNs ||
+          after.ctimeNs !== before.ctimeNs ||
+          current.dev !== before.dev ||
+          current.ino !== before.ino ||
+          approvedPath(uri) !== path
+        )
+          return undefined;
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, read));
+        if (text.includes("\0")) return undefined;
+        stamps.push({
+          uri: value,
+          path,
+          dev: before.dev,
+          ino: before.ino,
+          size: before.size,
+          mtimeNs: before.mtimeNs,
+          ctimeNs: before.ctimeNs,
+        });
+        return { uri: value, text, languageId: "plaintext" };
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  function pruneNativeReceipts() {
+    for (const [token, evidence] of nativeReceipts) {
+      try {
+        if (!allowed(v.Uri.parse(evidence.uri))) nativeReceipts.delete(token);
+      } catch {
+        nativeReceipts.delete(token);
+      }
+    }
+  }
+  function revalidateContextPolicy() {
+    historyRevision++;
+    const candidates = new Set(history.getRecords().map((record) => record.fileId));
+    for (const document of v.workspace.textDocuments) {
+      if (isDiagnosticDocument(document.uri.scheme)) continue;
+      const id = document.uri.toString();
+      if (!allowed(document.uri)) {
+        observedDocuments.delete(document);
+        candidates.add(id);
+      } else if (!observedDocuments.has(document)) {
+        const text = document.getText();
+        observedDocuments.set(document, { version: document.version, text });
+        history.open(id, text);
+      }
+    }
+    for (const id of candidates) {
+      try {
+        if (!allowed(v.Uri.parse(id))) history.purge(id);
+      } catch {
+        history.purge(id);
+      }
+    }
+    pruneNativeReceipts();
+    saveRecent(recent);
+  }
+  function freshClosed(stamps: readonly ClosedStamp[] | undefined): boolean {
+    return (
+      !stamps ||
+      stamps.every((stamp) => {
+        try {
+          const uri = v.Uri.parse(stamp.uri);
+          if (approvedPath(uri) !== stamp.path) return false;
+          const current = statSync(stamp.path, { bigint: true });
+          return (
+            current.isFile() &&
+            current.dev === stamp.dev &&
+            current.ino === stamp.ino &&
+            current.size === stamp.size &&
+            current.mtimeNs === stamp.mtimeNs &&
+            current.ctimeNs === stamp.ctimeNs
+          );
+        } catch {
+          return false;
+        }
+      })
+    );
+  }
+  const credentials = createVSCodeCredentialProvider(v.workspace, process.env, () => {
+    credentialRevision++;
+    acceptance?.invalidate();
+  });
+  const status = v.window.createStatusBarItem(v.StatusBarAlignment.Right);
+  const logs = v.window.createOutputChannel("OpenAI Next Edit");
+  subscriptions.push(status, logs);
+  function snapshot(): EditorSnapshot | undefined {
+    const editor = v.window.activeTextEditor;
+    if (!editor || isDiagnosticDocument(editor.document.uri.scheme)) return undefined;
+    let id = editorIds.get(editor);
+    if (!id) {
+      id = ++nextEditor;
+      editorIds.set(editor, id);
+    }
+    const document = editor.document,
+      selection = editor.selection,
+      text = document.getText();
+    return Object.freeze({
+      workspace: v.workspace.getWorkspaceFolder(document.uri)?.uri.toString(),
+      uri: document.uri.toString(),
+      editor: id,
+      version: document.version,
+      text,
+      languageId: document.languageId,
+      cursor: document.offsetAt(selection.active),
+      selection: Object.freeze({
+        start: document.offsetAt(selection.start),
+        end: document.offsetAt(selection.end),
+      }),
+      configurationRevision: revision,
+      credentialRevision,
+      enabled: config().get("enabled", true) && !!credentials.acquire(),
+      focused: v.window.state.focused,
+      snoozed: (context.workspaceState.get<number>("openaiNextEdit.snoozeUntil") ?? 0) > Date.now(),
+      excluded: !allowed(document.uri),
+      readOnly: v.workspace.fs.isWritableFileSystem(document.uri.scheme) !== true,
+      supported: document.uri.scheme === "file",
+      multilineSelection:
+        editor.selections.length !== 1 || selection.start.line !== selection.end.line,
+      snippetActive: false,
+      tooLarge: text.length > 1_000_000,
+      recentBulkEdit: Date.now() < bulkUntil,
+    });
+  }
+  for (const document of v.workspace.textDocuments) {
+    if (!isDiagnosticDocument(document.uri.scheme) && allowed(document.uri)) {
+      const text = document.getText();
+      observedDocuments.set(document, { version: document.version, text });
+      history.open(document.uri.toString(), text);
+    }
+  }
+  let transport = createModelProvider({
+    getApiKey: () => credentials.acquire()?.apiKey,
+    timeoutMs: numberSetting("requestTimeoutMs", 30000, 2_147_483_647) || 30000,
+  });
+  const providerFor = (diagnostic?: DiagnosticScope): Pick<typeof transport, "request"> => ({
+    request: async (request, signal) => {
+      const credential = credentials.acquire();
+      if (!credential) return { status: "authentication" };
+      const result = await transport.request(request, signal, (observation) => {
+        if (observation.dispatchAttempts > 0) {
+          const recorded =
+            observation.dispatchedAtMs !== undefined &&
+            diagnostic?.recordAt("request-start", observation.dispatchedAtMs, {
+              requestCount: observation.dispatchAttempts,
+            });
+          if (!recorded)
+            diagnostic?.record("validation", { requestCount: observation.dispatchAttempts });
+          if (observation.status === "completed") {
+            diagnostic?.record("response-usable", observation.usage);
+          } else if (observation.usage) {
+            diagnostic?.record("validation", {
+              reason: providerReason(observation.status),
+              ...observation.usage,
+            });
+          }
+        }
+      });
+      if (result.status === "authentication")
+        credentials.reportAuthenticationFailure(credential.revision);
+      return result;
+    },
+  });
+  const contextChecks = new WeakMap<OutboundContext, PathChecks>();
+  const snapshotChecks = new WeakMap<ForegroundSnapshot, PathChecks>();
+  const historyRevisions = new WeakMap<readonly HistoryRecord[], number>();
+  async function boundedHistory(checks: PathChecks = new Map()): Promise<readonly HistoryRecord[]> {
+    const capturedRevision = historyRevision;
+    const count = numberSetting("historyRecords", 15, 1000);
+    const budget = numberSetting("historyCharacters", 12000, 1_000_000);
+    const candidates = history.getRecords();
+    const files = [...new Set(candidates.map((record) => record.fileId))];
+    const eligibility = await checkPaths(files, () => historyRevision === capturedRevision, checks);
+    const approved = new Set(
+      files.filter((file, index) => matchesApprovedPath(file, eligibility[index])),
+    );
+    const records = candidates.filter((record) => approved.has(record.fileId));
+    let remaining = budget;
+    const selected: HistoryRecord[] = [];
+    for (const record of records.slice(-count).reverse()) {
+      const size = record.changes.reduce(
+        (sum, change) => sum + change.removedText.length + change.insertedText.length,
+        0,
+      );
+      if (size > remaining) break;
+      remaining -= size;
+      selected.unshift(record);
+    }
+    const result = count === 0 ? [] : selected;
+    historyRevisions.set(result, capturedRevision);
+    return result;
+  }
+  let acceptance: ReturnType<typeof createAcceptanceController>;
+  let foregroundRequests = 0;
+  let speculativeOrigin:
+    | { key: string; scope: DiagnosticScope; state: { continuation: boolean } }
+    | undefined;
+  let takingSpeculation = false;
+  let abortedSpeculation: DiagnosticScope | undefined;
+  type Prepared = {
+    context: OutboundContext;
+    records: readonly HistoryRecord[];
+    route: "continuation" | "next-edit";
+  };
+  let collectionRevision = 0;
+  async function collect(
+    s: ForegroundSnapshot,
+    signal?: AbortSignal,
+    origin: ForegroundSnapshot = s,
+  ): Promise<OutboundContext | undefined> {
+    const collection = ++collectionRevision;
+    const epoch = invalidationEpoch;
+    const isCurrent = () => {
+      const live = snapshot();
+      return (
+        !disposed &&
+        !signal?.aborted &&
+        collection === collectionRevision &&
+        epoch === invalidationEpoch &&
+        isSameForegroundSnapshot(origin, live)
+      );
+    };
+    const stamps: ClosedStamp[] = [];
+    const checks: PathChecks = new Map();
+    const approvedPaths = new Map<string, string>();
+    let attempts = 0;
+    const result = await collectContext(
+      {
+        getActive: () => ({
+          uri: s.uri,
+          text: s.text,
+          languageId: s.languageId,
+          cursor: s.cursor,
+          selection: s.selection,
+        }),
+        getOpenDocuments: () =>
+          v.workspace.textDocuments
+            .filter((d) => allowed(d.uri))
+            .map((d) => ({ uri: d.uri.toString(), text: d.getText(), languageId: d.languageId })),
+        getRoots: () => (isCurrent() ? roots() : []),
+        getExclusions: exclusions,
+        getGitContextState: async (value) => {
+          const actual = await checkPathCached(value, checks);
+          if (!actual || !isCurrent()) return "ignored";
+          approvedPaths.set(value, actual);
+          return "existing";
+        },
+        getRecent: () => recent,
+        getDocument: (value) => {
+          if (attempts >= 5) return DEFERRED_DOCUMENT;
+          attempts++;
+          return loadRecent(value, stamps, approvedPaths.get(value));
+        },
+        setRecent: (value) => saveRecent(value, isCurrent, checks),
+        getDiagnostics: (uri) => {
+          const document = v.workspace.textDocuments.find((d) => d.uri.toString() === uri);
+          if (!document || !allowed(document.uri)) return [];
+          return v.languages.getDiagnostics(document.uri).map((diagnostic) => ({
+            message:
+              ["Error", "Warning", "Information", "Hint"][diagnostic.severity] ?? "Diagnostic",
+            start: document.offsetAt(diagnostic.range.start),
+            end: document.offsetAt(diagnostic.range.end),
+            severity: diagnostic.severity,
+          }));
+        },
+      },
+      {
+        before: numberSetting("contextBefore", 24000, 1_000_000),
+        after: numberSetting("contextAfter", 8000, 1_000_000),
+        related: numberSetting("relatedContext", 5, 5),
+      },
+    );
+    if (
+      result &&
+      isCurrent() &&
+      [...approvedPaths].every(([value, actual]) => matchesApprovedPath(value, actual))
+    ) {
+      contextStamps.set(result, Object.freeze(stamps.map((stamp) => Object.freeze(stamp))));
+      contextChecks.set(result, checks);
+      snapshotChecks.set(s, checks);
+      return result;
+    }
+    return undefined;
+  }
+  function prepare(
+    s: ForegroundSnapshot,
+    outbound: OutboundContext,
+    records: readonly HistoryRecord[],
+  ): Prepared {
+    return {
+      context: outbound,
+      records,
+      route: chooseIntent({
+        fileId: s.uri,
+        text: s.text,
+        selection: {
+          anchor: s.cursor === s.selection.start ? s.selection.end : s.selection.start,
+          active: s.cursor,
+        },
+        history: records,
+      }),
+    };
+  }
+  function requestKey(s: ForegroundSnapshot, request: Prepared): string {
+    const hash = createHash("sha256");
+    const add = (value: string) => {
+      hash.update(`${value.length}:`);
+      for (let offset = 0; offset < value.length; offset += 16_384)
+        hash.update(Buffer.from(value.slice(offset, offset + 16_384), "utf16le"));
+    };
+    add(
+      JSON.stringify([
+        "gpt-6-luna",
+        "priority",
+        "none",
+        s.configurationRevision,
+        s.credentialRevision,
+        request.context,
+        request.route,
+        historyRevisions.get(request.records),
+        request.records.length,
+      ]),
+    );
+    for (const record of request.records) {
+      add(record.fileId);
+      add(record.kind);
+      add(JSON.stringify(record.changes));
+    }
+    return hash.digest("hex");
+  }
+  const anticipation = createAnticipationCoordinator<{
+    prepared: Prepared;
+    diagnostic: DiagnosticScope;
+    state: { settledWithoutCandidate: boolean; continuation: boolean };
+  }>({
+    snapshot,
+    enabled: () => config().get("anticipation", false),
+    foregroundBusy: () => foregroundRequests > 0,
+    eligible: (s) => !s.excluded && s.enabled && !s.snoozed && s.supported && !s.multilineSelection,
+    prepare: async (s, signal) => {
+      const origin = snapshot();
+      if (!origin) return undefined;
+      const outbound = await collect(s, signal, origin);
+      if (!outbound || signal.aborted) return undefined;
+      const records = await boundedHistory(contextChecks.get(outbound));
+      if (signal.aborted || historyRevisions.get(records) !== historyRevision) return undefined;
+      const prepared = prepare(s, outbound, records);
+      const diagnostic = beginScope("speculative");
+      const state = { settledWithoutCandidate: false, continuation: false };
+      const key = requestKey(s, prepared);
+      speculativeOrigin = { key, scope: diagnostic, state };
+      signal.addEventListener(
+        "abort",
+        () => {
+          if (!state.settledWithoutCandidate) {
+            if (takingSpeculation) abortedSpeculation = diagnostic;
+            else recordInvalidation(diagnostic, "cancelled");
+          }
+          // The coordinator detaches and aborts this entry synchronously before
+          // another speculation can start; new speculation is queued in a microtask.
+          speculativeOrigin = undefined;
+        },
+        { once: true },
+      );
+      diagnostic.record("eligibility", { reason: "eligible" });
+      diagnostic.record("routing", { route: prepared.route });
+      diagnostic.record("anticipation");
+      return { key, request: { prepared, diagnostic, state } };
+    },
+    request: async ({ prepared: request, diagnostic, state }, s, signal) => {
+      let edit: ForegroundEdit | undefined;
+      let reason: DiagnosticReason = "no-edit";
+      try {
+        if (dependencies.request) {
+          edit = await dependencies.request(
+            Object.freeze({
+              ...s,
+              workspace: v.workspace.getWorkspaceFolder(v.Uri.parse(s.uri))?.uri.toString(),
+            }),
+            signal,
+          );
+        } else if (request.route === "continuation") {
+          const result = await requestCompletionResult(
+            { ...request.context, languageId: s.languageId },
+            providerFor(diagnostic),
+            signal,
+          );
+          if (result.status === "edit") {
+            edit = { start: result.edit.offset, end: result.edit.offset, text: result.edit.text };
+            state.continuation = true;
+          } else if (result.status === "suppressed") reason = "suppressed";
+          else if (result.status === "invalid") reason = "invalid-response";
+          else if (result.status === "provider_failure")
+            reason = providerReason(result.providerStatus);
+        } else {
+          const result = await generateNextEdit(
+            {
+              snapshot: {
+                uri: s.uri,
+                text: s.text,
+                cursor: s.cursor,
+                selection: s.selection,
+                version: s.version,
+              },
+              context: request.context,
+              history: request.records,
+            },
+            providerFor(diagnostic),
+            signal,
+          );
+          if (result.status === "edit") edit = result.edit;
+          else if (result.status === "suppressed") reason = "suppressed";
+          else if (result.status === "invalid") reason = "invalid-response";
+          else if (result.status === "provider_failure")
+            reason = providerReason(result.providerStatus);
+        }
+        if (signal.aborted) return undefined;
+        if (edit && !freshClosed(contextStamps.get(request.context))) {
+          edit = undefined;
+          reason = "stale";
+        }
+        if (
+          edit &&
+          (!Number.isSafeInteger(edit.start) ||
+            !Number.isSafeInteger(edit.end) ||
+            edit.start < 0 ||
+            edit.start > edit.end ||
+            edit.end > s.text.length ||
+            typeof edit.text !== "string")
+        ) {
+          edit = undefined;
+          reason = "invalid-response";
+        }
+        state.settledWithoutCandidate = !edit;
+        diagnostic.record("validation", { reason: edit ? "success" : reason });
+        return edit;
+      } catch {
+        if (!signal.aborted) {
+          state.settledWithoutCandidate = true;
+          diagnostic.record("validation", { reason: "transport-error" });
+        }
+        return undefined;
+      }
+    },
+  });
+  function takeSpeculative(
+    s: ForegroundSnapshot,
+    prepared: Prepared,
+  ): { edit: ForegroundEdit; origin: number; continuation: boolean } | undefined {
+    const origin = speculativeOrigin;
+    if (!origin || !config().get("anticipation", false)) return undefined;
+    const key = requestKey(s, prepared);
+    takingSpeculation = true;
+    let edit: ForegroundEdit | undefined;
+    try {
+      edit = anticipation.take(s, key);
+    } finally {
+      takingSpeculation = false;
+    }
+    if (!edit && abortedSpeculation) recordInvalidation(abortedSpeculation, "cancelled");
+    abortedSpeculation = undefined;
+    return edit && origin?.key === key
+      ? { edit, origin: origin.scope.requestId, continuation: origin.state.continuation }
+      : undefined;
+  }
+  let preview: ReturnType<typeof createVSCodeEditPreview>;
+  let controls: ReturnType<typeof createSuggestionControls<VSCode.TextEditor>>;
+  const inline = registerInlinePresentation<VSCode.Position, VSCode.Range, VSCode.TextDocument>({
+    activeEditor: () => {
+      const editor = v.window.activeTextEditor;
+      const s = snapshot();
+      return editor && s ? { document: editor.document, id: s.editor } : undefined;
+    },
+    register: (callback) =>
+      v.languages.registerInlineCompletionItemProvider({ scheme: "file" }, {
+        provideInlineCompletionItems(document, position, context, token) {
+          if (!freshClosed(previewStamps)) {
+            acceptance.invalidate();
+            return [];
+          }
+          const selected = context.selectedCompletionInfo && {
+            range: {
+              start: document.offsetAt(context.selectedCompletionInfo.range.start),
+              end: document.offsetAt(context.selectedCompletionInfo.range.end),
+            },
+            text: context.selectedCompletionInfo.text,
+          };
+          const items = callback(document, position, token, selected);
+          nativeItem = items[0];
+          if (nativeItem) nativeItems.set(nativeItem, presentationGeneration);
+          else if (selected && current) acceptance.invalidate();
+          return items;
+        },
+        handleDidShowCompletionItem(item: object) {
+          if (
+            item === nativeItem &&
+            nativeItems.get(item) === presentationGeneration &&
+            current &&
+            previewScope &&
+            displayedGeneration !== presentationGeneration
+          ) {
+            displayedGeneration = presentationGeneration;
+            previewScope.record("displayed");
+          }
+        },
+        handleEndOfLifetime(item: object, reason: { kind: number }) {
+          if (
+            nativeItems.get(item) === presentationGeneration &&
+            (reason.kind === 1 ||
+              (reason.kind === 2 &&
+                "userTypingDisagreed" in reason &&
+                reason.userTypingDisagreed === true))
+          ) {
+            nativeItem = undefined;
+            acceptance.dismiss();
+          }
+        },
+      } as VSCode.InlineCompletionItemProvider),
+    nativeCommit: {
+      command: "openaiNextEdit.acknowledgeInline",
+      prepare: (candidate) => (isCurrent) => {
+        if (!isCurrent()) return undefined;
+        if (
+          nativeToken &&
+          nativeCandidate &&
+          nativeCandidate.snapshot === candidate.snapshot &&
+          nativeCandidate.edit.start === candidate.edit.start &&
+          nativeCandidate.edit.end === candidate.edit.end &&
+          nativeCandidate.edit.text === candidate.edit.text &&
+          nativeCandidate.edit.postApplyCursor === candidate.edit.postApplyCursor
+        )
+          return nativeToken;
+        const token = acceptance.observePreview(candidate.edit, candidate.snapshot, isCurrent);
+        nativeCandidate = token ? candidate : undefined;
+        nativeToken = token;
+        return token;
+      },
+    },
+    range: (start, end) => new v.Range(start, end),
+    show: () => {
+      void v.commands.executeCommand("editor.action.inlineSuggest.trigger");
+    },
+    hide: () => {
+      void v.commands.executeCommand("editor.action.inlineSuggest.hide");
+    },
+  });
+  const coordinator = createForegroundCoordinator<
+    OutboundContext,
+    readonly HistoryRecord[],
+    {
+      context: OutboundContext;
+      records: readonly HistoryRecord[];
+      kind: TriggerKind;
+      route: "continuation" | "next-edit";
+      diagnostic?: DiagnosticScope;
+    }
+  >({
+    snapshot,
+    get contextExitDelay() {
+      if (!config().get("retriggerOnContextExit", false)) return "off";
+      return config().get<number>("contextExitDelayMs", 1500);
+    },
+    context: async (s, signal) => {
+      const attempt = scope ?? beginScope("automatic");
+      if (!scope) attempt.record("eligibility", { reason: "eligible" });
+      attemptScopes.set(s, attempt);
+      signal.addEventListener(
+        "abort",
+        () => {
+          if (!acknowledgingNative) recordInvalidation(attempt, "cancelled");
+        },
+        { once: true },
+      );
+      const result = await collect(s, signal);
+      const live = snapshot();
+      if (result && isSameForegroundSnapshot(s, live) && !signal.aborted)
+        diagnosticProjection = JSON.stringify(result.diagnostics);
+      // collect records stamps for every context it returns.
+      if (result) attemptStamps.set(s, contextStamps.get(result)!);
+      return result;
+    },
+    history: async (s) => boundedHistory(snapshotChecks.get(s)),
+    intent: async (outbound, records, s, kind) => {
+      if (historyRevisions.get(records) !== historyRevision) return undefined;
+      const route = prepare(s, outbound, records).route;
+      const diagnostic = attemptScopes.get(s);
+      diagnostic?.record("routing", { route });
+      return { context: outbound, records, kind, diagnostic, route };
+    },
+    request: async (intent, s, signal) => {
+      const speculative = takeSpeculative(s, {
+        context: intent.context,
+        records: intent.records,
+        route: intent.route,
+      });
+      const usableSpeculation =
+        speculative &&
+        (intent.kind === "manual" || acceptance.allowsAutomatic(speculative.edit, s));
+      if (usableSpeculation && intent.diagnostic)
+        scopeMetadata.get(intent.diagnostic)!.relatedRequestId = speculative.origin;
+      if (config().get("anticipation", false))
+        intent.diagnostic?.record("anticipation", {
+          reason: usableSpeculation ? "reused" : speculative ? "suppressed" : "cache-miss",
+        });
+      if (speculative && !usableSpeculation) return undefined;
+      if (usableSpeculation) {
+        if (freshClosed(contextStamps.get(intent.context))) {
+          if (speculative.continuation) continuationAttempts.add(s);
+          return speculative.edit;
+        }
+        recordInvalidation(intent.diagnostic, "stale");
+        return undefined;
+      }
+      const token = controls.requestStarted();
+      foregroundRequests++;
+      anticipation.foregroundStarted();
+      let failed = false;
+      try {
+        let edit: ForegroundEdit | undefined;
+        let reason: DiagnosticReason = "no-edit";
+        if (dependencies.request)
+          edit = await dependencies.request(
+            Object.freeze({
+              ...s,
+              workspace: v.workspace.getWorkspaceFolder(v.Uri.parse(s.uri))?.uri.toString(),
+            }),
+            signal,
+          );
+        else if (intent.route === "continuation") {
+          const result = await requestCompletionResult(
+            { ...intent.context, languageId: s.languageId },
+            providerFor(intent.diagnostic),
+            signal,
+          );
+          if (result.status === "edit") {
+            edit = { start: result.edit.offset, end: result.edit.offset, text: result.edit.text };
+            continuationAttempts.add(s);
+          } else if (result.status === "suppressed")
+            reason = signal.aborted ? "cancelled" : "suppressed";
+          else if (result.status === "invalid") reason = "invalid-response";
+          else if (result.status === "provider_failure") {
+            reason = providerReason(result.providerStatus);
+            failed = result.providerStatus !== "cancelled";
+            if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
+          }
+        } else {
+          const result = await generateNextEdit(
+            {
+              snapshot: {
+                uri: s.uri,
+                text: s.text,
+                cursor: s.cursor,
+                selection: s.selection,
+                version: s.version,
+              },
+              context: intent.context,
+              history: intent.records,
+            },
+            providerFor(intent.diagnostic),
+            signal,
+          );
+          if (result.status === "edit") edit = result.edit;
+          else if (result.status === "provider_failure") {
+            reason = providerReason(result.providerStatus);
+            failed = result.providerStatus !== "cancelled";
+            if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
+          } else if (result.status === "suppressed") reason = "suppressed";
+          else if (result.status === "invalid") reason = "invalid-response";
+        }
+        const result: SuggestionResult = edit ? { kind: "edit", edit } : { kind: "no-suggestion" };
+        const allowed =
+          result.kind === "edit" &&
+          (intent.kind === "manual" || acceptance.allowsAutomatic(result.edit, s));
+        intent.diagnostic?.record("validation", {
+          reason: result.kind === "edit" ? (allowed ? "success" : "suppressed") : reason,
+        });
+        if (result.kind === "edit" && allowed && !freshClosed(contextStamps.get(intent.context))) {
+          recordInvalidation(intent.diagnostic, "stale");
+          return undefined;
+        }
+        return result.kind === "edit" && allowed ? result.edit : undefined;
+      } catch {
+        failed = !signal.aborted;
+        intent.diagnostic?.record("validation", {
+          reason: signal.aborted ? "cancelled" : "transport-error",
+        });
+        if (failed) logs.appendLine("Request failed");
+        return undefined;
+      } finally {
+        foregroundRequests--;
+        controls.requestFinished(token, failed);
+      }
+    },
+    present: (edit, s) => {
+      // Foreground work has an attempt scope; precomputed publications and navigation
+      // install a publication scope around the synchronous presentation.
+      const presentedScope = (attemptScopes.get(s) ?? publicationScope)!;
+      previewScope = presentedScope;
+      previewStamps = attemptStamps.get(s) ?? publicationStamps;
+      previewContinuation = continuationAttempts.has(s) || publicationContinuation;
+      remainderContinuation = publicationRemainder;
+      invalidatedScopes.delete(presentedScope);
+      presentationGeneration++;
+      const editor = v.window.activeTextEditor;
+      const nativeEdit = edit.start !== s.cursor || edit.end !== s.cursor;
+      const text = nativeEdit
+        ? edit.text.replace(
+            /\r\n|\r|\n/g,
+            editor?.document.eol === v.EndOfLine.CRLF ? "\r\n" : "\n",
+          )
+        : edit.text;
+      const normalizedEdit = { ...edit, text };
+      if (nativeEdit && edit.postApplyCursor !== undefined && edit.postApplyCursor > edit.start) {
+        const prefix = edit.text.slice(0, edit.postApplyCursor - edit.start);
+        normalizedEdit.postApplyCursor =
+          edit.start +
+          prefix.replace(/\r\n|\r|\n/g, editor?.document.eol === v.EndOfLine.CRLF ? "\r\n" : "\n")
+            .length +
+          Math.max(0, edit.postApplyCursor - edit.start - edit.text.length);
+      }
+      const token = acceptance.observePreview(normalizedEdit, s);
+      if (nativeEdit) {
+        nativeCandidate = token ? { edit: normalizedEdit, snapshot: s } : undefined;
+        nativeToken = token;
+      }
+      current = { edit, snapshot: s };
+      const presented = current;
+      void v.commands.executeCommand("setContext", ACCEPTANCE_CONTEXT, true);
+      if (edit.start === s.cursor && edit.end === s.cursor) inline.present(edit, s);
+      else preview.present(edit, s);
+      if (current === presented) previewScope?.record("provider-handoff");
+    },
+    clear: () => {
+      presentationGeneration++;
+      current = undefined;
+      previewContinuation = false;
+      remainderContinuation = false;
+      const clearedScope = previewScope;
+      previewScope = undefined;
+      previewStamps = undefined;
+      if (!acceptingCommand && !acknowledgingNative) recordInvalidation(clearedScope, "stale");
+      nativeCandidate = undefined;
+      nativeToken = undefined;
+      nativeItem = undefined;
+      inline.clear();
+      preview.clear();
+      void v.commands.executeCommand("setContext", ACCEPTANCE_CONTEXT, false);
+    },
+    apply: async (edit, s) => {
+      const editor = v.window.activeTextEditor;
+      if (
+        !editor ||
+        snapshot()?.editor !== s.editor ||
+        editor.document.version !== s.version ||
+        !freshClosed(commandStamps)
+      )
+        return false;
+      const advertised = commandCandidate;
+      if (
+        advertised &&
+        advertised.snapshot.uri === s.uri &&
+        advertised.snapshot.version === s.version &&
+        advertised.snapshot.editor === s.editor
+      )
+        edit = advertised.edit;
+      applying = true;
+      pendingApply = { edit, snapshot: s };
+      appliedVersion = undefined;
+      try {
+        const ok = await editor.edit(
+          (builder) =>
+            builder.replace(
+              new v.Range(
+                editor.document.positionAt(edit.start),
+                editor.document.positionAt(edit.end),
+              ),
+              edit.text,
+            ),
+          { undoStopBefore: true, undoStopAfter: true },
+        );
+        if (ok && editor.document.version === appliedVersion) {
+          const pos = editor.document.positionAt(
+            edit.postApplyCursor ?? edit.start + edit.text.length,
+          );
+          navigationExpected = {
+            editor: s.editor,
+            cursor: edit.postApplyCursor ?? edit.start + edit.text.length,
+            version: editor.document.version,
+          };
+          editor.selection = new v.Selection(pos, pos);
+        }
+        return ok;
+      } finally {
+        applying = false;
+        pendingApply = undefined;
+      }
+    },
+    reveal: (offset) => {
+      const s = snapshot();
+      if (s) navigationExpected = { editor: s.editor, cursor: offset, version: s.version };
+      preview.reveal(offset);
+    },
+  });
+  function publishCandidate(
+    s: ForegroundSnapshot,
+    edit: ForegroundEdit,
+    diagnostic = beginScope("publication"),
+    stamps?: readonly ClosedStamp[],
+    continuation = false,
+    remainder = false,
+  ): boolean {
+    if (!freshClosed(stamps)) return false;
+    retireNative();
+    const previous = publicationScope;
+    const previousStamps = publicationStamps;
+    const previousContinuation = publicationContinuation;
+    const previousRemainder = publicationRemainder;
+    publicationScope = diagnostic;
+    publicationStamps = stamps;
+    publicationContinuation = continuation;
+    publicationRemainder = remainder;
+    try {
+      return coordinator.publish(s, edit);
+    } finally {
+      publicationScope = previous;
+      publicationStamps = previousStamps;
+      publicationContinuation = previousContinuation;
+      publicationRemainder = previousRemainder;
+    }
+  }
+  acceptance = createAcceptanceController({
+    snapshot,
+    accept: async () => {
+      commandCandidate = nativeCandidate;
+      commandStamps = previewStamps;
+      commandStampGeneration++;
+      const acceptedScope = previewScope;
+      try {
+        acceptingCommand = true;
+        let pending: Promise<boolean>;
+        try {
+          pending = coordinator.accept();
+        } finally {
+          acceptingCommand = false;
+        }
+        const ok = await pending;
+        if (!ok || appliedVersion === undefined) recordInvalidation(acceptedScope, "stale");
+        return ok && appliedVersion !== undefined ? { version: appliedVersion } : false;
+      } finally {
+        commandCandidate = undefined;
+      }
+    },
+    invalidate: () => {
+      invalidationEpoch++;
+      automaticIntent = undefined;
+      const pending = pendingTrigger;
+      pendingTrigger = undefined;
+      if (!acknowledgingNative) recordInvalidation(pending?.scope, "cancelled");
+      const invalidatedPreview = previewScope;
+      previewScope = undefined;
+      if (!acknowledgingNative) recordInvalidation(invalidatedPreview, "stale");
+      if (debounce) clearTimeout(debounce);
+      debounce = undefined;
+      documentSelectionPending = undefined;
+      pendingReuse = undefined;
+      retireNative();
+      coordinator.invalidate();
+    },
+    cancelSpeculative: () => {
+      if (!preserveSpeculation) anticipation.invalidate();
+    },
+    publishQueued: (candidate) =>
+      publishCandidate(candidate.snapshot, candidate.edit, undefined, commandStamps),
+    outcome: (outcome) => {
+      if (outcome.kind === "accepted" && !suppressAcceptanceSpeculation) {
+        const epoch = invalidationEpoch;
+        const accepted = snapshot();
+        queueMicrotask(() => {
+          const live = snapshot();
+          if (
+            epoch === invalidationEpoch &&
+            accepted &&
+            live &&
+            live.editor === accepted.editor &&
+            live.uri === accepted.uri &&
+            live.version === accepted.version &&
+            live.text === accepted.text
+          )
+            void anticipation.speculate();
+        });
+      }
+    },
+  });
+  preview = createVSCodeEditPreview({
+    vscode: v,
+    selector: { scheme: "file" },
+    snapshot,
+    editorForSnapshot: (s) => {
+      const editor = v.window.activeTextEditor;
+      return editor && snapshot()?.editor === s.editor ? editor : undefined;
+    },
+    isContextCurrent: () => {
+      if (freshClosed(previewStamps)) return true;
+      acceptance.invalidate();
+      return false;
+    },
+    lifecycle: {
+      navigate: (offset) => {
+        if (!freshClosed(previewStamps)) {
+          acceptance.invalidate();
+          return false;
+        }
+        const previous = publicationScope;
+        const previousStamps = publicationStamps;
+        const previousContinuation = publicationContinuation;
+        const previousRemainder = publicationRemainder;
+        publicationScope = previewScope ?? beginScope("publication");
+        publicationStamps = previewStamps;
+        publicationContinuation = previewContinuation;
+        publicationRemainder = remainderContinuation;
+        try {
+          const navigated = coordinator.navigate(offset);
+          const live = snapshot();
+          if (navigated && offset !== undefined && live && live.cursor === offset) {
+            navigationExpected = { editor: live.editor, cursor: offset, version: live.version };
+          }
+          return navigated;
+        } finally {
+          publicationScope = previous;
+          publicationStamps = previousStamps;
+          publicationContinuation = previousContinuation;
+          publicationRemainder = previousRemainder;
+        }
+      },
+      invalidate: () => {
+        const candidate = nativeCandidate;
+        const document = v.window.activeTextEditor?.document;
+        const expected =
+          candidate &&
+          document &&
+          document.uri.toString() === candidate.snapshot.uri &&
+          document.version > candidate.snapshot.version &&
+          document.getText() ===
+            candidate.snapshot.text.slice(0, candidate.edit.start) +
+              candidate.edit.text +
+              candidate.snapshot.text.slice(candidate.edit.end);
+        if (!expected) return acceptance.invalidate();
+        const token = nativeToken;
+        const diagnostic = previewScope;
+        const stamps = previewStamps;
+        acknowledgingNative = true;
+        try {
+          coordinator.invalidate();
+        } finally {
+          acknowledgingNative = false;
+        }
+        nativeCandidate = candidate;
+        nativeToken = token;
+        previewScope = diagnostic;
+        previewStamps = stamps;
+      },
+    },
+    onDidAccept: () => {
+      if (nativeToken) acknowledgeInline(nativeToken);
+    },
+  });
+  controls = createSuggestionControls(
+    {
+      ...createVSCodeControlsHost({
+        vscode: v,
+        workspaceState: context.workspaceState,
+        status: status as VSCodeControlsOptions["status"],
+        logs,
+        isEditorEligible: (editor) => !!snapshot() && editor.selections.length === 1,
+        isExcluded: (editor) => !allowed(editor.document.uri),
+        environment: process.env,
+      }),
+      hasCredentials: () => !!credentials.acquire(),
+    },
+    { requestManual: () => trigger("manual"), invalidate: () => acceptance.invalidate() },
+  );
+  function acknowledgeInline(token: string) {
+    const evidence = nativeReceipts.get(token);
+    if (!evidence) {
+      if (token === nativeToken) acceptance.invalidate();
+      return;
+    }
+    nativeReceipts.delete(token);
+    if (evidence !== nativeEvidence || !("before" in evidence)) {
+      if (
+        evidence.selected &&
+        evidence.receipt &&
+        evidence.tracker.classifyAssistant(evidence.receipt)
+      ) {
+        historyRevision++;
+        evidence.diagnostic?.record("accepted");
+      }
+      return;
+    }
+    const acceptedScope = evidence.diagnostic;
+    const after = snapshot();
+    nativeEvidence = undefined;
+    nativeItem = undefined;
+    if (after) {
+      acknowledgingNative = true;
+      const staleContext = !freshClosed(evidence.stamps);
+      suppressAcceptanceSpeculation = staleContext;
+      const previousStamps = commandStamps;
+      const stampGeneration = commandStampGeneration;
+      commandStamps = evidence.stamps;
+      let accepted: boolean;
+      try {
+        accepted = acceptance.acknowledgeNative(token, {
+          before: evidence.before,
+          edit: evidence.edit,
+          after,
+        });
+      } finally {
+        acknowledgingNative = false;
+        suppressAcceptanceSpeculation = false;
+        if (commandStampGeneration === stampGeneration) commandStamps = previousStamps;
+      }
+      if (!accepted) recordInvalidation(acceptedScope, "stale");
+      if (accepted && evidence.receipt && evidence.tracker.classifyAssistant(evidence.receipt)) {
+        historyRevision++;
+      }
+      if (accepted) acceptedScope?.record("accepted");
+    } else acceptance.invalidate();
+  }
+  subscriptions.push(
+    v.commands.registerCommand("openaiNextEdit.acknowledgeInline", acknowledgeInline),
+    v.commands.registerCommand(ACCEPTANCE_COMMANDS.accept, async () => {
+      const acceptedScope = previewScope;
+      const previousGeneration = commandStampGeneration;
+      const pending = acceptance.accept();
+      const owner =
+        commandStampGeneration !== previousGeneration ? commandStampGeneration : undefined;
+      try {
+        const accepted = await pending;
+        if (accepted) acceptedScope?.record("accepted");
+        return accepted;
+      } finally {
+        if (owner !== undefined && commandStampGeneration === owner) commandStamps = undefined;
+      }
+    }),
+    v.commands.registerCommand(ACCEPTANCE_COMMANDS.dismiss, () => acceptance.dismiss()),
+    v.commands.registerCommand("openaiNextEdit.navigateSuggestion", () => {
+      return preview.navigate();
+    }),
+  );
+  subscriptions.push(
+    v.workspace.onDidOpenTextDocument((d) => {
+      if (!isDiagnosticDocument(d.uri.scheme) && allowed(d.uri)) {
+        const text = d.getText();
+        observedDocuments.set(d, { version: d.version, text });
+        history.open(d.uri.toString(), text);
+        historyRevision++;
+        acceptance.invalidate();
+      }
+    }),
+    v.workspace.onDidChangeWorkspaceFolders(() => {
+      acceptance.invalidate();
+      revalidateContextPolicy();
+    }),
+    v.languages.onDidChangeDiagnostics((event) => {
+      const active = v.window.activeTextEditor?.document.uri.toString();
+      if (active && event.uris.some((uri) => uri.toString() === active)) {
+        const before = snapshot();
+        const projection = before && projectDiagnostics(before);
+        if (projection === diagnosticProjection) return;
+        diagnosticProjection = projection;
+        const candidate = current;
+        if (
+          remainderContinuation &&
+          candidate &&
+          before &&
+          isForegroundEligible(before) &&
+          before.selection.start === before.cursor &&
+          before.selection.end === before.cursor &&
+          foregroundRequests === 0 &&
+          !pendingTrigger &&
+          isSameForegroundSnapshot(candidate.snapshot, before) &&
+          freshClosed(previewStamps) &&
+          controls.canRequest()
+        ) {
+          // Matching-typing reuse has already cancelled speculation and invalidated
+          // any queued speculative start. Recheck files for external races.
+          if (freshClosed(previewStamps)) return;
+        }
+        const intent = automaticIntent;
+        const selection = documentSelectionPending;
+        const epoch = invalidationEpoch;
+        acceptance.invalidate();
+        const after = snapshot();
+        if (
+          intent &&
+          debounce === undefined &&
+          before &&
+          isSameForegroundSnapshot(before, after) &&
+          controls.canRequest() &&
+          invalidationEpoch === epoch + 1
+        ) {
+          documentSelectionPending = selection;
+          scheduleAutomatic();
+        }
+      }
+    }),
+    v.workspace.onDidCloseTextDocument((d) => {
+      observedDocuments.delete(d);
+      history.close(d.uri.toString());
+      acceptance.invalidate();
+    }),
+    v.workspace.onDidChangeTextDocument((event) => {
+      const d = event.document;
+      if (isDiagnosticDocument(d.uri.scheme)) return;
+      if (!allowed(d.uri)) {
+        observedDocuments.delete(d);
+        acceptance.invalidate();
+        return;
+      }
+      const previous = observedDocuments.get(d);
+      const text = d.getText();
+      if (
+        event.contentChanges.length === 0 &&
+        event.reason === undefined &&
+        previous?.version === d.version &&
+        previous.text === text
+      )
+        return;
+      observedDocuments.set(d, { version: d.version, text });
+      if (nativeEvidence) acceptance.invalidate();
+      const candidate = nativeCandidate;
+      const expectedApply = pendingApply;
+      const appliedChange =
+        expectedApply &&
+        d.uri.toString() === expectedApply.snapshot.uri &&
+        d.version === expectedApply.snapshot.version + 1 &&
+        event.contentChanges.length === 1 &&
+        event.contentChanges[0].rangeOffset === expectedApply.edit.start &&
+        event.contentChanges[0].rangeLength === expectedApply.edit.end - expectedApply.edit.start &&
+        event.contentChanges[0].text === expectedApply.edit.text &&
+        d.getText() ===
+          expectedApply.snapshot.text.slice(0, expectedApply.edit.start) +
+            expectedApply.edit.text +
+            expectedApply.snapshot.text.slice(expectedApply.edit.end);
+      const nativeChange =
+        nativeToken &&
+        event.reason !== v.TextDocumentChangeReason.Undo &&
+        event.reason !== v.TextDocumentChangeReason.Redo &&
+        candidate &&
+        d.uri.toString() === candidate.snapshot.uri &&
+        event.contentChanges.length === 1 &&
+        event.contentChanges[0].rangeOffset === candidate.edit.start &&
+        event.contentChanges[0].rangeLength === candidate.edit.end - candidate.edit.start &&
+        event.contentChanges[0].text === candidate.edit.text &&
+        d.getText() ===
+          candidate.snapshot.text.slice(0, candidate.edit.start) +
+            candidate.edit.text +
+            candidate.snapshot.text.slice(candidate.edit.end);
+      const historyEvent: HistoryEvent = {
+        fileId: d.uri.toString(),
+        afterText: d.getText(),
+        changes: event.contentChanges.map((c) => ({
+          offset: c.rangeOffset,
+          length: c.rangeLength,
+          text: c.text,
+        })),
+        origin: appliedChange
+          ? "assistant"
+          : event.reason === v.TextDocumentChangeReason.Undo
+            ? "undo"
+            : event.reason === v.TextDocumentChangeReason.Redo
+              ? "redo"
+              : undefined,
+        timestamp: Date.now(),
+      };
+      const receipt = history.record(
+        nativeChange ? { ...historyEvent, provisional: true } : historyEvent,
+      );
+      historyRevision++;
+      if (appliedChange) {
+        appliedVersion = d.version;
+        pendingApply = undefined;
+        return;
+      }
+      if (nativeChange && candidate) {
+        const live = snapshot();
+        const cursor =
+          candidate.edit.postApplyCursor ?? candidate.edit.start + candidate.edit.text.length;
+        nativeEvidence = {
+          before: candidate.snapshot,
+          uri: candidate.snapshot.uri,
+          edit: candidate.edit,
+          receipt,
+          tracker: history,
+          selected:
+            !!live &&
+            live.editor === candidate.snapshot.editor &&
+            live.uri === candidate.snapshot.uri &&
+            live.version === candidate.snapshot.version + 1 &&
+            live.cursor === cursor &&
+            live.selection.start === cursor &&
+            live.selection.end === cursor,
+          diagnostic: previewScope,
+          stamps: previewStamps,
+          token: nativeToken!,
+        };
+        nativeReceipts.set(nativeEvidence.token, nativeEvidence);
+        const limit = Math.max(1, numberSetting("historyRecords", 15, 1000));
+        if (nativeReceipts.size > limit) nativeReceipts.delete(nativeReceipts.keys().next().value!);
+        if (debounce) clearTimeout(debounce);
+        debounce = undefined;
+        nativeCandidate = undefined;
+        return;
+      }
+      nativeEvidence = undefined;
+      nativeCandidate = undefined;
+      if (
+        event.contentChanges.reduce(
+          (sum, change) => sum + change.rangeLength + change.text.length,
+          0,
+        ) > 1000
+      )
+        bulkUntil = Date.now() + 1000;
+      const oldScope = previewScope;
+      const oldStamps = previewStamps;
+      const oldContinuation = previewContinuation;
+      const old =
+        event.reason === v.TextDocumentChangeReason.Undo ||
+        event.reason === v.TextDocumentChangeReason.Redo
+          ? undefined
+          : current;
+      pendingReuse = undefined;
+      acceptance.invalidate();
+      if (v.window.activeTextEditor?.document !== d) return;
+      const next = snapshot();
+      if (old && next) {
+        const reused = reuseCompletion(
+          old,
+          next,
+          event.contentChanges.map((c) => ({
+            start: c.rangeOffset,
+            end: c.rangeOffset + c.rangeLength,
+            text: c.text,
+          })),
+        );
+        if (reused?.kind === "consumed") {
+          oldScope?.record("reuse", { reason: "consumed" });
+          navigationExpected = { editor: next.editor, version: next.version, cursor: next.cursor };
+          return;
+        }
+        if (reused?.kind === "remainder") {
+          const epoch = invalidationEpoch;
+          const published = publishCandidate(
+            reused.candidate.snapshot,
+            reused.candidate.edit,
+            oldScope,
+            oldStamps,
+            oldContinuation,
+            oldContinuation,
+          );
+          if (epoch !== invalidationEpoch) return;
+          if (published) {
+            oldScope?.record("reuse", { reason: "reused" });
+            navigationExpected = {
+              editor: next.editor,
+              version: next.version,
+              cursor: next.cursor,
+            };
+            return;
+          }
+        }
+        pendingReuse = {
+          candidate: old,
+          diagnostic: oldScope,
+          stamps: oldStamps,
+          continuation: oldContinuation,
+          changes: event.contentChanges.map((c) => ({
+            start: c.rangeOffset,
+            end: c.rangeOffset + c.rangeLength,
+            text: c.text,
+          })),
+        };
+      }
+      const changed = event.contentChanges.length === 1 ? event.contentChanges[0] : undefined;
+      if (next && changed)
+        documentSelectionPending = {
+          editor: next.editor,
+          version: next.version,
+          cursor: changed.rangeOffset + changed.text.length,
+        };
+      scheduleAutomatic();
+    }),
+    v.window.onDidChangeTextEditorSelection(async (event) => {
+      if (event.textEditor !== v.window.activeTextEditor) return;
+      if (!(applying && appliedVersion !== undefined)) {
+        const live = snapshot();
+        const evidence = nativeEvidence;
+        if (evidence) {
+          const expectedCursor =
+            evidence.edit.postApplyCursor ?? evidence.edit.start + evidence.edit.text.length;
+          if (
+            live &&
+            live.editor === evidence.before.editor &&
+            live.uri === evidence.before.uri &&
+            live.version === evidence.before.version + 1 &&
+            live.cursor === expectedCursor &&
+            live.selection.start === expectedCursor &&
+            live.selection.end === expectedCursor
+          ) {
+            evidence.selected = true;
+            return;
+          }
+          acceptance.invalidate();
+        }
+        const expectedDocument = documentSelectionPending;
+        const followsDocument =
+          !!live &&
+          !!expectedDocument &&
+          live.editor === expectedDocument.editor &&
+          live.version === expectedDocument.version &&
+          live.cursor === expectedDocument.cursor &&
+          live.selection.start === expectedDocument.cursor &&
+          live.selection.end === expectedDocument.cursor;
+        documentSelectionPending = undefined;
+        const expected = navigationExpected;
+        navigationExpected = undefined;
+        if (
+          live &&
+          expected &&
+          live.editor === expected.editor &&
+          live.version === expected.version &&
+          live.cursor === expected.cursor &&
+          live.selection.start === expected.cursor &&
+          live.selection.end === expected.cursor
+        )
+          return;
+        const pending = pendingReuse;
+        pendingReuse = undefined;
+        if (pending && live) {
+          const reused = reuseCompletion(pending.candidate, live, pending.changes);
+          const reuseIntent = automaticIntent;
+          const reuseTimer = debounce;
+          if (reused?.kind === "consumed") {
+            automaticIntent = undefined;
+            clearTimeout(reuseTimer);
+            debounce = undefined;
+            pending.diagnostic?.record("reuse", { reason: "consumed" });
+            return;
+          }
+          if (reused?.kind === "remainder") {
+            const epoch = invalidationEpoch;
+            automaticIntent = undefined;
+            const published = publishCandidate(
+              reused.candidate.snapshot,
+              reused.candidate.edit,
+              pending.diagnostic,
+              pending.stamps,
+              pending.continuation,
+              pending.continuation,
+            );
+            if (invalidationEpoch !== epoch || debounce !== reuseTimer) return;
+            if (published) {
+              clearTimeout(reuseTimer);
+              debounce = undefined;
+              pending.diagnostic?.record("reuse", { reason: "reused" });
+              return;
+            }
+            automaticIntent = reuseIntent;
+          }
+        }
+        const eligibleForSpeculation =
+          isForegroundEligible(live) &&
+          config().get("anticipation", false) &&
+          controls.canRequest() &&
+          live.selection.start === live.cursor &&
+          live.selection.end === live.cursor;
+        const hadPreview = current !== undefined;
+        preserveSpeculation = eligibleForSpeculation;
+        try {
+          acceptance.invalidate();
+        } finally {
+          preserveSpeculation = false;
+        }
+        const epoch = invalidationEpoch;
+        const outbound = eligibleForSpeculation ? await collect(live) : undefined;
+        const latest = snapshot();
+        if (invalidationEpoch !== epoch || (live && !isSameForegroundSnapshot(live, latest)))
+          return;
+        const records = outbound ? await boundedHistory(contextChecks.get(outbound)) : undefined;
+        if (
+          invalidationEpoch !== epoch ||
+          disposed ||
+          (records && historyRevisions.get(records) !== historyRevision) ||
+          (live && !isSameForegroundSnapshot(live, snapshot()))
+        )
+          return;
+        if (live && outbound && records && config().get("anticipation", false)) {
+          const lookup = beginScope("automatic");
+          const speculative = takeSpeculative(live, prepare(live, outbound, records));
+          if (speculative && acceptance.allowsAutomatic(speculative.edit, live)) {
+            const metadata = scopeMetadata.get(lookup)!;
+            metadata.relatedRequestId = speculative.origin;
+            if (
+              publishCandidate(
+                live,
+                speculative.edit,
+                lookup,
+                contextStamps.get(outbound),
+                speculative.continuation,
+              )
+            ) {
+              lookup.record("anticipation", { reason: "reused" });
+              return;
+            }
+            delete metadata.relatedRequestId;
+          }
+          lookup.record("anticipation", { reason: speculative ? "suppressed" : "cache-miss" });
+        }
+        if (hadPreview) {
+          scope = undefined;
+          coordinator.contextExited();
+        } else if (followsDocument) scheduleAutomatic();
+      }
+    }),
+    v.window.onDidChangeActiveTextEditor((editor) => {
+      if (editor) remember(editor.document.uri);
+      history.switchActiveFile();
+      acceptance.invalidate();
+    }),
+    v.window.onDidChangeWindowState(() => acceptance.invalidate()),
+    v.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("openaiNextEdit")) {
+        revision++;
+        acceptance.invalidate();
+        if (event.affectsConfiguration("openaiNextEdit.exclusions")) {
+          revalidateContextPolicy();
+        }
+        const nextHistoryRecords = numberSetting("historyRecords", 15, 1000);
+        const nextHistoryCharacters = numberSetting("historyCharacters", 12000, 1_000_000);
+        if (
+          (event.affectsConfiguration("openaiNextEdit.historyRecords") ||
+            event.affectsConfiguration("openaiNextEdit.historyCharacters")) &&
+          (nextHistoryRecords !== historyRecordsLimit ||
+            nextHistoryCharacters !== historyCharactersLimit)
+        ) {
+          historyRecordsLimit = nextHistoryRecords;
+          historyCharactersLimit = nextHistoryCharacters;
+          nativeReceipts.clear();
+          history = createHistory();
+          historyRevision++;
+          for (const document of v.workspace.textDocuments) {
+            if (!isDiagnosticDocument(document.uri.scheme) && allowed(document.uri))
+              history.open(document.uri.toString(), document.getText());
+          }
+        }
+        transport = createModelProvider({
+          getApiKey: () => credentials.acquire()?.apiKey,
+          timeoutMs: numberSetting("requestTimeoutMs", 30000, 2_147_483_647) || 30000,
+        });
+      }
+    }),
+  );
+  function projectDiagnostics(s: EditorSnapshot): string {
+    const document = v.window.activeTextEditor?.document;
+    if (
+      !document ||
+      document.uri.toString() !== s.uri ||
+      !v.workspace.textDocuments.includes(document) ||
+      !allowed(document.uri)
+    )
+      return "[]";
+    const boundary = (offset: number, direction: -1 | 1) => {
+      const n = Math.max(0, Math.min(s.text.length, Math.floor(offset)));
+      return n > 0 &&
+        n < s.text.length &&
+        /[\uD800-\uDBFF]/.test(s.text[n - 1]!) &&
+        /[\uDC00-\uDFFF]/.test(s.text[n]!)
+        ? n + direction
+        : n;
+    };
+    const cursor = boundary(s.cursor, -1);
+    const start = boundary(cursor - numberSetting("contextBefore", 24000, 1_000_000), 1);
+    const end = boundary(cursor + numberSetting("contextAfter", 8000, 1_000_000), -1);
+    return JSON.stringify(
+      v.languages
+        .getDiagnostics(document.uri)
+        .map((d) => ({
+          message: ["Error", "Warning", "Information", "Hint"][d.severity] ?? "Diagnostic",
+          start: document.offsetAt(d.range.start),
+          end: document.offsetAt(d.range.end),
+          severity: d.severity,
+        }))
+        .filter(
+          (d) =>
+            Number.isFinite(d.start) &&
+            Number.isFinite(d.end) &&
+            d.start >= start &&
+            d.end <= end &&
+            d.end >= d.start,
+        )
+        .slice(0, 50),
+    );
+  }
+  function scheduleAutomatic(delay = 300) {
+    clearTimeout(debounce);
+    const intent = {};
+    automaticIntent = intent;
+    const current = snapshot();
+    diagnosticProjection = current && projectDiagnostics(current);
+    debounce = setTimeout(() => {
+      debounce = undefined;
+      if (controls.canRequest())
+        void trigger("automatic").finally(() => {
+          if (automaticIntent === intent) automaticIntent = undefined;
+        });
+      else automaticIntent = undefined;
+    }, delay);
+  }
+  function trigger(kind: TriggerKind) {
+    if (kind === "manual") {
+      invalidationEpoch++;
+      automaticIntent = undefined;
+      clearTimeout(debounce);
+      debounce = undefined;
+      documentSelectionPending = undefined;
+      pendingReuse = undefined;
+    }
+    if (nativeEvidence) acceptance.invalidate();
+    if (
+      v.window.activeTextEditor &&
+      isDiagnosticDocument(v.window.activeTextEditor.document.uri.scheme)
+    )
+      return Promise.resolve();
+    const currentSnapshot = snapshot();
+    const eligible = isForegroundEligible(currentSnapshot) && controls.canRequest();
+    if (
+      eligible &&
+      pendingTrigger &&
+      isSameForegroundSnapshot(currentSnapshot, pendingTrigger.snapshot)
+    )
+      return pendingTrigger.promise;
+    if (pendingTrigger) recordInvalidation(pendingTrigger.scope, "cancelled");
+    scope = beginScope(kind);
+    if (!eligible) {
+      scope.record("eligibility", { reason: "ineligible" });
+      acceptance.invalidate();
+      return Promise.resolve();
+    }
+    let resolveAttempt!: () => void;
+    let rejectAttempt!: (reason: unknown) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveAttempt = resolve;
+      rejectAttempt = reject;
+    });
+    const attempt = { snapshot: currentSnapshot, scope, promise };
+    pendingTrigger = attempt;
+    attempt.scope.record("eligibility", { reason: "eligible" });
+    if (pendingTrigger !== attempt) {
+      resolveAttempt();
+      return promise;
+    }
+    foregroundRequests++;
+    anticipation.foregroundStarted();
+    const started = performance.now();
+    const work = coordinator.trigger(kind).finally(() => {
+      if (pendingTrigger === attempt) pendingTrigger = undefined;
+      foregroundRequests--;
+      anticipation.recordForegroundWait(performance.now() - started);
+    });
+    void work.then(resolveAttempt, rejectAttempt);
+    return promise;
+  }
+  saveRecent(recent);
+  const activeEditor = v.window.activeTextEditor;
+  if (activeEditor) remember(activeEditor.document.uri);
+  const result: ExtensionSession = {
+    snapshot,
+    trigger,
+    publish: (s, edit) => publishCandidate(s, edit),
+    enqueue: (s, edit) => acceptance.enqueue(edit, s),
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      if (debounce) clearTimeout(debounce);
+      acceptance.dispose();
+      anticipation.dispose();
+      coordinator.dispose();
+      inline.dispose();
+      preview.dispose();
+      controls.dispose();
+      credentials.dispose();
+      nativeReceipts.clear();
+      subscriptions.forEach((item) => item.dispose());
+    },
+  };
+  context.subscriptions.push(result);
+  return result;
+}

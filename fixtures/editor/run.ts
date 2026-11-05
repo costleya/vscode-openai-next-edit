@@ -3,66 +3,248 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import * as vscode from "vscode";
-import type { FixtureChange, FixtureSnapshot, createFoundation } from "../../src/extension.js";
+import type { createExtensionSession } from "../../src/extension.js";
+import type { EditorSnapshot } from "../../src/shared/contracts.js";
+import type { ForegroundEdit } from "../../src/lifecycle/index.js";
 
-async function until(predicate: () => boolean, description: string): Promise<void> {
-  const deadline = Date.now() + 10000;
+async function until(
+  predicate: () => boolean | Promise<boolean>,
+  description: string,
+  timeout = 10000,
+) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-export async function run(): Promise<void> {
-  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-  assert.ok(workspaceFolder, "A workspace folder must be open");
-  const workspace = workspaceFolder.uri.fsPath;
+async function runFixture(workspace: string) {
+  const observations: string[] = [];
+  async function visualCheckpoint(name: string) {
+    if (process.env.NEXT_EDIT_VISUAL !== "1") return;
+    fs.writeFileSync(path.join(workspace, "visual-stage.json"), JSON.stringify({ name }));
+    await until(
+      () => fs.existsSync(path.join(workspace, `continue-${name}`)),
+      `visual observation of ${name}`,
+      300000,
+    );
+  }
   const extension = vscode.extensions.getExtension("costleya.openai-next-edit");
-  assert.ok(extension, "Packaged extension must be installed");
+  assert.ok(extension, "The packaged target must be installed");
   await extension.activate();
-  const packageMain: unknown = extension.packageJSON.main;
-  assert.ok(typeof packageMain === "string", "Packaged extension must declare a main entry point");
+  assert.ok(extension.isActive);
+  observations.push("installed activation");
   const product = (await import(
-    pathToFileURL(path.join(extension.extensionPath, packageMain)).href
-  )) as { createFoundation: typeof createFoundation };
-  const uri = vscode.Uri.file(path.join(workspace, "fixture.txt"));
-  fs.writeFileSync(uri.fsPath, "hello");
+    pathToFileURL(path.join(extension.extensionPath, extension.packageJSON.main)).href
+  )) as { createExtensionSession: typeof createExtensionSession; deactivate: () => void };
+  assert.equal(typeof product.createExtensionSession, "function");
+  product.deactivate();
+  const uri = vscode.Uri.file(path.join(workspace, "fixture.ts"));
+  fs.writeFileSync(uri.fsPath, "function value() {\n    \n}\n");
   const document = await vscode.workspace.openTextDocument(uri);
   const editor = await vscode.window.showTextDocument(document);
-  editor.selection = new vscode.Selection(0, 5, 0, 5);
-  const snapshots: FixtureSnapshot[] = [];
-  const changes: FixtureChange[] = [];
-  const fixture = product.createFoundation(
-    vscode,
-    async (snapshot) => {
-      snapshots.push(snapshot);
-      return { text: " world", range: { start: 5, end: 5 } };
-    },
-    (change) => changes.push(change),
-  );
+  editor.selection = new vscode.Selection(1, 4, 1, 4);
+  await vscode.commands.executeCommand("workbench.action.focusActiveEditorGroup");
+  await until(() => vscode.window.state.focused, "focused fixture window");
+  let requests = 0;
+  let result: ForegroundEdit | ((capture: EditorSnapshot) => ForegroundEdit) | undefined;
+  const pending: Array<
+    (snapshot: EditorSnapshot, signal: AbortSignal) => Promise<ForegroundEdit | undefined>
+  > = [];
+  const makeContext = () => {
+    const state = new Map<string, unknown>();
+    return {
+      subscriptions: [],
+      workspaceState: {
+        keys: () => [...state.keys()],
+        get: <T>(key: string) => state.get(key) as T | undefined,
+        update: async (key: string, value: unknown) => {
+          state.set(key, value);
+        },
+      },
+    };
+  };
+  const create = () =>
+    product.createExtensionSession(vscode, makeContext(), {
+      request: async (snapshot, signal) => {
+        requests++;
+        if (pending.length) return pending.shift()!(snapshot, signal);
+        return typeof result === "function" ? result(snapshot) : result;
+      },
+    });
+  let session = create();
   try {
+    const snapshot = session.snapshot();
+    assert.ok(snapshot);
+    assert.ok(Object.isFrozen(snapshot));
+    assert.equal(snapshot.uri, uri.toString());
+    assert.equal(snapshot.text, document.getText());
+    assert.equal(snapshot.cursor, document.offsetAt(editor.selection.active));
+    assert.equal(snapshot.languageId, "typescript");
+    observations.push("immutable actual editor snapshot with UTF-16 offsets");
+
+    await session.trigger("manual");
+    assert.equal(requests, 1);
+    assert.equal(document.getText(), snapshot.text);
+    observations.push("controlled no-suggestion request through the session");
+
+    result = (capture) => ({
+      start: capture.cursor,
+      end: capture.cursor,
+      text: "const doubled = 2;\n    return doubled;",
+    });
+    await session.trigger("manual");
+    assert.equal(requests, 2);
+    assert.equal(document.getText(), snapshot.text, "Preview must preserve document bytes");
     await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
-    await until(() => snapshots.length > 0, "controlled inline request");
-    assert.equal(snapshots[0].uri, uri.toString());
-    assert.equal(snapshots[0].text, "hello");
-    assert.equal(snapshots[0].cursor, 5);
-    const edit = new vscode.WorkspaceEdit();
-    edit.replace(uri, new vscode.Range(0, 0, 0, 5), "goodbye");
-    assert.equal(await vscode.workspace.applyEdit(edit), true);
-    await until(() => changes.length > 0, "document change event");
-    assert.equal(document.getText(), "goodbye");
-    assert.equal(changes[0].uri, uri.toString());
-    assert.deepEqual(changes[0].changes, [{ rangeOffset: 0, rangeLength: 5, text: "goodbye" }]);
-    fixture.dispose();
-    const count = changes.length;
-    const second = new vscode.WorkspaceEdit();
-    second.insert(uri, new vscode.Position(0, 7), "!");
-    assert.equal(await vscode.workspace.applyEdit(second), true);
-    assert.equal(document.getText(), "goodbye!");
-    assert.equal(changes.length, count);
-    fs.writeFileSync(path.join(workspace, "receipt.json"), JSON.stringify({ status: "passed" }));
+    await visualCheckpoint("inline");
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
+    await until(() => document.getText().includes("return doubled;"), "native inline insertion");
+    observations.push("actual native multiline inline acceptance");
+
+    const beforeDismissal = document.getText();
+    await session.trigger("manual");
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.hide");
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
+    assert.equal(
+      document.getText(),
+      beforeDismissal,
+      "A natively dismissed cached item must not be accepted after retrigger",
+    );
+    observations.push("native dismissal invalidates the cached inline item");
+
+    const beforeEdit = session.snapshot();
+    assert.ok(beforeEdit);
+    const start = beforeEdit.text.indexOf("doubled");
+    const predictedText =
+      beforeEdit.text.slice(0, start) + "tripled" + beforeEdit.text.slice(start + 7);
+    const predicted = {
+      ...beforeEdit,
+      text: predictedText,
+      version: beforeEdit.version + 1,
+      cursor: 0,
+      selection: { start: 0, end: 0 },
+    };
+    const nextStart = predictedText.lastIndexOf("doubled");
+    assert.ok(
+      session.enqueue(predicted, { start: nextStart, end: nextStart + 7, text: "tripled" }),
+    );
+    assert.ok(
+      session.publish(beforeEdit, { start, end: start + 7, text: "tripled", postApplyCursor: 0 }),
+    );
+    assert.equal(document.getText(), beforeEdit.text);
+    observations.push("replacement preview preserves source bytes");
+    await vscode.commands.executeCommand("openaiNextEdit.navigateSuggestion");
+    await until(() => document.offsetAt(editor.selection.active) === start, "target navigation");
+    await visualCheckpoint("replacement");
+    await vscode.commands.executeCommand("openaiNextEdit.acceptSuggestion");
+    await until(
+      () => document.getText().includes("const tripled"),
+      "versioned replacement acceptance",
+    );
+    await until(() => document.offsetAt(editor.selection.active) === 0, "post-apply cursor");
+    observations.push("actual replacement edit acceptance");
+    await vscode.commands.executeCommand("openaiNextEdit.acceptSuggestion");
+    await until(() => !document.getText().includes("doubled"), "staged dependent edit acceptance");
+    observations.push("snapshot-bound staged edit survives the first acceptance");
+
+    assert.equal(session.publish(beforeEdit, { start, end: start + 7, text: "stale" }), false);
+    observations.push("stale snapshot publication rejected");
+
+    const single = editor.selection;
+    editor.selections = [single, new vscode.Selection(0, 0, 0, 0)];
+    await until(() => session.snapshot()?.multilineSelection === true, "multiple-cursor guard");
+    const beforeMultiple = requests;
+    await session.trigger("manual");
+    assert.equal(requests, beforeMultiple);
+    editor.selection = single;
+    await until(() => session.snapshot()?.multilineSelection === false, "single-cursor recovery");
+    observations.push("multiple cursors suppress requests and recover");
+
+    let release: ((result: ForegroundEdit | undefined) => void) | undefined;
+    pending.push(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const beforePending = session.snapshot();
+    const inFlight = session.trigger("manual");
+    await until(() => typeof release === "function", "controlled pending request");
+    await editor.edit((builder) => builder.insert(new vscode.Position(0, 0), "// user edit\n"));
+    const afterUserEdit = document.getText();
+    assert.ok(beforePending);
+    assert.ok(release);
+    release({ start: beforePending.cursor, end: beforePending.cursor, text: "STALE" });
+    await inFlight;
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
+    await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
+    assert.equal(document.getText(), afterUserEdit);
+    observations.push("actual user edit invalidates a late request result");
+    session.dispose();
+    session.dispose();
+    session = create();
+    const prior = requests;
+    result = undefined;
+    await vscode.commands.executeCommand("openaiNextEdit.requestSuggestion");
+    await until(() => requests === prior + 1, "request after session recreation");
+    observations.push("dispose and recreate without duplicate command registration");
   } finally {
-    fixture.dispose();
+    session.dispose();
   }
+  return {
+    status: "passed",
+    editor: vscode.version,
+    extensionId: extension.id,
+    extensionVersion: extension.packageJSON.version,
+    requests,
+    observations,
+  };
+}
+
+export async function run(): Promise<void> {
+  const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  assert.ok(workspace, "Installed checks require a disposable fixture workspace");
+  assert.equal(
+    fs.readFileSync(path.join(workspace, ".next-edit-fixture"), "utf8"),
+    "controlled-editor-fixture-v1",
+    "Installed checks require a prepared disposable fixture workspace",
+  );
+  assert.equal(
+    vscode.workspace.getConfiguration("nextEditEditorFixture").inspect("disposableProfile")
+      ?.globalValue,
+    true,
+    "Installed checks require an opted-in disposable profile",
+  );
+  assert.equal(
+    vscode.workspace.getConfiguration("openaiNextEdit").get("anticipation", false),
+    false,
+    "Installed checks require anticipation to be disabled",
+  );
+  const previousEnvironmentKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "fixture-only-no-network";
+  let receipt;
+  try {
+    receipt = await runFixture(workspace);
+  } catch (error) {
+    fs.writeFileSync(
+      path.join(workspace, "receipt.json"),
+      JSON.stringify(
+        { status: "failed", error: error instanceof Error ? error.stack : String(error) },
+        null,
+        2,
+      ),
+    );
+    throw error;
+  } finally {
+    if (process.env.OPENAI_API_KEY === "fixture-only-no-network") {
+      if (previousEnvironmentKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = previousEnvironmentKey;
+    }
+  }
+  fs.writeFileSync(path.join(workspace, "receipt.json"), JSON.stringify(receipt, null, 2));
 }

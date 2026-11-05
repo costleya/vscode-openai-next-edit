@@ -3,7 +3,7 @@
   "displayName": "OpenAI Next Edit",
   "version": "0.1.0",
   "private": true,
-  "description": "Foundation for OpenAI Next Edit for Visual Studio Code.",
+  "description": "AI-assisted next edits for Visual Studio Code.",
   "categories": [
     "Other"
   ],
@@ -39,14 +39,172 @@
     "vite-plus": "1.3.0"
   },
   "contributes": {
+    "commands": [
+      {
+        "command": "openaiNextEdit.requestSuggestion",
+        "title": "OpenAI Next Edit: Request Suggestion",
+        "enablement": "!inSnippetMode && !editorReadonly"
+      },
+      {
+        "command": "openaiNextEdit.menu",
+        "title": "OpenAI Next Edit: Controls"
+      },
+      {
+        "command": "openaiNextEdit.enable",
+        "title": "OpenAI Next Edit: Enable Suggestions"
+      },
+      {
+        "command": "openaiNextEdit.disable",
+        "title": "OpenAI Next Edit: Disable Suggestions"
+      },
+      {
+        "command": "openaiNextEdit.snooze",
+        "title": "OpenAI Next Edit: Snooze Suggestions"
+      },
+      {
+        "command": "openaiNextEdit.resume",
+        "title": "OpenAI Next Edit: Resume Suggestions"
+      },
+      {
+        "command": "openaiNextEdit.settings",
+        "title": "OpenAI Next Edit: Open Settings"
+      },
+      {
+        "command": "openaiNextEdit.logs",
+        "title": "OpenAI Next Edit: Show Logs"
+      },
+      {
+        "command": "openaiNextEdit.setup",
+        "title": "OpenAI Next Edit: Setup"
+      },
+      {
+        "command": "openaiNextEdit.acceptSuggestion",
+        "title": "OpenAI Next Edit: Accept Suggestion",
+        "enablement": "editorTextFocus && !inSnippetMode && !editorReadonly"
+      },
+      {
+        "command": "openaiNextEdit.dismissSuggestion",
+        "title": "OpenAI Next Edit: Dismiss Suggestion"
+      },
+      {
+        "command": "openaiNextEdit.navigateSuggestion",
+        "title": "OpenAI Next Edit: Navigate to Suggestion",
+        "enablement": "editorTextFocus && !inSnippetMode && !editorReadonly"
+      },
+      {
+        "command": "openaiNextEdit.showDiagnostics",
+        "title": "OpenAI Next Edit: Show Diagnostics"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "openaiNextEdit.requestSuggestion",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "openaiNextEdit.acceptSuggestion",
+        "key": "tab",
+        "when": "editorTextFocus && openaiNextEdit.suggestionVisible && !editorHasSelection && !inSnippetMode && !suggestWidgetVisible && !editorReadonly"
+      },
+      {
+        "command": "openaiNextEdit.acceptSuggestion",
+        "key": "alt+tab",
+        "when": "editorTextFocus && openaiNextEdit.suggestionVisible && !editorHasSelection && !inSnippetMode && suggestWidgetVisible && !editorReadonly"
+      },
+      {
+        "command": "openaiNextEdit.acceptSuggestion",
+        "key": "alt+l",
+        "linux": "alt+l",
+        "when": "isLinux && editorTextFocus && openaiNextEdit.suggestionVisible && !editorHasSelection && !inSnippetMode && suggestWidgetVisible && !editorReadonly"
+      },
+      {
+        "command": "openaiNextEdit.dismissSuggestion",
+        "key": "escape",
+        "when": "editorTextFocus && openaiNextEdit.suggestionVisible && !suggestWidgetVisible && !editorReadonly"
+      }
+    ],
     "configuration": {
       "title": "OpenAI Next Edit",
       "properties": {
+        "openaiNextEdit.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Enable next-edit suggestions."
+        },
         "openaiNextEdit.apiKey": {
           "type": "string",
           "default": "",
           "scope": "machine",
           "description": "OpenAI API key. When blank, uses OPENAI_API_KEY from the extension host environment."
+        },
+        "openaiNextEdit.contextBefore": {
+          "type": "integer",
+          "default": 24000,
+          "minimum": 0,
+          "description": "Maximum characters before the cursor to include in context."
+        },
+        "openaiNextEdit.contextAfter": {
+          "type": "integer",
+          "default": 8000,
+          "minimum": 0,
+          "description": "Maximum characters after the cursor to include in context."
+        },
+        "openaiNextEdit.relatedContext": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 5,
+          "description": "Maximum number of related files to include in context."
+        },
+        "openaiNextEdit.historyRecords": {
+          "type": "integer",
+          "default": 15,
+          "minimum": 0,
+          "description": "Maximum recent edit records to include."
+        },
+        "openaiNextEdit.historyCharacters": {
+          "type": "integer",
+          "default": 12000,
+          "minimum": 0,
+          "description": "Maximum characters of recent edit history to include."
+        },
+        "openaiNextEdit.requestTimeoutMs": {
+          "type": "integer",
+          "default": 30000,
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Request timeout in milliseconds."
+        },
+        "openaiNextEdit.exclusions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "application",
+          "description": "Workspace-relative glob patterns excluded from suggestions and context."
+        },
+        "openaiNextEdit.anticipation": {
+          "type": "boolean",
+          "default": false,
+          "description": "Anticipate nearby edits using additional API requests."
+        },
+        "openaiNextEdit.contextExitDelayMs": {
+          "type": "integer",
+          "default": 1500,
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Delay in milliseconds before retriggering after leaving suggestion context."
+        },
+        "openaiNextEdit.retriggerOnContextExit": {
+          "type": "boolean",
+          "default": false,
+          "description": "Request another suggestion when the cursor leaves the current suggestion context."
         }
       }
     }
@@ -60,7 +218,7 @@
   "engines": {
     "node": "24.x",
     "pnpm": "12.8.1",
-    "vscode": "^1.105.0"
+    "vscode": "^1.144.0"
   },
   "packageManager": "pnpm@12.8.1",
   "enabledApiProposals": [

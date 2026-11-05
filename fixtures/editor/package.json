@@ -1,10 +1,42 @@
 {
   "name": "next-edit-editor-fixture",
+  "displayName": "Next Edit Editor Fixture",
   "version": "0.0.0",
   "private": true,
+  "description": "Controlled installed-editor checks for OpenAI Next Edit.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/costleya/vscode-openai-next-edit"
+  },
   "publisher": "costleya",
   "main": "./dist/extension.cjs",
+  "contributes": {
+    "configuration": {
+      "title": "Next Edit Editor Fixture",
+      "properties": {
+        "nextEditEditorFixture.disposableProfile": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Enable controlled checks only in a disposable profile. Checks temporarily use a fixture environment key and stop its product session until window reload."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "nextEditEditorFixture.run",
+        "title": "Next Edit Fixture: Run Installed Checks"
+      }
+    ]
+  },
+  "activationEvents": [
+    "onCommand:nextEditEditorFixture.run"
+  ],
   "engines": {
-    "vscode": "^1.105.0"
-  }
+    "vscode": "^1.144.0"
+  },
+  "enabledApiProposals": [
+    "inlineCompletionsAdditions"
+  ]
 }

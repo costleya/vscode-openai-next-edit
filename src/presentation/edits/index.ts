@@ -16,6 +16,7 @@ export interface VSCodeEditPreviewOptions {
   snapshot(): ForegroundSnapshot | undefined;
   editorForSnapshot(snapshot: ForegroundSnapshot): VSCode.TextEditor | undefined;
   lifecycle: { navigate(offset?: number): boolean; invalidate(): void };
+  isContextCurrent?(): boolean;
   /** The editor already applied the edit. Its text is normalized to the document's EOL. */
   onDidAccept(
     edit: ForegroundEdit,
@@ -170,6 +171,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
         !valid(value)
       )
         return [];
+      if (options.isContextCurrent && !options.isContextCurrent()) return [];
       return [value.item];
     },
     handleEndOfLifetime(item: VSCode.InlineCompletionItem, reason: NativeEnd) {

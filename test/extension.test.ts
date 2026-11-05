@@ -1,179 +1,9226 @@
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { performance as monotonicPerformance } from "node:perf_hooks";
+import fs, {
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+  symlinkSync,
+  realpathSync,
+  renameSync,
+  appendFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type * as VSCode from "vscode";
 
-const api = vi.hoisted(() => {
-  const registrations: { dispose: () => void }[] = [];
-  const registerInlineCompletionItemProvider = vi.fn();
-  const onDidChangeTextDocument = vi.fn();
-  class Disposable {
-    constructor(private readonly close: () => void) {}
-    dispose() {
-      this.close();
-    }
-    static from(...items: { dispose: () => void }[]) {
-      let disposed = false;
-      return new Disposable(() => {
-        if (disposed) return;
-        disposed = true;
-        items.forEach((item) => item.dispose());
-      });
-    }
-  }
-  class Range {
-    constructor(
-      public start: unknown,
-      public end: unknown,
-    ) {}
-  }
-  class InlineCompletionItem {
-    constructor(
-      public insertText: string,
-      public range: unknown,
-    ) {}
-  }
-  const register = () => {
-    const item = { dispose: vi.fn() };
-    registrations.push(item);
-    return item;
-  };
-  registerInlineCompletionItemProvider.mockImplementation(register);
-  onDidChangeTextDocument.mockImplementation(register);
+const vscodeMock = vi.hoisted(() => ({}));
+vi.mock("vscode", () => vscodeMock);
+import { activate, createExtensionSession, deactivate } from "../src/extension";
+import { HistoryTracker } from "../src/history";
+import * as completion from "../src/completion";
+import * as acceptanceModule from "../src/acceptance";
+import * as anticipationModule from "../src/anticipation";
+import * as contextModule from "../src/context";
+import * as gitContext from "../src/context/git";
+import * as lifecycleModule from "../src/lifecycle";
+import * as credentialModule from "../src/credentials";
+import type { SessionObservation } from "../src/shared/contracts";
+import * as edits from "../src/edits";
+import * as previewModule from "../src/presentation/edits";
+import * as providerModule from "../src/provider";
+
+function event<T>() {
+  const listeners = new Set<(value: T) => unknown>();
   return {
-    registrations,
-    languages: { registerInlineCompletionItemProvider },
-    workspace: { onDidChangeTextDocument },
-    Disposable,
-    Range,
-    InlineCompletionItem,
+    subscribe: (listener: (value: T) => unknown) => {
+      listeners.add(listener);
+      return { dispose: () => listeners.delete(listener) };
+    },
+    fire: (value: T) => Array.from(listeners, (listener) => listener(value)),
+    get size() {
+      return listeners.size;
+    },
   };
-});
+}
+function setup() {
+  const changes = event<any>();
+  const selection = event<any>();
+  const active = event<any>();
+  const windowState = event<any>();
+  const visible = event<any>();
+  const configuration = event<any>();
+  const opened = event<any>();
+  const closed = event<any>();
+  const folders = event<any>();
+  const diagnosticsChanged = event<any>();
+  const panelClosed = event<void>();
+  const settings: Record<string, unknown> = { apiKey: "test-key" };
+  const filesystem = { writable: true };
+  const editorEvents = { selectionDuringEdit: false };
+  let inlineProvider: any;
+  let editProvider: any;
+  let contentProvider: any;
+  const commands = new Map<string, (...args: any[]) => unknown>();
+  const uri = (path: string) => ({
+    scheme: "file",
+    fsPath: path,
+    toString: () => pathToFileURL(path).toString(),
+  });
+  const root = uri(process.cwd());
+  const document = {
+    uri: uri(`${process.cwd()}/src/extension.ts`),
+    version: 1,
+    languageId: "typescript",
+    text: "a😀bc",
+    getText() {
+      return this.text;
+    },
+    offsetAt(position: { line: number; character: number }) {
+      return (
+        this.text
+          .split("\n")
+          .slice(0, position.line)
+          .reduce((n, line) => n + line.length + 1, 0) + position.character
+      );
+    },
+    positionAt(offset: number) {
+      const parts = this.text.slice(0, offset).split("\n");
+      return { line: parts.length - 1, character: parts[parts.length - 1]!.length };
+    },
+  };
+  const position = (character: number) => ({ line: 0, character });
+  const editor = {
+    document,
+    selection: { active: position(3), start: position(1), end: position(3) },
+    selections: [1],
+    setDecorations: vi.fn(),
+    edit: async (callback: (builder: { replace: (range: any, text: string) => void }) => void) => {
+      callback({
+        replace: (range, text) => {
+          const start = document.offsetAt(range.start),
+            end = document.offsetAt(range.end);
+          document.text = document.text.slice(0, start) + text + document.text.slice(end);
+          document.version++;
+          changes.fire({
+            document,
+            contentChanges: [{ rangeOffset: start, rangeLength: end - start, text }],
+          });
+        },
+      });
+      if (editorEvents.selectionDuringEdit) selection.fire({ textEditor: editor });
+      return true;
+    },
+    visibleRanges: [],
+    revealRange: vi.fn(),
+  };
+  const disposable = () => ({ dispose: vi.fn() });
+  const api = {
+    EventEmitter: class {
+      event = () => disposable();
+      fire() {}
+      dispose() {}
+    },
+    Uri: {
+      parse: (value: string) => ({
+        scheme: value.split(":")[0],
+        fsPath: value.startsWith("file:") ? fileURLToPath(value) : "",
+        toString: () => value,
+      }),
+    },
+    Range: class {
+      constructor(
+        public start: unknown,
+        public end: unknown,
+      ) {}
+    },
+    Selection: class {
+      constructor(
+        public start: unknown,
+        public end: unknown,
+      ) {}
+      get active() {
+        return this.end;
+      }
+    },
+    ThemeColor: class {},
+    StatusBarAlignment: { Right: 1 },
+    ViewColumn: { Beside: 2 },
+    workspace: {
+      fs: { isWritableFileSystem: () => filesystem.writable },
+      workspaceFolders: [{ uri: root }],
+      getWorkspaceFolder: () => ({ uri: root }),
+      textDocuments: [document],
+      getConfiguration: () => ({
+        get: (key: string, fallback: unknown) => settings[key] ?? fallback,
+        inspect: (key: string) => ({ globalValue: settings[key] }),
+        update: vi.fn(),
+      }),
+      registerTextDocumentContentProvider: (_scheme: string, provider: unknown) => {
+        contentProvider = provider;
+        return disposable();
+      },
+      openTextDocument: vi.fn(async (uri) => ({ uri })),
+      onDidOpenTextDocument: opened.subscribe,
+      onDidCloseTextDocument: closed.subscribe,
+      onDidChangeWorkspaceFolders: folders.subscribe,
+      onDidChangeTextDocument: changes.subscribe,
+      onDidChangeConfiguration: configuration.subscribe,
+    },
+    window: {
+      activeTextEditor: editor,
+      state: { focused: true },
+      showTextDocument: vi.fn(),
+      createStatusBarItem: () => ({ ...disposable(), show: vi.fn() }),
+      createOutputChannel: () => ({ ...disposable(), appendLine: vi.fn(), show: vi.fn() }),
+      createTextEditorDecorationType: disposable,
+      createWebviewPanel: () => ({
+        ...disposable(),
+        webview: { html: "" },
+        onDidDispose: panelClosed.subscribe,
+      }),
+      onDidChangeTextEditorSelection: selection.subscribe,
+      onDidChangeActiveTextEditor: active.subscribe,
+      onDidChangeWindowState: windowState.subscribe,
+      onDidChangeTextEditorVisibleRanges: visible.subscribe,
+    },
+    languages: {
+      getDiagnostics: vi.fn().mockReturnValue([]),
+      onDidChangeDiagnostics: diagnosticsChanged.subscribe,
+      registerInlineCompletionItemProvider: (
+        _selector: unknown,
+        provider: unknown,
+        metadata?: unknown,
+      ) => {
+        if (metadata) editProvider = provider;
+        else inlineProvider = provider;
+        return disposable();
+      },
+    },
+    commands: {
+      registerCommand: (id: string, handler: (...args: any[]) => unknown) => {
+        if (commands.has(id)) throw new Error(`duplicate command ${id}`);
+        commands.set(id, handler);
+        return { dispose: () => commands.delete(id) };
+      },
+      executeCommand: vi.fn((id: string, ...args: unknown[]) => commands.get(id)?.(...args)),
+    },
+    TextDocumentChangeReason: { Undo: 1, Redo: 2 },
+    EndOfLine: { LF: 1, CRLF: 2 },
+  };
+  const context = {
+    subscriptions: [] as VSCode.Disposable[],
+    workspaceState: { get: () => undefined, update: async () => {} },
+  };
+  return {
+    api: api as unknown as Omit<typeof VSCode, "languages"> & {
+      languages: Omit<typeof VSCode.languages, "getDiagnostics"> & {
+        getDiagnostics: typeof api.languages.getDiagnostics;
+      };
+      workspace: { -readonly [K in keyof typeof VSCode.workspace]: (typeof VSCode.workspace)[K] };
+      window: { -readonly [K in keyof typeof VSCode.window]: (typeof VSCode.window)[K] };
+    },
+    context: context as unknown as {
+      -readonly [K in keyof VSCode.ExtensionContext]: VSCode.ExtensionContext[K];
+    },
+    document,
+    editor,
+    changes,
+    selection,
+    active,
+    configuration,
+    windowState,
+    opened,
+    closed,
+    folders,
+    diagnosticsChanged,
+    panelClosed,
+    settings,
+    filesystem,
+    editorEvents,
+    get contentProvider() {
+      return contentProvider;
+    },
+    get inlineProvider() {
+      return inlineProvider;
+    },
+    get editProvider() {
+      return editProvider;
+    },
+    commands,
+  };
+}
 
-vi.mock("vscode", () => api);
+function recentFixture() {
+  const h = setup();
+  const directory = mkdtempSync(join(tmpdir(), "next-edit-recent-"));
+  const asUri = (file: string) => ({
+    scheme: "file",
+    fsPath: file,
+    toString: () => pathToFileURL(file).toString(),
+  });
+  const root = asUri(directory),
+    active = asUri(join(directory, "a.ts")),
+    related = asUri(join(directory, "b.ts"));
+  writeFileSync(active.fsPath, 'import { b } from "./b";\nconst x = b;');
+  writeFileSync(related.fsPath, "export const b = 'disk-old';");
+  h.document.uri = active;
+  h.document.text = 'import { b } from "./b";\nconst x = b;';
+  h.editor.selection = {
+    start: { line: 0, character: 0 },
+    end: { line: 0, character: 1 },
+    active: { line: 0, character: 1 },
+  };
+  const openRelated = {
+    uri: related,
+    version: 1,
+    languageId: "typescript",
+    text: "export const b = 'unsaved';",
+    getText() {
+      return this.text;
+    },
+  };
+  const docs = h.api.workspace.textDocuments as unknown as object[];
+  docs.push(openRelated);
+  h.api.workspace.workspaceFolders = [
+    { uri: root, name: "fixture", index: 0 } as unknown as VSCode.WorkspaceFolder,
+  ];
+  h.api.workspace.getWorkspaceFolder = (() => ({
+    uri: root,
+    name: "fixture",
+    index: 0,
+  })) as unknown as typeof h.api.workspace.getWorkspaceFolder;
+  const state = new Map<string, unknown>();
+  h.context.workspaceState = {
+    get: (key: string) => state.get(key),
+    update: async (key: string, value: unknown) => {
+      state.set(key, value);
+    },
+    keys: () => [...state.keys()],
+    setKeysForSync: () => {},
+  } as unknown as VSCode.Memento;
+  const envelope = {
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+      },
+    ],
+  };
+  const fetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify(envelope)));
+  const relatedFrom = (call: number) => {
+    const payload = JSON.parse(String(fetch.mock.calls[call][1].body));
+    const parts = payload.input[0].content.map((part: { text: string }) => JSON.parse(part.text));
+    return parts.find((part: { related?: unknown }) => part.related).related as {
+      path: string;
+      text: string;
+    }[];
+  };
+  return {
+    h,
+    directory,
+    active,
+    related,
+    openRelated,
+    docs,
+    state,
+    fetch,
+    relatedFrom,
+    cleanup: () => rmSync(directory, { recursive: true, force: true }),
+  };
+}
 
-import { activate, createFoundation, deactivate } from "../src/extension";
+function fixtureGit(directory: string, ...args: string[]): string {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+  );
+  Object.assign(env, {
+    GIT_AUTHOR_NAME: "Fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.test",
+    GIT_COMMITTER_NAME: "Fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.test",
+  });
+  return execFileSync("git", args, { cwd: directory, env, encoding: "utf8", stdio: "pipe" });
+}
 
-afterEach(() => {
-  deactivate();
-  api.registrations.length = 0;
-  api.languages.registerInlineCompletionItemProvider.mockClear();
-  api.workspace.onDidChangeTextDocument.mockClear();
-});
-
-describe("extension foundation", () => {
-  it("forwards editor snapshots and changes and maps a result to a preview", async () => {
-    const request = vi.fn().mockResolvedValue({ text: "new", range: { start: 1, end: 3 } });
-    const onChange = vi.fn();
-    const session = createFoundation(api as unknown as typeof VSCode, request, onChange);
-    const provider = api.languages.registerInlineCompletionItemProvider.mock.calls[0][1];
-    const listener = api.workspace.onDidChangeTextDocument.mock.calls[0][0];
-    const document = {
-      uri: { toString: () => "file:///example.ts" },
-      version: 7,
-      getText: () => "a😀b",
-      offsetAt: () => 3,
-      positionAt: (offset: number) => ({ line: 0, character: offset }),
-    };
-    const preview = await provider.provideInlineCompletionItems(document, {
-      line: 0,
-      character: 3,
+describe("extension editor boundary", () => {
+  let savedFetch: typeof globalThis.fetch;
+  let unexpectedFetch: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    vi.spyOn(gitContext, "getGitContextState").mockResolvedValue("existing");
+    savedFetch = globalThis.fetch;
+    unexpectedFetch = vi
+      .fn()
+      .mockRejectedValue(new Error("Unexpected network request in extension test"));
+    globalThis.fetch = unexpectedFetch as typeof globalThis.fetch;
+  });
+  afterEach(() => {
+    try {
+      expect(unexpectedFetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      globalThis.fetch = savedFetch;
+      vi.restoreAllMocks();
+    }
+  });
+  it("captures current document and UTF-16 selection and advances configuration revision only for relevant changes", () => {
+    const h = setup();
+    const session = createExtensionSession(h.api, h.context);
+    const first = session.snapshot()!;
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(first).toMatchObject({
+      uri: h.document.uri.toString(),
+      workspace: pathToFileURL(process.cwd()).toString(),
+      version: 1,
+      text: "a😀bc",
+      languageId: "typescript",
+      cursor: 3,
+      selection: { start: 1, end: 3 },
+      configurationRevision: 0,
     });
-    expect(request).toHaveBeenCalledExactlyOnceWith({
-      uri: "file:///example.ts",
-      version: 7,
-      text: "a😀b",
+    h.document.text = "new";
+    h.document.version = 2;
+    h.configuration.fire({ affectsConfiguration: () => false });
+    expect(session.snapshot()?.configurationRevision).toBe(0);
+    h.configuration.fire({ affectsConfiguration: () => true });
+    expect(session.snapshot()).toMatchObject({ version: 2, text: "new", configurationRevision: 1 });
+    expect(first).toMatchObject({ version: 1, text: "a😀bc", configurationRevision: 0 });
+    session.dispose();
+  });
+
+  it("cancels an in-flight request on editor change and ignores its late result", async () => {
+    const h = setup();
+    let resolve!: (value: { start: number; end: number; text: string }) => void;
+    let entered!: (signal: AbortSignal) => void;
+    const started = new Promise<AbortSignal>((r) => {
+      entered = r;
+    });
+    const request = vi.fn((_snapshot, signal: AbortSignal) => {
+      entered(signal);
+      return new Promise<{ start: number; end: number; text: string }>((r) => {
+        resolve = r;
+      });
+    });
+    const session = createExtensionSession(h.api, h.context, { request });
+    const work = session.trigger("manual");
+    const signal = await started;
+    h.selection.fire({ textEditor: h.editor });
+    expect(signal.aborted).toBe(true);
+    resolve({ start: 3, end: 3, text: "late" });
+    await work;
+    expect(h.api.commands.executeCommand).not.toHaveBeenCalledWith(
+      "editor.action.inlineSuggest.trigger",
+    );
+    session.dispose();
+  });
+
+  it("disposes registrations and listeners once and permits a fresh activation", () => {
+    const h = setup();
+    const first = createExtensionSession(h.api, h.context);
+    for (const id of [
+      "requestSuggestion",
+      "acceptSuggestion",
+      "dismissSuggestion",
+      "navigateSuggestion",
+    ]) {
+      expect(h.commands.has(`openaiNextEdit.${id}`)).toBe(true);
+    }
+    expect(h.changes.size).toBeGreaterThan(0);
+    first.dispose();
+    first.dispose();
+    expect(h.commands.size).toBe(0);
+    expect(h.changes.size).toBe(0);
+    expect(h.selection.size).toBe(0);
+    const second = createExtensionSession(h.api, h.context);
+    expect(h.commands.has("openaiNextEdit.acceptSuggestion")).toBe(true);
+    second.dispose();
+    expect(h.commands.size).toBe(0);
+  });
+
+  it.each([
+    ["disabled", { enabled: false }],
+    ["missing credentials", { apiKey: "" }],
+    ["excluded", { exclusions: ["**"] }],
+    ["invalid exclusions", { exclusions: [42] }],
+  ])("does not request when %s and recovers after settings change", async (_name, settings) => {
+    const h = setup();
+    Object.assign(h.settings, settings);
+    const oldKey = process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      expect(request).not.toHaveBeenCalled();
+      Object.assign(h.settings, { enabled: true, apiKey: "test-key", exclusions: [] });
+      h.configuration.fire({ affectsConfiguration: () => true });
+      await session.trigger("manual");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      if (oldKey !== undefined) process.env.OPENAI_API_KEY = oldKey;
+      session.dispose();
+    }
+  });
+
+  it("does not request without an active editor or when the window loses focus", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    h.api.window.activeTextEditor = undefined;
+    expect(session.snapshot()).toBeUndefined();
+    await session.trigger("manual");
+    h.api.window.activeTextEditor = h.editor as unknown as VSCode.TextEditor;
+    h.api.window.state = { focused: false, active: false };
+    h.windowState.fire({ focused: false });
+    await session.trigger("manual");
+    expect(request).not.toHaveBeenCalled();
+    session.dispose();
+  });
+
+  it("presents an inline insertion, exposes a native item and dismisses it on rejection", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+    });
+    await session.trigger("manual");
+    expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+      "editor.action.inlineSuggest.trigger",
+    );
+    const items = h.inlineProvider.provideInlineCompletionItems(
+      h.document,
+      position,
+      {},
+      { isCancellationRequested: false },
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      insertText: "next",
+      command: { command: "openaiNextEdit.acknowledgeInline" },
+    });
+    h.inlineProvider.handleEndOfLifetime(items[0], { kind: 1 });
+    expect(h.api.commands.executeCommand).toHaveBeenCalledWith("editor.action.inlineSuggest.hide");
+    expect(
+      h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      ),
+    ).toEqual([]);
+    session.dispose();
+  });
+
+  it.each([
+    ["\n", false],
+    ["\r\n", false],
+    ["\r\n", true],
+  ] as const)(
+    "records native replacement acceptance with %j line endings and editor moved: %s",
+    async (eol, moved) => {
+      const h = setup();
+      h.document.text = "old";
+      Object.assign(h.document, { eol: eol === "\r\n" ? 2 : 1 });
+      const cursor = { line: 0, character: 0 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+      const session = createExtensionSession(h.api, h.context, {
+        request: async () => ({ start: 0, end: 3, text: "new\nline", postApplyCursor: 5 }),
+      });
+      try {
+        await session.trigger("manual");
+        const [item] = h.editProvider.provideInlineCompletionItems(
+          h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        );
+        expect(item).toMatchObject({ insertText: "new\nline", isInlineEdit: true });
+        h.document.text = `new${eol}line`;
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 0, rangeLength: 3, text: h.document.text }],
+        });
+        if (moved) {
+          const target = h.document.positionAt(6);
+          h.editor.selection = { active: target, start: target, end: target };
+          h.selection.fire({ textEditor: h.editor });
+        }
+        h.commands.get(item.command.command)!(...item.command.arguments);
+        expect(classify).toHaveBeenCalledOnce();
+        expect(classify.mock.results[0].value).toBe(true);
+        expect(h.editor.selection.active).toEqual(h.document.positionAt(eol === "\r\n" ? 6 : 5));
+      } finally {
+        session.dispose();
+        classify.mockRestore();
+      }
+    },
+  );
+
+  it("does not classify a native edit when its acceptance token was withheld", async () => {
+    const h = setup();
+    h.document.text = "old";
+    const cursor = { line: 0, character: 0 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const createAcceptance = acceptanceModule.createAcceptanceController;
+    const observePreview = vi.fn(() => undefined);
+    const controller = vi
+      .spyOn(acceptanceModule, "createAcceptanceController")
+      .mockImplementation((host) => ({ ...createAcceptance(host), observePreview }));
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 0, end: 3, text: "new" }),
+    });
+    try {
+      await session.trigger("manual");
+      expect(observePreview).toHaveBeenCalledOnce();
+      const [item] = h.editProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "new";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 3, text: "new" }],
+      });
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(classify).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+      controller.mockRestore();
+    }
+  });
+
+  it("does not request without workspace folders", async () => {
+    const h = setup();
+    h.api.workspace.workspaceFolders = undefined;
+    const request = vi.fn();
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("abandons selection lookup when focus changes during history eligibility", async () => {
+    const f = recentFixture();
+    f.h.settings.anticipation = true;
+    const request = vi.fn();
+    const session = createExtensionSession(f.h.api, f.h.context, { request });
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    try {
+      const before = f.openRelated.text;
+      f.openRelated.text += " ";
+      f.openRelated.version++;
+      f.h.changes.fire({
+        document: f.openRelated,
+        contentChanges: [{ rangeOffset: before.length, rangeLength: 0, text: " " }],
+      });
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.h.closed.fire(f.openRelated);
+      vi.mocked(gitContext.getGitContextState).mockImplementation(async (uri) => {
+        if (uri === f.related.toString()) {
+          entered();
+          await gate;
+        }
+        return "existing";
+      });
+      const cursor = { line: 0, character: 0 };
+      f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const lookup = f.h.selection.fire({ textEditor: f.h.editor });
+      await started;
+      f.h.api.window.state = { focused: false, active: false };
+      f.h.windowState.fire({ focused: false });
+      release();
+      await Promise.all(lookup);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      release();
+      session.dispose();
+      f.cleanup();
+    }
+  });
+
+  it.each(["editor closes", "history lookup aborts"] as const)(
+    "does not dispatch speculation when %s during preparation",
+    async (scenario) => {
+      const f = recentFixture();
+      f.h.settings.anticipation = true;
+      f.h.document.text = "a\nnext";
+      const cursor = { line: 0, character: 1 };
+      f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const request = vi.fn().mockResolvedValue({ start: 1, end: 1, text: "!" });
+      let finished!: () => void, entered!: () => void, release!: () => void;
+      const done = new Promise<void>((resolve) => {
+        finished = resolve;
+      });
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const create = anticipationModule.createAnticipationCoordinator;
+      vi.spyOn(anticipationModule, "createAnticipationCoordinator").mockImplementation((host) =>
+        create({
+          ...host,
+          prepare: async (target, signal) => {
+            if (scenario === "editor closes") f.h.api.window.activeTextEditor = undefined;
+            try {
+              return await host.prepare(target, signal);
+            } finally {
+              finished();
+            }
+          },
+        }),
+      );
+      const session = createExtensionSession(f.h.api, f.h.context, { request });
+      try {
+        const before = f.openRelated.text;
+        f.openRelated.text += " ";
+        f.openRelated.version++;
+        f.h.changes.fire({
+          document: f.openRelated,
+          contentChanges: [{ rangeOffset: before.length, rangeLength: 0, text: " " }],
+        });
+        f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+        f.h.closed.fire(f.openRelated);
+        await session.trigger("manual");
+        if (scenario === "history lookup aborts") {
+          vi.mocked(gitContext.getGitContextState).mockImplementation(async (uri) => {
+            if (uri === f.related.toString()) {
+              entered();
+              await gate;
+            }
+            return "existing";
+          });
+        }
+        await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        if (scenario === "history lookup aborts") {
+          await started;
+          f.h.api.window.state = { focused: false, active: false };
+          f.h.windowState.fire({ focused: false });
+          release();
+        }
+        await done;
+        expect(request).toHaveBeenCalledOnce();
+      } finally {
+        release();
+        session.dispose();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("does not dispatch with history captured before a later edit", async () => {
+    const h = setup();
+    let earlier: unknown;
+    const create = lifecycleModule.createForegroundCoordinator;
+    vi.spyOn(lifecycleModule, "createForegroundCoordinator").mockImplementation((host) =>
+      create({
+        ...host,
+        history: async (snapshot, signal) => {
+          const current = await host.history(snapshot, signal);
+          if (earlier === undefined) {
+            earlier = current;
+            return current;
+          }
+          return earlier;
+        },
+      }),
+    );
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      expect(request).toHaveBeenCalledOnce();
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await session.trigger("manual");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("adopts a native edit navigation selection without losing the preview", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 },
+      target = { line: 0, character: 0 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 0, end: 1, text: "A" }),
+    });
+    try {
+      await session.trigger("manual");
+      h.editor.selection = { active: target, start: target, end: target };
+      await Promise.all(h.selection.fire({ textEditor: h.editor, kind: undefined }));
+      expect(
+        h.editProvider.provideInlineCompletionItems(
+          h.document,
+          target,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toHaveLength(1);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("A😀bc");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("preserves the active preview when another editor selection changes", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      h.selection.fire({ textEditor: { ...h.editor } });
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items).toHaveLength(1);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("does not advertise an inline item canceled during native handoff", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      let checks = 0;
+      const cancellation = {
+        get isCancellationRequested() {
+          return ++checks >= 3;
+        },
+      };
+      expect(
+        h.inlineProvider.provideInlineCompletionItems(h.document, cursor, {}, cancellation),
+      ).toEqual([]);
+      expect(checks).toBeGreaterThanOrEqual(3);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("does not publish a failed request and recovers for the next request", async () => {
+    const h = setup();
+    const request = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("network"))
+      .mockResolvedValueOnce({ start: 3, end: 3, text: "ok" });
+    const session = createExtensionSession(h.api, h.context, { request });
+    await session.trigger("manual");
+    expect(h.api.commands.executeCommand).not.toHaveBeenCalledWith(
+      "editor.action.inlineSuggest.trigger",
+    );
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    await session.trigger("manual");
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+      "editor.action.inlineSuggest.trigger",
+    );
+    session.dispose();
+  });
+
+  it("applies a suggestion once through the accept command and tracks the resulting version", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+    });
+    await session.trigger("manual");
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀nextbc");
+    expect(h.document.version).toBe(2);
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.version).toBe(2);
+    session.dispose();
+  });
+
+  it("suppresses delayed automatic requests after disposal", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "changed";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 5, text: "changed" }],
+      });
+      session.dispose();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("invalidates an in-flight request on configuration change and on disposal", async () => {
+    for (const action of ["configuration", "dispose"] as const) {
+      const h = setup();
+      let entered!: (signal: AbortSignal) => void;
+      let resolve!: (edit: undefined) => void;
+      const started = new Promise<AbortSignal>((done) => {
+        entered = done;
+      });
+      const session = createExtensionSession(h.api, h.context, {
+        request: (_snapshot, signal) => {
+          entered(signal);
+          return new Promise<undefined>((done) => {
+            resolve = done;
+          });
+        },
+      });
+      const work = session.trigger("manual");
+      const signal = await started;
+      if (action === "configuration") h.configuration.fire({ affectsConfiguration: () => true });
+      else session.dispose();
+      expect(signal.aborted).toBe(true);
+      resolve(undefined);
+      await work;
+      session.dispose();
+    }
+  });
+
+  it("acknowledges a native insertion only after the matching document change", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+    });
+    await session.trigger("manual");
+    const [item] = h.inlineProvider.provideInlineCompletionItems(
+      h.document,
+      position,
+      {},
+      { isCancellationRequested: false },
+    );
+    expect(item.command.arguments).toHaveLength(1);
+    h.document.text = "a😀nextbc";
+    h.document.version++;
+    h.changes.fire({
+      document: h.document,
+      contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "next" }],
+    });
+    const after = { line: 0, character: 7 };
+    h.editor.selection = { active: after, start: after, end: after };
+    h.selection.fire({ textEditor: h.editor });
+    h.commands.get(item.command.command)!(...item.command.arguments);
+    expect(h.api.commands.executeCommand).toHaveBeenCalledWith("editor.action.inlineSuggest.hide");
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀nextbc");
+    expect(h.document.version).toBe(2);
+    session.dispose();
+  });
+
+  it("rejects a stale suggestion when the editor changes before accepting", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+    });
+    await session.trigger("manual");
+    h.document.version++;
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀bc");
+    session.dispose();
+  });
+
+  it("previews a nonlocal edit and clears it when dismissed", async () => {
+    const h = setup();
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 0, end: 1, text: "A" }),
+    });
+    await session.trigger("manual");
+    const items = () =>
+      h.editProvider.provideInlineCompletionItems(
+        h.document,
+        h.editor.selection.active,
+        {},
+        { isCancellationRequested: false },
+      );
+    expect(items()).toHaveLength(1);
+    await h.commands.get("openaiNextEdit.dismissSuggestion")!();
+    expect(items()).toEqual([]);
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀bc");
+    session.dispose();
+  });
+
+  it("coalesces a burst of document events into one automatic request", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "a😀bcd";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 5, rangeLength: 0, text: "d" }],
+      });
+      h.document.text = "a😀bcde";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 6, rangeLength: 0, text: "e" }],
+      });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(request).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(request).toHaveBeenCalledOnce();
+      expect(request.mock.calls[0][0]).toMatchObject({ text: "a😀bcde", version: 3 });
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-triggers after leaving a suggestion only when configured and after its delay", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    h.settings.retriggerOnContextExit = true;
+    h.settings.contextExitDelayMs = 50;
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 3, end: 3, text: "x" })
+      .mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      const next = { line: 0, character: 4 };
+      h.editor.selection = { active: next, start: next, end: next };
+      h.selection.fire({ textEditor: h.editor });
+      await vi.advanceTimersByTimeAsync(49);
+      expect(request).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(request.mock.calls[1][0].cursor).toBe(4);
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      const eligibility = entries.filter(
+        (entry: { stage: string }) => entry.stage === "eligibility",
+      );
+      expect(eligibility).toHaveLength(2);
+      expect(eligibility[1].requestId).not.toBe(eligibility[0].requestId);
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("invalidates a suggestion on document close or active-editor change", async () => {
+    for (const eventName of ["closed", "active"] as const) {
+      const h = setup();
+      const position = { line: 0, character: 3 };
+      h.editor.selection = { active: position, start: position, end: position };
+      const session = createExtensionSession(h.api, h.context, {
+        request: async () => ({ start: 3, end: 3, text: "x" }),
+      });
+      await session.trigger("manual");
+      h[eventName].fire(eventName === "closed" ? h.document : h.editor);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀bc");
+      session.dispose();
+    }
+  });
+
+  it("does not speculate by default after accepting an edit", async () => {
+    const h = setup();
+    h.document.text = "a\nnext";
+    const position = { line: 0, character: 1 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 1, end: 1, text: "!" }),
+    });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a!\nnext");
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("aborts pending speculation when configuration changes and discards the late result", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\nnext";
+    const position = { line: 0, character: 1 };
+    h.editor.selection = { active: position, start: position, end: position };
+    let entered!: (signal: AbortSignal) => void;
+    let resolve!: (edit: { start: number; end: number; text: string }) => void;
+    const started = new Promise<AbortSignal>((done) => {
+      entered = done;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+      .mockImplementationOnce((_snapshot, signal) => {
+        entered(signal);
+        return new Promise((done) => {
+          resolve = done;
+        });
+      });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      const signal = await started;
+      h.configuration.fire({ affectsConfiguration: () => true });
+      expect(signal.aborted).toBe(true);
+      resolve({ start: 3, end: 7, text: "later" });
+      const target = { line: 1, character: 0 };
+      h.editor.selection = { active: target, start: target, end: target };
+      h.selection.fire({ textEditor: h.editor });
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a!\nnext");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("passes an immutable workspace snapshot to the request callback", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    await session.trigger("manual");
+    const captured = request.mock.calls[0][0];
+    expect(Object.isFrozen(captured)).toBe(true);
+    expect(captured).toMatchObject({
+      workspace: pathToFileURL(process.cwd()).toString(),
+      text: "a😀bc",
+      version: 1,
       cursor: 3,
     });
-    expect(preview).toEqual([
-      new api.InlineCompletionItem(
-        "new",
-        new api.Range({ line: 0, character: 1 }, { line: 0, character: 3 }),
-      ),
-    ]);
-    listener({
-      document: { ...document, version: 8 },
-      contentChanges: [{ rangeOffset: 1, rangeLength: 2, text: "x" }],
-    });
-    expect(onChange).toHaveBeenCalledExactlyOnceWith({
-      uri: "file:///example.ts",
-      version: 8,
-      changes: [{ rangeOffset: 1, rangeLength: 2, text: "x" }],
-    });
-    session.dispose();
-    expect(api.registrations.map((item) => vi.mocked(item.dispose).mock.calls.length)).toEqual([
-      1, 1,
-    ]);
-  });
-
-  it("returns no preview when the request has no result", async () => {
-    const session = createFoundation(
-      api as unknown as typeof VSCode,
-      async () => undefined,
-      () => {},
-    );
-    const provider = api.languages.registerInlineCompletionItemProvider.mock.calls[0][1];
-    const document = {
-      uri: { toString: () => "file:///empty" },
-      version: 1,
-      getText: () => "",
-      offsetAt: () => 0,
-    };
-    expect(await provider.provideInlineCompletionItems(document, {})).toEqual([]);
+    h.document.text = "changed";
+    expect(captured.text).toBe("a😀bc");
     session.dispose();
   });
 
-  it("does not preview captured offsets after the document changes", async () => {
-    let resolve!: (result: { text: string; range: { start: number; end: number } }) => void;
-    const request = vi.fn(
-      () =>
-        new Promise<{ text: string; range: { start: number; end: number } }>((done) => {
-          resolve = done;
+  it.each(["continuation", "next-edit"] as const)(
+    "routes %s through the real provider and presents its result",
+    async (route) => {
+      const h = setup();
+      h.document.text = route === "continuation" ? "const value = " : "old value";
+      const start = route === "continuation" ? h.document.text.length : 0;
+      const end = route === "continuation" ? start : 3;
+      h.editor.selection = {
+        start: { line: 0, character: start },
+        end: { line: 0, character: end },
+        active: { line: 0, character: end },
+      };
+      const output =
+        route === "continuation"
+          ? "42"
+          : JSON.stringify({ kind: "edit", anchor: "old", occurrence: 0, replacement: "new" });
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: output }],
+              },
+            ],
+          }),
+        ),
+      );
+      vi.stubGlobal("fetch", fetch);
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        expect(fetch).toHaveBeenCalledOnce();
+        const [url, init] = fetch.mock.calls[0];
+        expect(String(url)).toBe("https://api.openai.com/v1/responses");
+        expect(new Headers(init.headers).get("authorization")).toBe("Bearer test-key");
+        if (route === "continuation")
+          expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+            "editor.action.inlineSuggest.trigger",
+          );
+        else
+          expect(
+            h.editProvider.provideInlineCompletionItems(
+              h.document,
+              h.editor.selection.active,
+              {},
+              { isCancellationRequested: false },
+            ),
+          ).toHaveLength(1);
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("handles a provider failure and permits a subsequent successful request", async () => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const position = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: position, start: position, end: position };
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("error", { status: 500 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: "42" }],
+              },
+            ],
+          }),
+        ),
+      );
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      expect(h.api.commands.executeCommand).not.toHaveBeenCalledWith(
+        "editor.action.inlineSuggest.trigger",
+      );
+      await session.trigger("manual");
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+        "editor.action.inlineSuggest.trigger",
+      );
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reuses a completed speculative edit when the cursor reaches its target", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\nnext";
+    const position = { line: 0, character: 1 };
+    h.editor.selection = { active: position, start: position, end: position };
+    let entered!: () => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+      .mockImplementationOnce(async () => {
+        entered();
+        return { start: 3, end: 7, text: "later" };
+      });
+    let lookupStarted: number | undefined;
+    let handedOff: number | undefined;
+    let handoffRequestId: number | undefined;
+    const observed: SessionObservation[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        observed.push(event);
+        if (
+          lookupStarted !== undefined &&
+          handedOff === undefined &&
+          event.scopeKind === "automatic" &&
+          event.stage === "provider-handoff"
+        ) {
+          handedOff = monotonicPerformance.now();
+          handoffRequestId = event.requestId;
+        }
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await started;
+      await new Promise<void>((done) => setImmediate(done));
+      const target = { line: 1, character: 0 };
+      lookupStarted = monotonicPerformance.now();
+      h.editor.selection = { active: target, start: target, end: target };
+      await Promise.all(h.selection.fire({ textEditor: h.editor }));
+      await session.trigger("automatic");
+      expect(
+        h.editProvider.provideInlineCompletionItems(
+          h.document,
+          target,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toHaveLength(1);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a!\nlater");
+      expect(request).toHaveBeenCalledTimes(2);
+      const events = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      const accepted = events.filter((event: { stage: string }) => event.stage === "accepted");
+      expect(accepted).toHaveLength(2);
+      expect(events).toContainEqual(
+        expect.objectContaining({ stage: "provider-handoff", requestId: accepted[1].requestId }),
+      );
+      expect(events.filter((event: { stage: string }) => event.stage === "request-start")).toEqual(
+        [],
+      );
+      expect(handedOff).toBeDefined();
+      const lookups = observed.filter(
+        (event) =>
+          event.scopeKind === "automatic" &&
+          event.stage === "anticipation" &&
+          (event.reason === "reused" || event.reason === "cache-miss"),
+      );
+      const hits = lookups.filter((event) => event.reason === "reused").length;
+      const misses = lookups.filter((event) => event.reason === "cache-miss").length;
+      expect(hits).toBeGreaterThan(0);
+      expect(observed).toContainEqual(
+        expect.objectContaining({
+          scopeKind: "automatic",
+          stage: "anticipation",
+          reason: "reused",
+          requestId: handoffRequestId,
         }),
-    );
-    const session = createFoundation(api as unknown as typeof VSCode, request, () => {});
-    const provider = api.languages.registerInlineCompletionItemProvider.mock.calls[0][1];
-    let text = "original";
-    const document = {
-      uri: { toString: () => "file:///example.ts" },
-      version: 1,
-      getText: () => text,
-      offsetAt: () => 0,
-      positionAt: (offset: number) => ({ line: 0, character: offset }),
-    };
-    const pending = provider.provideInlineCompletionItems(document, {});
-    expect(request).toHaveBeenCalledExactlyOnceWith({
-      uri: "file:///example.ts",
-      version: 1,
-      text: "original",
-      cursor: 0,
+      );
+      const measuredRemainingWaitMs = handedOff! - lookupStarted;
+      expect(Number.isFinite(measuredRemainingWaitMs)).toBe(true);
+      expect(measuredRemainingWaitMs).toBeGreaterThanOrEqual(0);
+      process.stdout.write(
+        JSON.stringify({
+          measurement: "completed-speculation-remaining-wait",
+          sampleCount: 1,
+          clock: "node:perf_hooks performance.now",
+          boundary: "before target selection assignment to provider-handoff diagnostic callback",
+          measuredRemainingWaitMs,
+          automaticLookupCount: lookups.length,
+          hits,
+          misses,
+          requestCount: request.mock.calls.length,
+          acceptedCount: accepted.length,
+          finalDocument: h.document.text,
+        }) + "\n",
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("honors a delayed rejection when VS Code re-requests the same inline suggestion", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
     });
-    text = "changed";
-    document.version = 2;
-    resolve({ text: "replacement", range: { start: 0, end: 8 } });
-    expect(await pending).toEqual([]);
+    await session.trigger("manual");
+    const provide = () =>
+      h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+    const [first] = provide();
+    expect(provide()).toHaveLength(1);
+    h.inlineProvider.handleEndOfLifetime(first, { kind: 1 });
+    expect(provide()).toEqual([]);
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀bc");
     session.dispose();
   });
 
-  it("disposes registrations on replacement and deactivation, then can activate again", async () => {
-    const context = { subscriptions: [] } as unknown as VSCode.ExtensionContext;
-    activate(context);
-    const provider = api.languages.registerInlineCompletionItemProvider.mock.calls[0][1];
-    const document = {
-      uri: { toString: () => "file:///example.ts" },
-      version: 1,
-      getText: () => "example",
-      offsetAt: () => 0,
-    };
-    expect(await provider.provideInlineCompletionItems(document, {})).toEqual([]);
-    activate(context);
-    expect(api.registrations.map((item) => vi.mocked(item.dispose).mock.calls.length)).toEqual([
-      1, 1, 0, 0,
-    ]);
+  it("does not accept a hidden inline suggestion after an incompatible completion widget item", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+    });
+    await session.trigger("manual");
+    const items = h.inlineProvider.provideInlineCompletionItems(
+      h.document,
+      position,
+      { selectedCompletionInfo: { range: { start: position, end: position }, text: "other" } },
+      { isCancellationRequested: false },
+    );
+    expect(items).toEqual([]);
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀bc");
+    session.dispose();
+  });
+
+  it("retains a navigated edit when the expected selection event arrives asynchronously", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 0, end: 1, text: "A" }),
+    });
+    await session.trigger("manual");
+    expect(h.commands.get("openaiNextEdit.navigateSuggestion")!()).toBe(true);
+    h.selection.fire({ textEditor: h.editor });
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("A😀bc");
+    session.dispose();
+  });
+
+  it("does not dispatch for a read-only filesystem and recovers when writable", async () => {
+    const h = setup();
+    h.filesystem.writable = false;
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    expect(session.snapshot()?.readOnly).toBe(true);
+    await session.trigger("manual");
+    expect(request).not.toHaveBeenCalled();
+    h.filesystem.writable = true;
+    await session.trigger("manual");
+    expect(request).toHaveBeenCalledOnce();
+    session.dispose();
+  });
+
+  it.each(["old", "new"] as const)(
+    "retains the remaining inline suggestion when document event sees the %s caret",
+    async (caretAtChange) => {
+      const h = setup();
+      const initial = { line: 0, character: 3 },
+        moved = { line: 0, character: 4 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "next" });
+      const session = createExtensionSession(h.api, h.context, { request });
+      await session.trigger("manual");
+      h.document.text = "a😀nbc";
+      h.document.version++;
+      if (caretAtChange === "new") h.editor.selection = { active: moved, start: moved, end: moved };
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        moved,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items).toHaveLength(1);
+      expect(items[0].insertText).toBe("ext");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀nextbc");
+      const events = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      const accepted = events.find((event: { stage: string }) => event.stage === "accepted");
+      expect(events).toContainEqual(
+        expect.objectContaining({ stage: "provider-handoff", requestId: accepted.requestId }),
+      );
+      expect(events.filter((event: { stage: string }) => event.stage === "request-start")).toEqual(
+        [],
+      );
+      expect(request).toHaveBeenCalledOnce();
+      session.dispose();
+    },
+  );
+
+  it("replaces prior activation registrations and safely deactivates repeatedly", () => {
+    const h = setup();
+    Object.assign(vscodeMock, h.api);
+    const first = activate(h.context);
+    const count = h.commands.size;
+    const second = activate(h.context);
+    expect(second).not.toBe(first);
+    expect(h.commands.size).toBe(count);
+    expect(h.changes.size).toBeGreaterThan(0);
     deactivate();
-    expect(api.registrations.map((item) => vi.mocked(item.dispose).mock.calls.length)).toEqual([
-      1, 1, 1, 1,
+    deactivate();
+    expect(h.commands.size).toBe(0);
+    expect(h.changes.size).toBe(0);
+  });
+
+  it.each([
+    ["historyRecords", 1],
+    ["historyCharacters", 2],
+  ] as const)(
+    "bounds retained history by %s and resets on configuration change",
+    async (setting, limit) => {
+      const h = setup();
+      h.settings[setting] = limit;
+      const records = vi.spyOn(HistoryTracker.prototype, "getRecords");
+      const session = createExtensionSession(h.api, h.context, { request: async () => undefined });
+      try {
+        h.document.text = "b😀bc";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+        });
+        h.document.text = "c😀bc";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "c" }],
+        });
+        await session.trigger("manual");
+        expect(records.mock.results.at(-1)?.value).toHaveLength(1);
+        expect(records.mock.results.at(-1)?.value[0].changes[0]).toMatchObject({
+          removedText: "b",
+          insertedText: "c",
+        });
+        h.settings[setting] = 10;
+        h.configuration.fire({ affectsConfiguration: () => true });
+        await session.trigger("manual");
+        expect(records.mock.results.at(-1)?.value).toEqual([]);
+      } finally {
+        session.dispose();
+        records.mockRestore();
+      }
+    },
+  );
+
+  it("opens diagnostics and suppresses suggestions in its document", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    await h.commands.get("openaiNextEdit.showDiagnostics")!();
+    expect(h.api.workspace.openTextDocument).toHaveBeenCalledOnce();
+    expect(h.api.window.showTextDocument).toHaveBeenCalledOnce();
+    expect(typeof h.contentProvider.provideTextDocumentContent()).toBe("string");
+    const diag = {
+      ...h.document,
+      uri: {
+        scheme: "next-edit-diagnostics",
+        toString: () => "next-edit-diagnostics:/suggestions.jsonl",
+      },
+    };
+    h.api.window.activeTextEditor = { ...h.editor, document: diag } as unknown as VSCode.TextEditor;
+    h.opened.fire(diag);
+    h.changes.fire({ document: diag, contentChanges: [] });
+    await session.trigger("manual");
+    expect(request).not.toHaveBeenCalled();
+    session.dispose();
+  });
+
+  it("limits automatic requests after a bulk change and recovers after the quiet period", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      const inserted = "x".repeat(1001);
+      h.document.text += inserted;
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 5, rangeLength: 0, text: inserted }],
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(700);
+      await session.trigger("manual");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("applies the exact edit advertised alongside a compatible completion widget item", async () => {
+    const h = setup();
+    h.document.text = "foo";
+    const cursor = { line: 0, character: 3 },
+      start = { line: 0, character: 0 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "bar" }),
+    });
+    await session.trigger("manual");
+    const [item] = h.inlineProvider.provideInlineCompletionItems(
+      h.document,
+      cursor,
+      { selectedCompletionInfo: { range: { start, end: cursor }, text: "foo" } },
+      { isCancellationRequested: false },
+    );
+    expect(item.insertText).toBe("foobar");
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("foobar");
+    session.dispose();
+  });
+
+  it.each([
+    [1, "undo"],
+    [2, "redo"],
+  ] as const)("records editor change reason %s as %s", async (reason, origin) => {
+    const h = setup();
+    const record = vi.spyOn(HistoryTracker.prototype, "record");
+    const session = createExtensionSession(h.api, h.context, { request: async () => undefined });
+    h.document.text = "b😀bc";
+    h.document.version++;
+    h.changes.fire({
+      document: h.document,
+      reason,
+      contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+    });
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({ origin }));
+    session.dispose();
+    record.mockRestore();
+  });
+
+  it("requests a suggestion through the registered command and accepts a public publication", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    await h.commands.get("openaiNextEdit.requestSuggestion")!();
+    expect(request).toHaveBeenCalledOnce();
+    expect(session.publish(session.snapshot()!, { start: 3, end: 3, text: "x" })).toBe(true);
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀xbc");
+    session.dispose();
+  });
+
+  it.each([
+    ["<|no_completion|>", 200, "no-edit"],
+    ["<|no_completion|> extra", 200, "invalid-response"],
+    ["unused", 401, "authentication-error"],
+  ] as const)("reports completion outcome %s as %s", async (output, status, reason) => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: output }],
+        },
+      ],
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status }));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(expect.objectContaining({ stage: "validation", reason }));
+      expect(h.api.commands.executeCommand).not.toHaveBeenCalledWith(
+        "editor.action.inlineSuggest.trigger",
+      );
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ['{"kind":"no_edit"}', 200, "no-edit"],
+    ["unused", 500, "transport-error"],
+  ] as const)("reports next-edit provider outcome %s", async (output, status, reason) => {
+    const h = setup();
+    h.document.text = "old value";
+    h.editor.selection = {
+      start: { line: 0, character: 0 },
+      end: { line: 0, character: 3 },
+      active: { line: 0, character: 3 },
+    };
+    const fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [{ type: "output_text", text: output }],
+            },
+          ],
+        }),
+        { status },
+      ),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(expect.objectContaining({ stage: "validation", reason }));
+      expect(h.editor.setDecorations).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([{ kind: 2, userTypingDisagreed: true }, { kind: 1 }])(
+    "clears an inline suggestion after native rejection %j",
+    async (reason) => {
+      const h = setup();
+      const position = { line: 0, character: 3 };
+      h.editor.selection = { active: position, start: position, end: position };
+      const session = createExtensionSession(h.api, h.context, {
+        request: async () => ({ start: 3, end: 3, text: "x" }),
+      });
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.inlineProvider.handleEndOfLifetime(item, reason);
+      expect(
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          position,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toEqual([]);
+      session.dispose();
+    },
+  );
+
+  it("invalidates a native acknowledgment without matching document evidence", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    await session.trigger("manual");
+    const [item] = h.inlineProvider.provideInlineCompletionItems(
+      h.document,
+      position,
+      {},
+      { isCancellationRequested: false },
+    );
+    h.commands.get(item.command.command)!(...item.command.arguments);
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀bc");
+    session.dispose();
+  });
+
+  it.each([
+    [429, { error: {} }, "rate-limit"],
+    [200, { status: "incomplete", output: [] }, "invalid-response"],
+    [
+      200,
+      {
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "refusal", refusal: "no" }],
+          },
+        ],
+      },
+      "refusal",
+    ],
+    [200, { status: "completed", output: null }, "invalid-response"],
+  ])("reports provider response %s in diagnostics", async (status, body, reason) => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status })),
+    );
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(expect.objectContaining({ stage: "validation", reason }));
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reports provider timeout without presenting a suggestion", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    h.settings.requestTimeoutMs = 10;
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    vi.stubGlobal("fetch", vi.fn().mockReturnValue(new Promise(() => {})));
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const work = session.trigger("manual");
+      await vi.advanceTimersByTimeAsync(10);
+      await work;
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "timeout" }),
+      );
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles invalid next-edit output without presenting it", async () => {
+    const h = setup();
+    h.document.text = "old value";
+    h.editor.selection = {
+      start: { line: 0, character: 0 },
+      end: { line: 0, character: 3 },
+      active: { line: 0, character: 3 },
+    };
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: "not json" }],
+        },
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body))));
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "invalid-response" }),
+      );
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("excludes a file when its real path cannot be resolved", async () => {
+    const h = setup();
+    h.document.uri.fsPath = `${process.cwd()}/missing-file`;
+    const request = vi.fn();
+    const session = createExtensionSession(h.api, h.context, { request });
+    expect(session.snapshot()?.excluded).toBe(true);
+    await session.trigger("manual");
+    expect(request).not.toHaveBeenCalled();
+    session.dispose();
+  });
+
+  it("does not re-trigger on context exit by default", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "x" });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      const next = { line: 0, character: 4 };
+      h.editor.selection = { active: next, start: next, end: next };
+      h.selection.fire({ textEditor: h.editor });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not treat an unsuccessful editor edit as acceptance", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    h.editor.edit = async () => false;
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    await session.trigger("manual");
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀bc");
+    session.dispose();
+  });
+
+  it("opens a newly observed text document for subsequent history tracking", async () => {
+    const h = setup();
+    const record = vi.spyOn(HistoryTracker.prototype, "record");
+    const session = createExtensionSession(h.api, h.context, { request: async () => undefined });
+    h.opened.fire(h.document);
+    h.document.text = "b😀bc";
+    h.document.version++;
+    h.changes.fire({
+      document: h.document,
+      contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+    });
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({ afterText: "b😀bc" }));
+    session.dispose();
+    record.mockRestore();
+  });
+
+  it("records cancellation when the editor changes during an actual provider request", async () => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let entered!: () => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() => {
+        entered();
+        return new Promise(() => {});
+      }),
+    );
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const work = session.trigger("manual");
+      await started;
+      h.selection.fire({ textEditor: h.editor });
+      await work;
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "cancelled" }),
+      );
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reports a no-op next edit as suppressed", async () => {
+    const h = setup();
+    h.document.text = "old value";
+    h.editor.selection = {
+      start: { line: 0, character: 0 },
+      end: { line: 0, character: 3 },
+      active: { line: 0, character: 3 },
+    };
+    const output = JSON.stringify({
+      kind: "edit",
+      anchor: "old",
+      occurrence: 0,
+      replacement: "old",
+    });
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: output }],
+        },
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body))));
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "suppressed" }),
+      );
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("applies a newly lowered history budget before the configuration notification arrives", async () => {
+    const h = setup();
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+        },
+      ],
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body)));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await session.trigger("manual");
+      expect(String(fetch.mock.calls[0][1].body)).toContain("removedText");
+      h.settings.historyCharacters = 1;
+      await session.trigger("manual");
+      expect(String(fetch.mock.calls[1][1].body)).not.toContain("removedText");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("publishes a queued future edit only after the predicted first edit is accepted", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    await session.trigger("manual");
+    const future = {
+      ...session.snapshot()!,
+      version: 2,
+      text: "a😀xbc",
+      cursor: 4,
+      selection: { start: 4, end: 4 },
+    };
+    expect(session.enqueue(future, { start: 4, end: 4, text: "y" })).toBe(true);
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀xbc");
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀xybc");
+    const events = h.contentProvider
+      .provideTextDocumentContent()
+      .split("\n")
+      .map((line: string) => JSON.parse(line));
+    const accepted = events.filter((event: { stage: string }) => event.stage === "accepted");
+    expect(accepted).toHaveLength(2);
+    expect(events).toContainEqual(
+      expect.objectContaining({ stage: "provider-handoff", requestId: accepted[1].requestId }),
+    );
+    expect(events.filter((event: { stage: string }) => event.stage === "request-start")).toEqual(
+      [],
+    );
+    session.dispose();
+  });
+
+  it("clears a queued future edit when the current suggestion is invalidated", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    await session.trigger("manual");
+    const future = {
+      ...session.snapshot()!,
+      version: 2,
+      text: "a😀xbc",
+      cursor: 4,
+      selection: { start: 4, end: 4 },
+    };
+    expect(session.enqueue(future, { start: 4, end: 4, text: "y" })).toBe(true);
+    h.selection.fire({ textEditor: h.editor });
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀bc");
+    session.dispose();
+  });
+
+  it.each(["cancelled", "busy"] as const)(
+    "reports a controlled %s provider outcome",
+    async (providerStatus) => {
+      const h = setup();
+      h.document.text = "const value = ";
+      const cursor = { line: 0, character: h.document.text.length };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const method = vi
+        .spyOn(completion, "requestCompletionResult")
+        .mockResolvedValue({ status: "provider_failure", providerStatus });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        const entries = h.contentProvider
+          .provideTextDocumentContent()
+          .split("\n")
+          .map((line: string) => JSON.parse(line));
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            stage: "validation",
+            reason: providerStatus === "cancelled" ? "cancelled" : "transport-error",
+          }),
+        );
+      } finally {
+        session.dispose();
+        method.mockRestore();
+      }
+    },
+  );
+
+  it("reports an independently cancelled next-edit provider without logging failure", async () => {
+    const h = setup();
+    const method = vi
+      .spyOn(edits, "generateNextEdit")
+      .mockResolvedValue({ status: "provider_failure", providerStatus: "cancelled" });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "cancelled" }),
+      );
+    } finally {
+      session.dispose();
+      method.mockRestore();
+    }
+  });
+
+  it("ignores an invalid saved history URI and still serves the active request", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    h.document.text = "b😀bc";
+    h.document.version++;
+    h.changes.fire({
+      document: h.document,
+      contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+    });
+    const getRecords = HistoryTracker.prototype.getRecords;
+    const history = vi.spyOn(HistoryTracker.prototype, "getRecords").mockImplementation(function (
+      this: HistoryTracker,
+    ) {
+      return getRecords.call(this).map((record) => ({ ...record, fileId: "invalid-history-uri" }));
+    });
+    const original = h.api.Uri.parse;
+    h.api.Uri.parse = ((value: string) => {
+      if (value === "invalid-history-uri") throw new Error("invalid URI");
+      return original(value);
+    }) as typeof h.api.Uri.parse;
+    try {
+      await session.trigger("manual");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      h.api.Uri.parse = original;
+      history.mockRestore();
+      session.dispose();
+    }
+  });
+
+  it("drops history when the configured record limit is zero", async () => {
+    const h = setup();
+    h.settings.historyRecords = 0;
+    const records = vi.spyOn(HistoryTracker.prototype, "getRecords");
+    const session = createExtensionSession(h.api, h.context, { request: async () => undefined });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await session.trigger("manual");
+      expect(records.mock.results.at(-1)?.value).toEqual([]);
+    } finally {
+      session.dispose();
+      records.mockRestore();
+    }
+  });
+
+  it.each([-1, 1.5, "invalid", 1001])(
+    "uses the default history limit for invalid setting %s",
+    async (value) => {
+      const h = setup();
+      h.settings.historyRecords = value;
+      const records = vi.spyOn(HistoryTracker.prototype, "getRecords");
+      const session = createExtensionSession(h.api, h.context, { request: async () => undefined });
+      try {
+        h.document.text = "b😀bc";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+        });
+        await session.trigger("manual");
+        expect(records.mock.results.at(-1)?.value).toHaveLength(1);
+      } finally {
+        session.dispose();
+        records.mockRestore();
+      }
+    },
+  );
+
+  it("does not request with no workspace folder and ignores startup diagnostic documents", async () => {
+    const h = setup();
+    h.api.workspace.workspaceFolders = undefined;
+    const diagnostic = {
+      ...h.document,
+      uri: {
+        scheme: "next-edit-diagnostics",
+        toString: () => "next-edit-diagnostics:/suggestions.jsonl",
+      },
+    };
+    (h.api.workspace.textDocuments as unknown as object[]).push(diagnostic);
+    const request = vi.fn();
+    const session = createExtensionSession(h.api, h.context, { request });
+    expect(session.snapshot()?.excluded).toBe(true);
+    await session.trigger("manual");
+    expect(request).not.toHaveBeenCalled();
+    h.configuration.fire({ affectsConfiguration: () => true });
+    session.dispose();
+  });
+
+  it("does not let a stale inline lifecycle callback dismiss a replacement", async () => {
+    const h = setup();
+    const position = { line: 0, character: 3 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    await session.trigger("manual");
+    const provide = () =>
+      h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+    const [old] = provide();
+    h.commands.get("openaiNextEdit.dismissSuggestion")!();
+    expect(session.publish(session.snapshot()!, { start: 3, end: 3, text: "new" })).toBe(true);
+    h.inlineProvider.handleEndOfLifetime(old, { kind: 1 });
+    expect(provide()[0].insertText).toBe("new");
+    session.dispose();
+  });
+
+  it("records a rejected controlled request as cancelled when invalidated", async () => {
+    const h = setup();
+    let reject!: (reason: Error) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => {
+        entered();
+        return new Promise((_resolve, fail) => {
+          reject = fail;
+        });
+      },
+    });
+    const work = session.trigger("manual");
+    await started;
+    h.selection.fire({ textEditor: h.editor });
+    reject(new Error("cancelled"));
+    await work;
+    const entries = h.contentProvider
+      .provideTextDocumentContent()
+      .split("\n")
+      .map((line: string) => JSON.parse(line));
+    expect(entries).toContainEqual(
+      expect.objectContaining({ stage: "validation", reason: "cancelled" }),
+    );
+    session.dispose();
+  });
+
+  it("cancels a pending automatic request if settings disable it before the debounce fires", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      h.settings.enabled = false;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("invalidates a partially typed suggestion if the resulting caret does not match", async () => {
+    const h = setup();
+    const initial = { line: 0, character: 3 };
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+    });
+    await session.trigger("manual");
+    h.document.text = "a😀nbc";
+    h.document.version++;
+    h.changes.fire({
+      document: h.document,
+      contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+    });
+    const elsewhere = { line: 0, character: 0 };
+    h.editor.selection = { active: elsewhere, start: elsewhere, end: elsewhere };
+    h.selection.fire({ textEditor: h.editor });
+    expect(
+      h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        elsewhere,
+        {},
+        { isCancellationRequested: false },
+      ),
+    ).toEqual([]);
+    session.dispose();
+  });
+
+  it.each(["historyRecords", "historyCharacters", "unrelated"])(
+    "handles relevant configuration notification for %s",
+    async (changed) => {
+      const h = setup();
+      const records = vi.spyOn(HistoryTracker.prototype, "open");
+      const session = createExtensionSession(h.api, h.context, { request: async () => undefined });
+      records.mockClear();
+      if (changed !== "unrelated") h.settings[changed] = 1;
+      const notification = {
+        affectsConfiguration: (name: string) =>
+          name === "openaiNextEdit" || name === `openaiNextEdit.${changed}`,
+      };
+      h.configuration.fire(notification);
+      expect(records).toHaveBeenCalledTimes(changed === "unrelated" ? 0 : 1);
+      records.mockClear();
+      h.configuration.fire(notification);
+      expect(records).not.toHaveBeenCalled();
+      session.dispose();
+      records.mockRestore();
+    },
+  );
+
+  it("fails closed when exclusions become invalid before the configuration event", () => {
+    const h = setup();
+    const session = createExtensionSession(h.api, h.context);
+    h.settings.exclusions = "invalid";
+    expect(session.snapshot()?.excluded).toBe(true);
+    session.dispose();
+  });
+
+  it("cancels a credential change before transport without sending a request", async () => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const oldKey = process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const original = completion.requestCompletionResult;
+    let capturedSignal: AbortSignal | undefined;
+    let eventFired = false;
+    const method = vi
+      .spyOn(completion, "requestCompletionResult")
+      .mockImplementation((context, provider, signal) => {
+        capturedSignal = signal;
+        h.settings.apiKey = "";
+        h.configuration.fire({
+          affectsConfiguration: (name: string) =>
+            name === "openaiNextEdit" || name === "openaiNextEdit.apiKey",
+        });
+        eventFired = true;
+        return original(context, provider, signal);
+      });
+    const events: SessionObservation[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(eventFired).toBe(true);
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(events).toContainEqual(expect.objectContaining({ stage: "invalidation" }));
+      expect(events.some((event) => event.stage === "provider-handoff")).toBe(false);
+    } finally {
+      session.dispose();
+      method.mockRestore();
+      vi.unstubAllGlobals();
+      if (oldKey !== undefined) process.env.OPENAI_API_KEY = oldKey;
+    }
+  });
+
+  it("reports a controlled suppressed completion without claiming cancellation", async () => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const method = vi
+      .spyOn(completion, "requestCompletionResult")
+      .mockResolvedValue({ status: "suppressed" });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "suppressed" }),
+      );
+    } finally {
+      session.dispose();
+      method.mockRestore();
+    }
+  });
+
+  it("suppresses an automatic result that would rewrite the just accepted edit", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 3, end: 3, text: "x" })
+      .mockResolvedValueOnce({ start: 3, end: 4, text: "y" });
+    const session = createExtensionSession(h.api, h.context, { request });
+    await session.trigger("manual");
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    await session.trigger("automatic");
+    const entries = h.contentProvider
+      .provideTextDocumentContent()
+      .split("\n")
+      .map((line: string) => JSON.parse(line));
+    expect(entries).toContainEqual(
+      expect.objectContaining({ stage: "validation", reason: "suppressed" }),
+    );
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀xbc");
+    session.dispose();
+  });
+
+  it.each([false, true])(
+    "uses the default timeout for zero timeout setting (configuration refresh: %s)",
+    async (refresh) => {
+      vi.useFakeTimers();
+      const h = setup();
+      h.settings.requestTimeoutMs = 0;
+      h.document.text = "const value = ";
+      const cursor = { line: 0, character: h.document.text.length };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      vi.stubGlobal("fetch", vi.fn().mockReturnValue(new Promise(() => {})));
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        if (refresh) h.configuration.fire({ affectsConfiguration: () => true });
+        let finished = false;
+        const work = session.trigger("manual").then(() => {
+          finished = true;
+        });
+        await vi.advanceTimersByTimeAsync(29999);
+        expect(finished).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await work;
+        expect(finished).toBe(true);
+        const entries = h.contentProvider
+          .provideTextDocumentContent()
+          .split("\n")
+          .map((line: string) => JSON.parse(line));
+        expect(entries).toContainEqual(
+          expect.objectContaining({ stage: "validation", reason: "timeout" }),
+        );
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not send speculation if its context is no longer available", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\nnext";
+    const position = { line: 0, character: 1 };
+    h.editor.selection = { active: position, start: position, end: position };
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 1, end: 1, text: "!" }),
+    });
+    await session.trigger("manual");
+    const collect = vi.spyOn(contextModule, "collectContext").mockResolvedValue(undefined);
+    try {
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await new Promise<void>((done) => setImmediate(done));
+      expect(collect).toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      collect.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refuses to apply if the document changes at the mutation boundary", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    await session.trigger("manual");
+    let version = 1,
+      armed = false;
+    Object.defineProperty(h.document, "version", {
+      configurable: true,
+      get() {
+        const value = version;
+        if (armed) {
+          armed = false;
+          version++;
+        }
+        return value;
+      },
+    });
+    vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
+      if (command === "setContext" && args[1] === false) armed = true;
+      return Promise.resolve(undefined);
+    });
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀bc");
+    expect(version).toBe(2);
+    session.dispose();
+  });
+
+  it("does not expose an inline item when there is no active editor", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    await session.trigger("manual");
+    h.api.window.activeTextEditor = undefined;
+    expect(
+      h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      ),
+    ).toEqual([]);
+    session.dispose();
+  });
+
+  it("preserves acceptance when the editor emits a synchronous selection event during apply", async () => {
+    const h = setup();
+    h.editorEvents.selectionDuringEdit = true;
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    await session.trigger("manual");
+    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+    expect(h.document.text).toBe("a😀xbc");
+    expect(h.document.version).toBe(2);
+    session.dispose();
+  });
+
+  it("does not navigate a preview if the active editor disappears during validation", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 0, end: 1, text: "A" }),
+    });
+    await session.trigger("manual");
+    const getText = h.document.getText.bind(h.document);
+    h.document.getText = () => {
+      const text = getText();
+      h.api.window.activeTextEditor = undefined;
+      return text;
+    };
+    expect(h.commands.get("openaiNextEdit.navigateSuggestion")!()).toBe(false);
+    expect(h.document.text).toBe("a😀bc");
+    session.dispose();
+  });
+
+  it("does not dispatch if the workspace closes as context collection begins", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const original = contextModule.collectContext;
+    const collect = vi.spyOn(contextModule, "collectContext").mockImplementation((...args) => {
+      h.api.workspace.workspaceFolders = undefined;
+      return original(...args);
+    });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      collect.mockRestore();
+    }
+  });
+
+  it("does not resolve a preview editor after the active editor closes", async () => {
+    const h = setup();
+    const original = previewModule.createVSCodeEditPreview;
+    let options!: Parameters<typeof original>[0];
+    const create = vi
+      .spyOn(previewModule, "createVSCodeEditPreview")
+      .mockImplementation((value) => {
+        options = value;
+        return original(value);
+      });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const snapshot = session.snapshot()!;
+      expect(options.editorForSnapshot(snapshot)).toBe(h.editor);
+      h.api.window.activeTextEditor = undefined;
+      expect(options.editorForSnapshot(snapshot)).toBeUndefined();
+    } finally {
+      session.dispose();
+      create.mockRestore();
+    }
+  });
+
+  it("does not send a transport request when credentials vanish after eligibility", async () => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let available = true;
+    const credential = vi
+      .spyOn(credentialModule, "createVSCodeCredentialProvider")
+      .mockReturnValue({
+        acquire: () =>
+          available
+            ? { apiKey: "test-key", revision: "test" as credentialModule.CredentialRevision }
+            : undefined,
+        getStatus: () => ({ state: available ? "ready" : "failed", message: "" }),
+        reportAuthenticationFailure: vi.fn(),
+        onDidChange: () => ({ dispose() {} }),
+        dispose() {},
+      });
+    const original = completion.requestCompletionResult;
+    const complete = vi
+      .spyOn(completion, "requestCompletionResult")
+      .mockImplementation((...args) => {
+        available = false;
+        return original(...args);
+      });
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      expect(fetch).not.toHaveBeenCalled();
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "authentication-error" }),
+      );
+    } finally {
+      session.dispose();
+      credential.mockRestore();
+      complete.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["old", "new"] as const)(
+    "does not request again when typing fully consumes the suggestion with the %s caret during the document event",
+    async (caretAtChange) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const initial = { line: 0, character: 3 },
+        moved = { line: 0, character: 7 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "next" });
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        h.document.text = "a😀nextbc";
+        h.document.version++;
+        if (caretAtChange === "new")
+          h.editor.selection = { active: moved, start: moved, end: moved };
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "next" }],
+        });
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(request).toHaveBeenCalledOnce();
+        expect(
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            moved,
+            {},
+            { isCancellationRequested: false },
+          ),
+        ).toEqual([]);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("a😀nextbc");
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("cancels the pending typing debounce when the suggestion is dismissed", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      h.commands.get("openaiNextEdit.dismissSuggestion")!();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).not.toHaveBeenCalled();
+      h.document.text = "c😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "c" }],
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    [1, "undo"],
+    [2, "redo"],
+  ] as const)("does not reuse a suggestion after %s change", async (reason, _name) => {
+    const h = setup();
+    const initial = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+    });
+    await session.trigger("manual");
+    h.document.text = "a😀nbc";
+    h.document.version++;
+    h.editor.selection = { active: moved, start: moved, end: moved };
+    h.changes.fire({
+      document: h.document,
+      reason,
+      contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+    });
+    h.selection.fire({ textEditor: h.editor });
+    expect(
+      h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        moved,
+        {},
+        { isCancellationRequested: false },
+      ),
+    ).toEqual([]);
+    session.dispose();
+  });
+
+  it.each(["related document", "history"] as const)(
+    "does not reuse speculation after a change to %s",
+    async (change) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const related = {
+        uri: {
+          scheme: "file",
+          fsPath: `${process.cwd()}/src/history/index.ts`,
+          toString: () => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString(),
+        },
+        languageId: "typescript",
+        text: "related",
+        getText() {
+          return this.text;
+        },
+      };
+      (h.api.workspace.textDocuments as unknown as object[]).push(related);
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let speculativeStarted!: () => void;
+      const started = new Promise<void>((done) => {
+        speculativeStarted = done;
+      });
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+        .mockImplementationOnce(async () => {
+          speculativeStarted();
+          return { start: 3, end: 7, text: "later" };
+        })
+        .mockResolvedValue(undefined);
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        if (change === "related document") related.text = "changed";
+        else {
+          related.text = "changed";
+          h.changes.fire({
+            document: related,
+            contentChanges: [{ rangeOffset: 0, rangeLength: 7, text: "changed" }],
+          });
+          related.text = "related";
+          h.changes.fire({
+            document: related,
+            contentChanges: [{ rangeOffset: 0, rangeLength: 7, text: "related" }],
+          });
+        }
+        const target = { line: 1, character: 0 };
+        h.editor.selection = { active: target, start: target, end: target };
+        h.selection.fire({ textEditor: h.editor });
+        await session.trigger("automatic");
+        expect(request).toHaveBeenCalledTimes(3);
+        expect(request.mock.calls[2][0]).toMatchObject({ cursor: 3, text: "a!\nnext" });
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("a!\nnext");
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("does not count an injected request as a network dispatch", async () => {
+    const h = setup();
+    const session = createExtensionSession(h.api, h.context, { request: async () => undefined });
+    await session.trigger("manual");
+    const entries = h.contentProvider
+      .provideTextDocumentContent()
+      .split("\n")
+      .map((line: string) => JSON.parse(line));
+    expect(
+      entries
+        .filter((entry: { stage: string }) => entry.stage === "request-start")
+        .every((entry: { requestCount?: number }) => !entry.requestCount),
+    ).toBe(true);
+    session.dispose();
+  });
+
+  it("records a real provider dispatch, usage and accepted suggestion", async () => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: "42" }],
+        },
+      ],
+      usage: {
+        input_tokens: 12,
+        output_tokens: 2,
+        total_tokens: 14,
+        input_tokens_details: { cached_tokens: 4 },
+      },
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body)));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries.filter((entry: { stage: string }) => entry.stage === "request-start")).toEqual(
+        [expect.objectContaining({ requestCount: 1 })],
+      );
+      expect(entries).toContainEqual(
+        expect.objectContaining({
+          stage: "response-usable",
+          inputTokens: 12,
+          outputTokens: 2,
+          cachedInputTokens: 4,
+        }),
+      );
+      expect(entries).toContainEqual(expect.objectContaining({ stage: "accepted" }));
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("treats fully typed advertised text as user input when no native acknowledgment arrives", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const initial = { line: 0, character: 3 },
+      moved = { line: 0, character: 7 };
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const record = vi.spyOn(HistoryTracker.prototype, "record");
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "next" });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      expect(
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          initial,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toHaveLength(1);
+      h.document.text = "a😀nextbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "next" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      const unrelated = { line: 0, character: 0 };
+      h.editor.selection = { active: unrelated, start: unrelated, end: unrelated };
+      h.selection.fire({ textEditor: h.editor });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(record).toHaveBeenCalledWith(expect.objectContaining({ origin: undefined }));
+      expect(request).toHaveBeenCalledOnce();
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀nextbc");
+    } finally {
+      session.dispose();
+      record.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses continuation for a blank predicted line and reuses only the matching foreground request", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\n  ";
+    const cursor = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const envelope = (text: string) =>
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [{ type: "output_text", text }],
+            },
+          ],
+        }),
+      );
+    let started!: () => void;
+    const speculative = new Promise<void>((done) => {
+      started = done;
+    });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        envelope(JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" })),
+      )
+      .mockImplementationOnce(async () => {
+        started();
+        return envelope("value");
+      });
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await speculative;
+      await new Promise<void>((done) => setImmediate(done));
+      expect(JSON.parse(String(fetch.mock.calls[1][1].body)).instructions).toContain(
+        "Complete code at the cursor",
+      );
+      const target = { line: 1, character: 0 };
+      h.editor.selection = { active: target, start: target, end: target };
+      h.selection.fire({ textEditor: h.editor });
+      await session.trigger("automatic");
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        target,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items[0].insertText).toBe("value");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not reschedule a dismissed document change when its selection event arrives late", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      h.commands.get("openaiNextEdit.dismissSuggestion")!();
+      h.selection.fire({ textEditor: h.editor });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("records unacknowledged typing before a manual request and ignores a late acknowledgment after another edit", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 7 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const record = vi.spyOn(HistoryTracker.prototype, "record");
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 3, end: 3, text: "next" })
+      .mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀nextbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "next" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      await session.trigger("manual");
+      expect(record.mock.calls[0][0]).toMatchObject({ origin: undefined, afterText: "a😀nextbc" });
+      h.document.text = "a😀nextbc!";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 9, rangeLength: 0, text: "!" }],
+      });
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(record).toHaveBeenCalledTimes(2);
+      expect(record.mock.calls.map(([event]) => event.afterText)).toEqual([
+        "a😀nextbc",
+        "a😀nextbc!",
+      ]);
+    } finally {
+      session.dispose();
+      record.mockRestore();
+    }
+  });
+
+  it("invalidates work but does not schedule active-editor inference for a background document change", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    let started!: (signal: AbortSignal) => void;
+    let finish!: (edit: undefined) => void;
+    const entered = new Promise<AbortSignal>((done) => {
+      started = done;
+    });
+    const request = vi.fn((_snapshot, signal: AbortSignal) => {
+      started(signal);
+      return new Promise<undefined>((done) => {
+        finish = done;
+      });
+    });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      const work = session.trigger("manual");
+      const signal = await entered;
+      const related = {
+        uri: {
+          scheme: "file",
+          toString: () => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString(),
+        },
+        text: "changed",
+        getText() {
+          return this.text;
+        },
+      };
+      h.changes.fire({
+        document: related,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: "changed" }],
+      });
+      expect(signal.aborted).toBe(true);
+      finish(undefined);
+      await work;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["before", "after"] as const)(
+    "ignores a stale native acknowledgment %s the newer mutation",
+    async (timing) => {
+      const h = setup();
+      const position = { line: 0, character: 3 },
+        after = { line: 0, character: 4 };
+      h.editor.selection = { active: position, start: position, end: position };
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 3, end: 3, text: "x" })
+        .mockResolvedValueOnce({ start: 3, end: 3, text: "y" });
+      const record = vi.spyOn(HistoryTracker.prototype, "record");
+      const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        const provide = () =>
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            position,
+            {},
+            { isCancellationRequested: false },
+          );
+        const [old] = provide();
+        h.commands.get("openaiNextEdit.dismissSuggestion")!();
+        await session.trigger("manual");
+        const [current] = provide();
+        const mutate = () => {
+          h.document.text = "a😀ybc";
+          h.document.version++;
+          h.changes.fire({
+            document: h.document,
+            contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "y" }],
+          });
+          h.editor.selection = { active: after, start: after, end: after };
+          h.selection.fire({ textEditor: h.editor });
+        };
+        if (timing === "after") mutate();
+        h.commands.get(old.command.command)!(...old.command.arguments);
+        if (timing === "before") mutate();
+        h.commands.get(current.command.command)!(...current.command.arguments);
+        expect(record).toHaveBeenCalledTimes(1);
+        expect(record.mock.calls[0][0]).toMatchObject({ provisional: true, afterText: "a😀ybc" });
+        expect(classify.mock.results[0].value).toBe(true);
+        expect((classify.mock.contexts[0] as HistoryTracker).getRecords()[0].kind).toBe(
+          "assistant",
+        );
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("a😀ybc");
+      } finally {
+        session.dispose();
+        record.mockRestore();
+        classify.mockRestore();
+      }
+    },
+  );
+
+  it.each(["open document", "workspace folders"] as const)(
+    "invalidates pending inference when %s changes",
+    async (change) => {
+      const h = setup();
+      let entered!: (signal: AbortSignal) => void;
+      let finish!: (value: undefined) => void;
+      const started = new Promise<AbortSignal>((done) => {
+        entered = done;
+      });
+      const request = vi.fn((_snapshot, signal: AbortSignal) => {
+        entered(signal);
+        return new Promise<undefined>((done) => {
+          finish = done;
+        });
+      });
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        const work = session.trigger("manual");
+        const signal = await started;
+        if (change === "open document") {
+          const related = {
+            ...h.document,
+            uri: {
+              scheme: "file",
+              fsPath: `${process.cwd()}/src/history/index.ts`,
+              toString: () => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString(),
+            },
+          };
+          h.opened.fire(related);
+        } else h.folders.fire({ added: [], removed: [] });
+        expect(signal.aborted).toBe(true);
+        finish(undefined);
+        await work;
+        expect(request).toHaveBeenCalledOnce();
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("sends bounded active-file diagnostic ranges and controlled descriptions without raw messages", async () => {
+    const h = setup();
+    h.document.text = "😀old value";
+    h.editor.selection = {
+      start: { line: 0, character: 2 },
+      end: { line: 0, character: 5 },
+      active: { line: 0, character: 5 },
+    };
+    vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+      {
+        range: { start: { line: 0, character: 2 }, end: { line: 0, character: 5 } },
+        severity: 1,
+        message: "private diagnostic message",
+      },
+    ] as unknown as readonly VSCode.Diagnostic[]);
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+        },
+      ],
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body)));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      expect(h.api.languages.getDiagnostics).toHaveBeenCalledWith(h.document.uri);
+      const payload = String(fetch.mock.calls[0][1].body);
+      const parts = JSON.parse(payload).input[0].content.map((part: { text: string }) =>
+        JSON.parse(part.text),
+      );
+      const live = parts.find((part: { diagnostics?: unknown }) => part.diagnostics);
+      expect(live.diagnostics).toEqual([{ message: "Warning", start: 2, end: 5, severity: 1 }]);
+      expect(payload).not.toContain("private diagnostic message");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("never reads diagnostics for an excluded active file", async () => {
+    const h = setup();
+    h.settings.exclusions = ["**"];
+    const request = vi.fn();
+    const session = createExtensionSession(h.api, h.context, { request });
+    await session.trigger("manual");
+    expect(h.api.languages.getDiagnostics).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    session.dispose();
+  });
+
+  it("invalidates an in-flight request when active-file diagnostics change", async () => {
+    const h = setup();
+    let entered!: (signal: AbortSignal) => void;
+    let finish!: (value: undefined) => void;
+    const started = new Promise<AbortSignal>((done) => {
+      entered = done;
+    });
+    const session = createExtensionSession(h.api, h.context, {
+      request: (_snapshot, signal) => {
+        entered(signal);
+        return new Promise((done) => {
+          finish = done;
+        });
+      },
+    });
+    try {
+      const work = session.trigger("manual");
+      const signal = await started;
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        {
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+          severity: 0,
+        },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      expect(signal.aborted).toBe(true);
+      finish(undefined);
+      await work;
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("caps active diagnostics and excludes those outside the collected context", async () => {
+    const h = setup();
+    h.document.text = "abcdefghij";
+    h.settings.contextBefore = 1;
+    h.settings.contextAfter = 1;
+    h.editor.selection = {
+      start: { line: 0, character: 4 },
+      end: { line: 0, character: 5 },
+      active: { line: 0, character: 5 },
+    };
+    const inside = {
+      range: { start: { line: 0, character: 4 }, end: { line: 0, character: 5 } },
+      severity: 0,
+      message: "private",
+    };
+    const outside = {
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+      severity: 1,
+      message: "outside",
+    };
+    vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+      outside,
+      ...Array.from({ length: 55 }, () => inside),
+    ] as unknown as readonly VSCode.Diagnostic[]);
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+        },
+      ],
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body)));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const payload = String(fetch.mock.calls[0][1].body);
+      const parts = JSON.parse(payload).input[0].content.map((part: { text: string }) =>
+        JSON.parse(part.text),
+      );
+      const live = parts.find((part: { diagnostics?: unknown }) => part.diagnostics);
+      expect(live.diagnostics).toHaveLength(50);
+      expect(
+        live.diagnostics.every(
+          (d: { start: number; end: number; message: string }) =>
+            d.start === 4 && d.end === 5 && d.message === "Error",
+        ),
+      ).toBe(true);
+      expect(payload).not.toContain("private");
+      expect(payload).not.toContain("outside");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reclassifies only an exact late native acceptance without disturbing newer history or preview", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      h.document.text = "a😀xbc!";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 6, rangeLength: 0, text: "!" }],
+      });
+      expect(session.publish(session.snapshot()!, { start: 4, end: 4, text: "y" })).toBe(true);
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.results[0].value).toBe(true);
+      const tracker = classify.mock.contexts[0] as HistoryTracker;
+      expect(tracker.getRecords().map((record) => record.kind)).toEqual(["assistant", "insertion"]);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀xybc!");
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+    }
+  });
+
+  it("does not report acceptance for a dismissed suggestion or expose document text in diagnostics", async () => {
+    const h = setup();
+    h.document.text = "private-source = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async (snapshot) => ({
+        start: snapshot.cursor,
+        end: snapshot.cursor,
+        text: "private-suggestion",
+      }),
+    });
+    try {
+      await session.trigger("manual");
+      h.commands.get("openaiNextEdit.dismissSuggestion")!();
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      const rendered = h.contentProvider.provideTextDocumentContent();
+      const entries = rendered.split("\n").map((line: string) => JSON.parse(line));
+      expect(entries.some((entry: { stage: string }) => entry.stage === "accepted")).toBe(false);
+      expect(rendered).not.toContain("private-source");
+      expect(rendered).not.toContain("private-suggestion");
+      expect(rendered).not.toContain("test-key");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("timestamps request dispatch before a delayed usable response", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let entered!: () => void, resolve!: (response: Response) => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        entered();
+        return new Promise<Response>((done) => {
+          resolve = done;
+        });
+      }),
+    );
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const work = session.trigger("manual");
+      await started;
+      await vi.advanceTimersByTimeAsync(125);
+      resolve(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: "42" }],
+              },
+            ],
+          }),
+        ),
+      );
+      await work;
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      const dispatch = entries.find((entry: { stage: string }) => entry.stage === "request-start");
+      const response = entries.find(
+        (entry: { stage: string }) => entry.stage === "response-usable",
+      );
+      expect(response.elapsedMs - dispatch.elapsedMs).toBeGreaterThanOrEqual(125);
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("accepts an earlier identical advertised item and publishes its queued successor", async () => {
+    const h = setup();
+    const initial = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "x" });
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      const provide = () =>
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          initial,
+          {},
+          { isCancellationRequested: false },
+        );
+      const [first] = provide();
+      const [second] = provide();
+      expect(first.insertText).toBe("x");
+      expect(second.insertText).toBe("x");
+      const future = {
+        ...session.snapshot()!,
+        version: 2,
+        text: "a😀xbc",
+        cursor: 4,
+        selection: { start: 4, end: 4 },
+      };
+      expect(session.enqueue(future, { start: 4, end: 4, text: "y" })).toBe(true);
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      h.commands.get(first.command.command)!(...first.command.arguments);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.results[0].value).toBe(true);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀xybc");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+    }
+  });
+
+  it.each(["refusal", "incomplete"] as const)(
+    "reports usage for a dispatched %s without declaring a usable response",
+    async (outcome) => {
+      const h = setup();
+      h.document.text = "const value = ";
+      const cursor = { line: 0, character: h.document.text.length };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const usage = {
+        input_tokens: 12,
+        output_tokens: 2,
+        total_tokens: 14,
+        input_tokens_details: { cached_tokens: 4 },
+      };
+      const body =
+        outcome === "refusal"
+          ? {
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  status: "completed",
+                  content: [{ type: "refusal", refusal: "no" }],
+                },
+              ],
+              usage,
+            }
+          : { status: "incomplete", output: [], usage };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body))));
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        const entries = h.contentProvider
+          .provideTextDocumentContent()
+          .split("\n")
+          .map((line: string) => JSON.parse(line));
+        expect(entries).toContainEqual(
+          expect.objectContaining({ stage: "request-start", requestCount: 1 }),
+        );
+        expect(entries).toContainEqual(
+          expect.objectContaining({
+            stage: "validation",
+            reason: outcome === "refusal" ? "refusal" : "invalid-response",
+            inputTokens: 12,
+            outputTokens: 2,
+            cachedInputTokens: 4,
+          }),
+        );
+        expect(entries.some((entry: { stage: string }) => entry.stage === "response-usable")).toBe(
+          false,
+        );
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each(["request", "publication"] as const)(
+    "correlates acceptance after navigation from a %s without inventing a network dispatch",
+    async (source) => {
+      const h = setup();
+      const cursor = { line: 0, character: 3 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const request = vi.fn().mockResolvedValue({ start: 0, end: 1, text: "A" });
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        if (source === "request") await session.trigger("manual");
+        else
+          expect(session.publish(session.snapshot()!, { start: 0, end: 1, text: "A" })).toBe(true);
+        expect(h.commands.get("openaiNextEdit.navigateSuggestion")!()).toBe(true);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("A😀bc");
+        const entries = h.contentProvider
+          .provideTextDocumentContent()
+          .split("\n")
+          .map((line: string) => JSON.parse(line));
+        const handoff = entries.find(
+          (entry: { stage: string }) => entry.stage === "provider-handoff",
+        );
+        const accepted = entries.find((entry: { stage: string }) => entry.stage === "accepted");
+        expect(accepted).toMatchObject({ requestId: handoff.requestId });
+        expect(
+          entries.filter((entry: { stage: string }) => entry.stage === "request-start"),
+        ).toEqual([]);
+        expect(request).toHaveBeenCalledTimes(source === "request" ? 1 : 0);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("ignores a late native acknowledgement when history retention is disabled", async () => {
+    const h = setup();
+    h.settings.historyRecords = 0;
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      h.commands.get("openaiNextEdit.dismissSuggestion")!();
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(h.document.text).toBe("a😀xbc");
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries.some((entry: { stage: string }) => entry.stage === "accepted")).toBe(false);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("leaves active work running when diagnostics change for a different file", async () => {
+    const h = setup();
+    let entered!: (signal: AbortSignal) => void;
+    let finish!: (value: undefined) => void;
+    const started = new Promise<AbortSignal>((done) => {
+      entered = done;
+    });
+    const session = createExtensionSession(h.api, h.context, {
+      request: (_snapshot, signal) => {
+        entered(signal);
+        return new Promise((done) => {
+          finish = done;
+        });
+      },
+    });
+    try {
+      const work = session.trigger("manual");
+      const signal = await started;
+      h.diagnosticsChanged.fire({ uris: [{ toString: () => "file:///another.ts" }] });
+      expect(signal.aborted).toBe(false);
+      finish(undefined);
+      await work;
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("does not retain a diagnostic description outside the known severity values", async () => {
+    const h = setup();
+    h.document.text = "old value";
+    h.editor.selection = {
+      start: { line: 0, character: 0 },
+      end: { line: 0, character: 3 },
+      active: { line: 0, character: 3 },
+    };
+    vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+      {
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+        severity: 99,
+        message: "sensitive",
+      },
+    ] as unknown as readonly VSCode.Diagnostic[]);
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+        },
+      ],
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body)));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const payload = String(fetch.mock.calls[0][1].body);
+      expect(payload).toContain("Diagnostic");
+      expect(payload).not.toContain("sensitive");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ["manual", false],
+    ["automatic", false],
+    ["automatic", true],
+  ] as const)(
+    "looks up speculation at foreground request for %s (overlap: %s)",
+    async (kind, overlap) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const initial = { line: 0, character: 1 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      let entered!: () => void;
+      const started = new Promise<void>((done) => {
+        entered = done;
+      });
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+        .mockImplementationOnce(async () => {
+          entered();
+          return overlap ? { start: 1, end: 2, text: "?" } : { start: 3, end: 7, text: "later" };
+        })
+        .mockResolvedValue(undefined);
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        const target = { line: 1, character: 0 };
+        h.editor.selection = { active: target, start: target, end: target };
+        await session.trigger(kind);
+        expect(request).toHaveBeenCalledTimes(2);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe(overlap ? "a!\nnext" : "a!\nlater");
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "runs next-edit speculation through the real provider (edit: %s)",
+    async (hasEdit) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const initial = { line: 0, character: 1 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const envelope = (value: object) =>
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: JSON.stringify(value) }],
+              },
+            ],
+          }),
+        );
+      let entered!: () => void;
+      const started = new Promise<void>((done) => {
+        entered = done;
+      });
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          envelope({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }),
+        )
+        .mockImplementationOnce(async () => {
+          entered();
+          return envelope(
+            hasEdit
+              ? { kind: "edit", anchor: "next", occurrence: 0, replacement: "later" }
+              : { kind: "no_edit" },
+          );
+        })
+        .mockResolvedValue(envelope({ kind: "no_edit" }));
+      vi.stubGlobal("fetch", fetch);
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        const target = { line: 1, character: 0 };
+        h.editor.selection = { active: target, start: target, end: target };
+        await session.trigger("automatic");
+        expect(fetch).toHaveBeenCalledTimes(hasEdit ? 2 : 3);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe(hasEdit ? "a!\nlater" : "a!\nnext");
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("evicts an old native receipt when its configured history bound is exceeded", async () => {
+    const h = setup();
+    h.settings.historyRecords = 1;
+    const firstCursor = { line: 0, character: 3 },
+      secondCursor = { line: 0, character: 4 },
+      end = { line: 0, character: 5 };
+    h.editor.selection = { active: firstCursor, start: firstCursor, end: firstCursor };
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 3, end: 3, text: "x" })
+      .mockResolvedValueOnce({ start: 4, end: 4, text: "y" });
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      const [first] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        firstCursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: secondCursor, start: secondCursor, end: secondCursor };
+      h.selection.fire({ textEditor: h.editor });
+      await session.trigger("manual");
+      const [second] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        secondCursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xybc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 4, rangeLength: 0, text: "y" }],
+      });
+      h.editor.selection = { active: end, start: end, end };
+      h.selection.fire({ textEditor: h.editor });
+      h.commands.get(first.command.command)!(...first.command.arguments);
+      expect(classify).not.toHaveBeenCalled();
+      h.commands.get(second.command.command)!(...second.command.arguments);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.results[0].value).toBe(true);
+      expect(h.document.text).toBe("a😀xybc");
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+    }
+  });
+
+  it("rejects native acknowledgment after the active editor closes", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.api.window.activeTextEditor = undefined;
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(classify).not.toHaveBeenCalled();
+      expect(h.document.text).toBe("a😀xbc");
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+    }
+  });
+
+  it("does not record a network dispatch for a pre-cancelled provider request", async () => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const method = vi
+      .spyOn(completion, "requestCompletionResult")
+      .mockImplementation(async (_context, provider) => {
+        const cancelled = new AbortController();
+        cancelled.abort();
+        const outcome = await provider.request({ input: "test" }, cancelled.signal);
+        return {
+          status: "provider_failure",
+          providerStatus: outcome.status === "cancelled" ? "cancelled" : "transport_error",
+        };
+      });
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const events = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(events.filter((event: { stage: string }) => event.stage === "request-start")).toEqual(
+        [],
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "cancelled" }),
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      method.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["completed", "refused"] as const)(
+    "preserves dispatch count without inventing a timestamp for %s",
+    async (status) => {
+      const h = setup();
+      h.document.text = "const value = ";
+      const cursor = { line: 0, character: h.document.text.length };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const create = vi.spyOn(providerModule, "createModelProvider").mockImplementation(() => ({
+        request: async (_input, _signal, observer) => {
+          observer?.({ status, dispatchAttempts: 1 });
+          return status === "completed" ? { status, text: "42" } : { status };
+        },
+      }));
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        const events = h.contentProvider
+          .provideTextDocumentContent()
+          .split("\n")
+          .map((line: string) => JSON.parse(line));
+        expect(
+          events.filter((event: { stage: string }) => event.stage === "request-start"),
+        ).toEqual([]);
+        expect(events.filter((event: { requestCount?: number }) => event.requestCount)).toEqual([
+          expect.objectContaining({ stage: "validation", requestCount: 1 }),
+        ]);
+        expect(events.some((event: { stage: string }) => event.stage === "response-usable")).toBe(
+          status === "completed",
+        );
+      } finally {
+        session.dispose();
+        create.mockRestore();
+      }
+    },
+  );
+
+  it("cancels an earlier typing debounce when a native suggestion is inserted", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "x" });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "b😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).toHaveBeenCalledOnce();
+      expect(h.document.text).toBe("b😀xbc");
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("omits diagnostics if the active document is removed from the workspace during context collection", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const original = contextModule.collectContext;
+    const collect = vi.spyOn(contextModule, "collectContext").mockImplementation((...args) => {
+      (h.api.workspace.textDocuments as unknown as object[]).splice(0);
+      return original(...args);
+    });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      vi.mocked(h.api.languages.getDiagnostics).mockClear();
+      await session.trigger("manual");
+      expect(h.api.languages.getDiagnostics).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      collect.mockRestore();
+    }
+  });
+
+  it.each(["no edit", "failure"] as const)(
+    "does not repeat a fast manual request after a pending typing event returns %s",
+    async (outcome) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const initial = { line: 0, character: 3 },
+        moved = { line: 0, character: 4 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const request =
+        outcome === "failure"
+          ? vi.fn().mockRejectedValue(new Error("failed"))
+          : vi.fn().mockResolvedValue(undefined);
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        h.document.text = "a😀nbc";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+        });
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        await session.trigger("manual");
+        h.selection.fire({ textEditor: h.editor });
+        await vi.advanceTimersByTimeAsync(300);
+        expect(request).toHaveBeenCalledOnce();
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("clears a pending typing timer when a directly published native edit is inserted", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      expect(session.publish(session.snapshot()!, { start: 3, end: 3, text: "x" })).toBe(true);
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "b😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not acknowledge a native insertion before its cursor reaches the resulting position", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(classify).not.toHaveBeenCalled();
+      const events = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(events.some((event: { stage: string }) => event.stage === "accepted")).toBe(false);
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+    }
+  });
+
+  it("does not attribute an evicted history record to a late native acknowledgment", async () => {
+    const h = setup();
+    h.settings.historyRecords = 1;
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      h.document.text = "a😀xbc!";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 6, rangeLength: 0, text: "!" }],
+      });
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.results[0].value).toBe(false);
+      const events = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(events.some((event: { stage: string }) => event.stage === "accepted")).toBe(false);
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+    }
+  });
+
+  it.each(["start", "end"] as const)(
+    "does not mark native insertion selected if selection %s differs from cursor",
+    async (different) => {
+      const h = setup();
+      const cursor = { line: 0, character: 3 },
+        moved = { line: 0, character: 4 },
+        other = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+      const session = createExtensionSession(h.api, h.context, {
+        request: async () => ({ start: 3, end: 3, text: "x" }),
+      });
+      try {
+        await session.trigger("manual");
+        const [item] = h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        );
+        h.document.text = "a😀xbc";
+        h.document.version++;
+        h.editor.selection = {
+          active: moved,
+          start: different === "start" ? cursor : moved,
+          end: different === "end" ? other : moved,
+        };
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+        });
+        h.commands.get("openaiNextEdit.dismissSuggestion")!();
+        h.commands.get(item.command.command)!(...item.command.arguments);
+        expect(classify).not.toHaveBeenCalled();
+        expect(h.document.text).toBe("a😀xbc");
+      } finally {
+        session.dispose();
+        classify.mockRestore();
+      }
+    },
+  );
+
+  it("does not infer a single cursor movement from a multi-change event", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bd";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [
+          { rangeOffset: 0, rangeLength: 1, text: "b" },
+          { rangeOffset: 4, rangeLength: 1, text: "d" },
+        ],
+      });
+      h.selection.fire({ textEditor: h.editor });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to a foreground request when continuation speculation returns no edit", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\n  ";
+    const cursor = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const envelope = (text: string) =>
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [{ type: "output_text", text }],
+            },
+          ],
+        }),
+      );
+    let entered!: () => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        envelope(JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" })),
+      )
+      .mockImplementationOnce(async () => {
+        entered();
+        return envelope("<|no_completion|>");
+      })
+      .mockResolvedValue(envelope("<|no_completion|>"));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await started;
+      await new Promise<void>((done) => setImmediate(done));
+      const target = { line: 1, character: 0 };
+      h.editor.selection = { active: target, start: target, end: target };
+      await session.trigger("automatic");
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(h.document.text).toBe("a!\n  ");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not navigate or claim acceptance when there is no current suggestion", () => {
+    const h = setup();
+    const session = createExtensionSession(h.api, h.context);
+    expect(h.commands.get("openaiNextEdit.navigateSuggestion")!()).toBe(false);
+    expect(h.contentProvider.provideTextDocumentContent()).toBe("");
+    session.dispose();
+  });
+
+  it("does not advertise a native item when an acceptance token cannot be issued", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const original = acceptanceModule.createAcceptanceController;
+    const create = vi
+      .spyOn(acceptanceModule, "createAcceptanceController")
+      .mockImplementation((host) => {
+        const controller = original(host);
+        const observe = controller.observePreview;
+        let calls = 0;
+        return {
+          ...controller,
+          observePreview: (...args) => (++calls === 1 ? observe(...args) : undefined),
+        };
+      });
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      expect(
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toEqual([]);
+    } finally {
+      session.dispose();
+      create.mockRestore();
+    }
+  });
+
+  it("preserves pending typing work when active diagnostics change and uses the latest diagnostics", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    h.document.text = "old value";
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } };
+    vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+      { range, severity: 0, message: "old private message" },
+    ] as unknown as readonly VSCode.Diagnostic[]);
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+        },
+      ],
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body)));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      h.document.text = "new value";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 3, text: "new" }],
+      });
+      await vi.advanceTimersByTimeAsync(150);
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        { range, severity: 1, message: "new private message" },
+      ] as unknown as readonly VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(fetch).toHaveBeenCalledOnce();
+      const payload = String(fetch.mock.calls[0][1].body);
+      const parts = JSON.parse(payload).input[0].content.map((part: { text: string }) =>
+        JSON.parse(part.text),
+      );
+      expect(parts.find((part: { diagnostics?: unknown }) => part.diagnostics).diagnostics).toEqual(
+        [{ message: "Warning", start: 0, end: 3, severity: 1 }],
+      );
+      expect(payload).not.toContain("private message");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("restarts an in-flight automatic request after changed diagnostics settle and ignores its late result", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    let release!: (value: { start: number; end: number; text: string }) => void;
+    const request = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      )
+      .mockResolvedValue({ start: 3, end: 3, text: "fresh" });
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, { request });
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).toHaveBeenCalledOnce();
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        { range, severity: 0 },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(200);
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        { range, severity: 1 },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(request).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(request).toHaveBeenCalledTimes(2);
+      release({ start: 3, end: 3, text: "stale" });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(request).toHaveBeenCalledTimes(2);
+      const items = await h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        h.editor.selection.active,
+        {},
+        {},
+      );
+      expect(items.map((item: { insertText: string }) => item.insertText)).toContain("fresh");
+      expect(items.map((item: { insertText: string }) => item.insertText)).not.toContain("stale");
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("compares unknown-severity diagnostics safely at UTF-16 surrogate boundaries", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    h.settings.contextBefore = 1;
+    h.settings.contextAfter = 1;
+    const cursor = { line: 0, character: 2 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+    vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+      { range, severity: 99 },
+    ] as unknown as VSCode.Diagnostic[]);
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not reset pending typing on a duplicate diagnostic projection", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+    vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+      { range, severity: 0, message: "first" },
+    ] as VSCode.Diagnostic[]);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        { range, severity: 0, message: "changed private text" },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(99);
+      expect(request).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["idle", "manual", "disabled", "excluded"] as const)(
+    "does not start automatic recovery for %s work",
+    async (state) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const request = vi.fn().mockResolvedValue(undefined);
+      if (state === "disabled") h.settings.enabled = false;
+      if (state === "excluded") h.settings.exclusions = ["**"];
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        if (state === "manual") await session.trigger("manual");
+        if (state === "disabled" || state === "excluded") {
+          h.document.text = "b😀bc";
+          h.document.version++;
+          h.changes.fire({
+            document: h.document,
+            contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+          });
+        }
+        const before = request.mock.calls.length;
+        const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+        vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+          { range, severity: 0 },
+        ] as VSCode.Diagnostic[]);
+        h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(request).toHaveBeenCalledTimes(before);
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["selection", "credentials", "disabled", "manual"] as const)(
+    "does not resurrect diagnostic recovery after %s changes",
+    async (change) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const request = vi.fn().mockResolvedValue(undefined);
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        h.document.text = "b😀bc";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+        });
+        const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+        vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+          { range, severity: 0 },
+        ] as VSCode.Diagnostic[]);
+        h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        if (change === "selection") {
+          const moved = { line: 0, character: 4 };
+          h.editor.selection = { active: moved, start: moved, end: moved };
+          h.selection.fire({ textEditor: h.editor });
+        } else if (change === "manual") {
+          await session.trigger("manual");
+        } else {
+          if (change === "credentials") h.settings.apiKey = "";
+          else h.settings.enabled = false;
+          h.configuration.fire({ affectsConfiguration: () => true });
+        }
+        const count = request.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(request).toHaveBeenCalledTimes(count);
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not delay typing work when diagnostics change for an unrelated URI", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await vi.advanceTimersByTimeAsync(150);
+      h.diagnosticsChanged.fire({ uris: [{ toString: () => "file:///unrelated.ts" }] });
+      await vi.advanceTimersByTimeAsync(149);
+      expect(request).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not revive pending typing work after diagnostics change when suggestions become disabled", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      h.settings.enabled = false;
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["anticipation off", "suggestions disabled"] as const)(
+    "does not read related documents on selection change with %s",
+    (state) => {
+      const h = setup();
+      if (state === "suggestions disabled") {
+        h.settings.anticipation = true;
+        h.settings.enabled = false;
+      }
+      const related = {
+        uri: {
+          scheme: "file",
+          fsPath: `${process.cwd()}/src/history/index.ts`,
+          toString: () => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString(),
+        },
+        languageId: "typescript",
+        getText: vi.fn().mockReturnValue("related"),
+      };
+      (h.api.workspace.textDocuments as unknown as object[]).push(related);
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        related.getText.mockClear();
+        const moved = { line: 0, character: 4 };
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+        expect(related.getText).not.toHaveBeenCalled();
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("keeps the original typing deadline through repeated active diagnostic changes", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(100);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(99);
+      expect(request).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(request).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not request solely because active diagnostics change", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not read related context on selection when anticipation is enabled but the editor is unfocused", () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.api.window.state = { focused: false, active: false };
+    const uriText = vi.fn(() => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString());
+    const related = {
+      uri: { scheme: "file", fsPath: `${process.cwd()}/src/history/index.ts`, toString: uriText },
+      languageId: "typescript",
+      getText: vi.fn().mockReturnValue("related"),
+    };
+    (h.api.workspace.textDocuments as unknown as object[]).push(related);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      related.getText.mockClear();
+      uriText.mockClear();
+      const moved = { line: 0, character: 4 };
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      expect(uriText).not.toHaveBeenCalled();
+      expect(related.getText).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("does not restore a typing timer when diagnostic invalidation reentrantly changes the cursor", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      expect(session.publish(session.snapshot()!, { start: 0, end: 1, text: "c" })).toBe(true);
+      const reentered = vi.fn();
+      vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
+        if (command === "setContext" && args[1] === false) {
+          reentered();
+          const changed = { line: 0, character: 4 };
+          h.editor.selection = { active: changed, start: changed, end: changed };
+        }
+        return Promise.resolve(undefined);
+      });
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        {
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+          severity: 0,
+        },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      expect(reentered).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["during clear", "during eligibility"] as const)(
+    "does not restore a typing timer after a nested dismissal %s",
+    async (timing) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const request = vi.fn().mockResolvedValue(undefined);
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        h.document.text = "b😀bc";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+        });
+        expect(session.publish(session.snapshot()!, { start: 0, end: 1, text: "c" })).toBe(true);
+        const nested = vi.fn();
+        let armed = false;
+        vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
+          if (
+            command === "setContext" &&
+            args[1] === false &&
+            !armed &&
+            nested.mock.calls.length === 0
+          ) {
+            armed = true;
+            if (timing === "during clear") {
+              nested();
+              h.commands.get("openaiNextEdit.dismissSuggestion")!();
+            }
+          }
+          return Promise.resolve(undefined);
+        });
+        const getConfiguration = h.api.workspace.getConfiguration;
+        h.api.workspace.getConfiguration = ((...args: Parameters<typeof getConfiguration>) => {
+          const config = getConfiguration(...args);
+          const get = config.get.bind(config);
+          return {
+            ...config,
+            get: (key: string, fallback: unknown) => {
+              if (
+                timing === "during eligibility" &&
+                armed &&
+                key === "enabled" &&
+                nested.mock.calls.length === 0
+              ) {
+                nested();
+                h.commands.get("openaiNextEdit.dismissSuggestion")!();
+              }
+              return get(key, fallback);
+            },
+          } as VSCode.WorkspaceConfiguration;
+        }) as typeof getConfiguration;
+        vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+          {
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+            severity: 0,
+          },
+        ] as VSCode.Diagnostic[]);
+        h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        expect(nested).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(300);
+        expect(request).not.toHaveBeenCalled();
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not restore a typing timer after a reentrant manual no-edit request", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      expect(session.publish(session.snapshot()!, { start: 0, end: 1, text: "c" })).toBe(true);
+      let manual: Promise<void> | undefined;
+      vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
+        if (command === "setContext" && args[1] === false && !manual)
+          manual = session.trigger("manual");
+        return Promise.resolve(undefined);
+      });
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        {
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+          severity: 0,
+        },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      expect(manual).toBeDefined();
+      await manual;
+      expect(request).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("compares active diagnostics against the current cursor rather than a speculative target", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.settings.contextBefore = 1;
+    h.settings.contextAfter = 1;
+    h.document.text = "a\nnext";
+    const cursor = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const range = { start: { line: 0, character: 1 }, end: { line: 0, character: 2 } };
+    vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+      { range, severity: 0 },
+    ] as VSCode.Diagnostic[]);
+    let entered!: (signal: AbortSignal) => void;
+    const started = new Promise<AbortSignal>((resolve) => {
+      entered = resolve;
+    });
+    let finish!: () => void;
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+      .mockImplementationOnce((_snapshot, signal) => {
+        entered(signal);
+        return new Promise((resolve) => {
+          finish = () => resolve(undefined);
+        });
+      });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      const signal = await started;
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      expect(signal.aborted).toBe(false);
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        { range, severity: 1 },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      expect(signal.aborted).toBe(true);
+      finish();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each(["before", "after"] as const)(
+    "keeps a newer typing timer when remainder publication reenters document change with caret moved %s",
+    async (timing) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const initial = { line: 0, character: 3 },
+        moved = { line: 0, character: 4 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 3, end: 3, text: "next" })
+        .mockResolvedValue(undefined);
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        h.document.text = "a😀nbc";
+        h.document.version++;
+        let reentered = false;
+        vi.mocked(h.api.commands.executeCommand).mockImplementation((command) => {
+          if (command === "editor.action.inlineSuggest.trigger" && !reentered) {
+            reentered = true;
+            h.document.text = "a😀nXbc";
+            h.document.version++;
+            h.changes.fire({
+              document: h.document,
+              contentChanges: [{ rangeOffset: 4, rangeLength: 0, text: "X" }],
+            });
+          }
+          return Promise.resolve(undefined);
+        });
+        if (timing === "before") h.editor.selection = { active: moved, start: moved, end: moved };
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+        });
+        if (timing === "after") {
+          h.editor.selection = { active: moved, start: moved, end: moved };
+          h.selection.fire({ textEditor: h.editor });
+        }
+        expect(reentered).toBe(true);
+        await vi.advanceTimersByTimeAsync(300);
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(request.mock.calls[1][0].text).toBe("a😀nXbc");
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not revive a canceled typing timer when diagnostics change after deferred remainder reuse", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const initial = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "next" });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      h.document.text = "a😀nbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        moved,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items).toHaveLength(1);
+      expect(items[0].insertText).toBe("ext");
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        {
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+          severity: 0,
+        },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("observes sanitized manual lifecycle events with a consistent monotonic scope", async () => {
+    const h = setup();
+    h.document.text = "private-source";
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 0, end: 1, text: "private-edit" }),
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(events.map((event) => event.stage)).toEqual(
+        expect.arrayContaining(["eligibility", "validation", "provider-handoff"]),
+      );
+      expect(
+        events.every(
+          (event) =>
+            event.scopeKind === "manual" &&
+            event.requestId === events[0].requestId &&
+            event.scopeStartedAtMs === events[0].scopeStartedAtMs,
+        ),
+      ).toBe(true);
+      for (const event of events) {
+        expect(event.observedAtMs).toBeGreaterThanOrEqual(event.scopeStartedAtMs);
+        expect(event.elapsedMs).toBeGreaterThanOrEqual(0);
+      }
+      expect(events.some((event) => event.stage === "request-start")).toBe(false);
+      expect(events.some((event) => event.stage === "displayed")).toBe(false);
+      const serialized = JSON.stringify(events);
+      expect(serialized).not.toContain("private-source");
+      expect(serialized).not.toContain("private-edit");
+      expect(serialized).not.toContain(h.document.uri.toString());
+      expect(serialized).not.toContain("test-key");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each(["throw", "reject"] as const)(
+    "isolates an observer that %ss without breaking requests",
+    async (failure) => {
+      const h = setup();
+      const request = vi.fn().mockResolvedValue(undefined);
+      const observer = vi.fn(() => {
+        if (failure === "throw") throw new Error("observer failed");
+        return Promise.reject(new Error("observer failed"));
+      });
+      const session = createExtensionSession(h.api, h.context, {
+        request,
+        observeDiagnostic: observer,
+      });
+      try {
+        await expect(session.trigger("manual")).resolves.toBeUndefined();
+        expect(request).toHaveBeenCalledOnce();
+        expect(observer).toHaveBeenCalled();
+        await Promise.resolve();
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("identifies an automatic controlled no-edit scope without a fabricated dispatch or handoff", async () => {
+    const h = setup();
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => undefined,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("automatic");
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          scopeKind: "automatic",
+          stage: "eligibility",
+          reason: "eligible",
+        }),
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({ scopeKind: "automatic", stage: "validation", reason: "no-edit" }),
+      );
+      expect(
+        events.some(
+          (event) => event.stage === "request-start" || event.stage === "provider-handoff",
+        ),
+      ).toBe(false);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("observes the real dispatch timestamp even when it is delivered after a delayed response", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let entered!: () => void, resolve!: (response: Response) => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        entered();
+        return new Promise<Response>((done) => {
+          resolve = done;
+        });
+      }),
+    );
+    const seen: { event: any; deliveredAt: number }[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      observeDiagnostic: (event) => {
+        seen.push({ event, deliveredAt: performance.now() });
+      },
+    });
+    try {
+      const work = session.trigger("manual");
+      await started;
+      await vi.advanceTimersByTimeAsync(125);
+      resolve(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: "42" }],
+              },
+            ],
+          }),
+        ),
+      );
+      await work;
+      const dispatch = seen.find(({ event }) => event.stage === "request-start")!;
+      const response = seen.find(({ event }) => event.stage === "response-usable")!;
+      expect(dispatch.event.scopeKind).toBe("manual");
+      expect(dispatch.event.requestId).toBe(response.event.requestId);
+      expect(response.event.observedAtMs - dispatch.event.observedAtMs).toBeGreaterThanOrEqual(125);
+      expect(dispatch.deliveredAt - dispatch.event.observedAtMs).toBeGreaterThanOrEqual(125);
+      expect(dispatch.event.requestCount).toBe(1);
+      expect(seen.some(({ event }) => event.stage === "displayed")).toBe(false);
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["hit", "changed context"] as const)(
+    "correlates only a genuine speculative %s with its producer scope",
+    async (scenario) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const related = {
+        uri: {
+          scheme: "file",
+          fsPath: `${process.cwd()}/src/history/index.ts`,
+          toString: () => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString(),
+        },
+        languageId: "typescript",
+        text: "related",
+        getText() {
+          return this.text;
+        },
+      };
+      (h.api.workspace.textDocuments as unknown as object[]).push(related);
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let entered!: () => void;
+      const started = new Promise<void>((done) => {
+        entered = done;
+      });
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+        .mockImplementationOnce(async () => {
+          entered();
+          return { start: 3, end: 7, text: "later" };
+        })
+        .mockResolvedValue(undefined);
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request,
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        if (scenario === "changed context") related.text = "changed";
+        const target = { line: 1, character: 0 };
+        h.editor.selection = { active: target, start: target, end: target };
+        await session.trigger("automatic");
+        const producer = events.find(
+          (event) => event.scopeKind === "speculative" && event.stage === "anticipation",
+        );
+        expect(producer).toBeDefined();
+        const lookup = events.findLast(
+          (event) => event.scopeKind === "automatic" && event.stage === "anticipation",
+        );
+        expect(lookup.reason).toBe(scenario === "hit" ? "reused" : "cache-miss");
+        if (scenario === "hit") {
+          expect(lookup.relatedRequestId).toBe(producer.requestId);
+          expect(request).toHaveBeenCalledTimes(2);
+        } else {
+          expect(lookup).not.toHaveProperty("relatedRequestId");
+          expect(request).toHaveBeenCalledTimes(3);
+        }
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("observes one invalidation for canceled in-flight work without a handoff", async () => {
+    const h = setup();
+    let entered!: () => void;
+    let finish!: (edit: undefined) => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: () => {
+        entered();
+        return new Promise((done) => {
+          finish = done;
+        });
+      },
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      const work = session.trigger("manual");
+      await started;
+      h.selection.fire({ textEditor: h.editor });
+      h.selection.fire({ textEditor: h.editor });
+      finish(undefined);
+      await work;
+      const eligibility = events.find((event) => event.stage === "eligibility");
+      const invalidations = events.filter(
+        (event) => event.stage === "invalidation" && event.requestId === eligibility.requestId,
+      );
+      expect(invalidations).toHaveLength(1);
+      expect(events.some((event) => event.stage === "provider-handoff")).toBe(false);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("labels a precomputed publication separately without a network dispatch", async () => {
+    const h = setup();
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      expect(session.publish(session.snapshot()!, { start: 0, end: 1, text: "A" })).toBe(true);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      const handoff = events.find((event) => event.stage === "provider-handoff");
+      const accepted = events.find((event) => event.stage === "accepted");
+      expect(handoff).toMatchObject({ scopeKind: "publication" });
+      expect(accepted).toMatchObject({ scopeKind: "publication", requestId: handoff.requestId });
+      expect(events.some((event) => event.stage === "request-start")).toBe(false);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("does not link a canceled speculative scope to a later foreground request", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\nnext";
+    const cursor = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let entered!: (signal: AbortSignal) => void,
+      resolve!: (edit: { start: number; end: number; text: string }) => void;
+    const started = new Promise<AbortSignal>((done) => {
+      entered = done;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+      .mockImplementationOnce((_snapshot, signal) => {
+        entered(signal);
+        return new Promise((done) => {
+          resolve = done;
+        });
+      })
+      .mockResolvedValue(undefined);
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      const signal = await started;
+      h.configuration.fire({ affectsConfiguration: () => true });
+      expect(signal.aborted).toBe(true);
+      resolve({ start: 3, end: 7, text: "later" });
+      const target = { line: 1, character: 0 };
+      h.editor.selection = { active: target, start: target, end: target };
+      await session.trigger("automatic");
+      const lookup = events.findLast(
+        (event) => event.scopeKind === "automatic" && event.stage === "anticipation",
+      );
+      expect(lookup).toMatchObject({ reason: "cache-miss" });
+      expect(lookup).not.toHaveProperty("relatedRequestId");
+      expect(request).toHaveBeenCalledTimes(3);
+      const speculative = events.find(
+        (event) => event.scopeKind === "speculative" && event.stage === "anticipation",
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          scopeKind: "speculative",
+          stage: "invalidation",
+          requestId: speculative.requestId,
+        }),
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("does not report a handoff when presentation is invalidated reentrantly", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const events: any[] = [];
+    vi.mocked(h.api.commands.executeCommand).mockImplementation((command) => {
+      if (command === "editor.action.inlineSuggest.trigger") {
+        const moved = { line: 0, character: 4 };
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+      }
+      return Promise.resolve(undefined);
+    });
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(events.some((event) => event.stage === "provider-handoff")).toBe(false);
+      const requestId = events.find((event) => event.stage === "eligibility").requestId;
+      expect(
+        events.filter((event) => event.stage === "invalidation" && event.requestId === requestId),
+      ).toHaveLength(1);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("does not label a successful native acceptance as invalidation", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      const accepted = events.find((event) => event.stage === "accepted");
+      expect(accepted).toBeDefined();
+      expect(
+        events.filter(
+          (event) => event.stage === "invalidation" && event.requestId === accepted.requestId,
+        ),
+      ).toEqual([]);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("observes a later invalidation when a reused preview creates a new publication cycle", async () => {
+    const h = setup();
+    const initial = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      h.document.text = "a😀nbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        moved,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items[0].insertText).toBe("ext");
+      h.commands.get("openaiNextEdit.dismissSuggestion")!();
+      const id = events.find((event) => event.stage === "eligibility").requestId;
+      expect(
+        events.filter((event) => event.stage === "provider-handoff" && event.requestId === id),
+      ).toHaveLength(2);
+      expect(
+        events.filter((event) => event.stage === "invalidation" && event.requestId === id),
+      ).toHaveLength(2);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("observes invalidation when the user closes a nonlocal edit preview", async () => {
+    const h = setup();
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 0, end: 1, text: "A" }),
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      const handoff = events.find((event) => event.stage === "provider-handoff");
+      expect(handoff).toBeDefined();
+      const [item] = h.editProvider.provideInlineCompletionItems(
+        h.document,
+        h.editor.selection.active,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.editProvider.handleEndOfLifetime(item, { kind: 1 });
+      expect(
+        events.filter(
+          (event) => event.stage === "invalidation" && event.requestId === handoff.requestId,
+        ),
+      ).toHaveLength(1);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀bc");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each([true, false])(
+    "reports command acceptance outcome when editor edit succeeds: %s",
+    async (succeeds) => {
+      const h = setup();
+      const cursor = { line: 0, character: 3 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      if (!succeeds) h.editor.edit = async () => false;
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request: async () => ({ start: 3, end: 3, text: "x" }),
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        const handoff = events.find((event) => event.stage === "provider-handoff");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        const relevant = events.filter((event) => event.requestId === handoff.requestId);
+        expect(relevant.filter((event) => event.stage === "accepted")).toHaveLength(
+          succeeds ? 1 : 0,
+        );
+        expect(relevant.filter((event) => event.stage === "invalidation")).toHaveLength(
+          succeeds ? 0 : 1,
+        );
+        expect(h.document.text).toBe(succeeds ? "a😀xbc" : "a😀bc");
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["foreground", "selection"] as const)(
+    "does not dispatch or link blocked speculation through %s lookup",
+    async (route) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let entered!: () => void;
+      const started = new Promise<void>((done) => {
+        entered = done;
+      });
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+        .mockImplementationOnce(async () => {
+          entered();
+          return { start: 1, end: 2, text: "?" };
+        })
+        .mockResolvedValueOnce({ start: 3, end: 7, text: "later" });
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request,
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        const target = { line: 1, character: 0 };
+        h.editor.selection = { active: target, start: target, end: target };
+        if (route === "selection") {
+          await Promise.all(h.selection.fire({ textEditor: h.editor }));
+          expect(request).toHaveBeenCalledTimes(2);
+        }
+        await session.trigger("automatic");
+        expect(request).toHaveBeenCalledTimes(route === "selection" ? 3 : 2);
+        const blocked = events.find(
+          (event) => event.stage === "anticipation" && event.reason === "suppressed",
+        );
+        expect(blocked).toBeDefined();
+        expect(blocked).not.toHaveProperty("relatedRequestId");
+        expect(
+          events
+            .filter((event) => event.requestId === blocked.requestId)
+            .every((event) => event.relatedRequestId === undefined),
+        ).toBe(true);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe(route === "selection" ? "a!\nlater" : "a!\nnext");
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["selection", "configuration"] as const)(
+    "observes queued cancellation before context starts from %s",
+    async (cause) => {
+      const h = setup();
+      const request = vi.fn().mockResolvedValue(undefined);
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request,
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        const work = session.trigger("manual");
+        const eligibility = events.find((event) => event.stage === "eligibility");
+        expect(eligibility).toBeDefined();
+        if (cause === "selection") h.selection.fire({ textEditor: h.editor });
+        else h.configuration.fire({ affectsConfiguration: () => true });
+        await work;
+        expect(
+          events.filter(
+            (event) => event.stage === "invalidation" && event.requestId === eligibility.requestId,
+          ),
+        ).toHaveLength(1);
+        expect(
+          events.some(
+            (event) => event.stage === "request-start" || event.stage === "provider-handoff",
+          ),
+        ).toBe(false);
+        expect(request).not.toHaveBeenCalled();
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("uses one observer scope for coalesced concurrent identical triggers", async () => {
+    const h = setup();
+    let entered!: () => void, finish!: (value: undefined) => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const events: any[] = [];
+    const request = vi.fn(() => {
+      entered();
+      return new Promise<undefined>((done) => {
+        finish = done;
+      });
+    });
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      const first = session.trigger("manual");
+      const second = session.trigger("manual");
+      await started;
+      expect(request).toHaveBeenCalledOnce();
+      finish(undefined);
+      await Promise.all([first, second]);
+      const eligibility = events.filter((event) => event.stage === "eligibility");
+      expect(eligibility).toHaveLength(1);
+      expect(events.filter((event) => event.stage === "validation")).toEqual([
+        expect.objectContaining({ requestId: eligibility[0].requestId }),
+      ]);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each(["unfocused", "read-only", "too large"] as const)(
+    "reports %s editor as ineligible without claiming an abstention",
+    async (state) => {
+      const h = setup();
+      if (state === "unfocused") h.api.window.state = { focused: false, active: false };
+      if (state === "read-only") h.filesystem.writable = false;
+      if (state === "too large") h.document.text = "x".repeat(1_000_001);
+      const request = vi.fn().mockResolvedValue(undefined);
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request,
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            scopeKind: "manual",
+            stage: "eligibility",
+            reason: "ineligible",
+          }),
+        );
+        expect(request).not.toHaveBeenCalled();
+        expect(
+          events.some(
+            (event) =>
+              event.stage === "request-start" ||
+              event.stage === "provider-handoff" ||
+              (event.stage === "validation" && event.reason === "no-edit"),
+          ),
+        ).toBe(false);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["no-edit", "invalid-response", "refusal", "suppressed"] as const)(
+    "reports speculative %s without a false cancellation",
+    async (outcome) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const envelope = (content: object) =>
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              { type: "message", role: "assistant", status: "completed", content: [content] },
+            ],
+          }),
+        );
+      const first = envelope({
+        type: "output_text",
+        text: JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }),
+      });
+      const second =
+        outcome === "refusal"
+          ? envelope({ type: "refusal", refusal: "no" })
+          : envelope({
+              type: "output_text",
+              text:
+                outcome === "no-edit"
+                  ? '{"kind":"no_edit"}'
+                  : outcome === "suppressed"
+                    ? JSON.stringify({
+                        kind: "edit",
+                        anchor: "next",
+                        occurrence: 0,
+                        replacement: "next",
+                      })
+                    : "invalid json",
+            });
+      let entered!: () => void;
+      const started = new Promise<void>((done) => {
+        entered = done;
+      });
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(first)
+        .mockImplementationOnce(async () => {
+          entered();
+          return second;
+        });
+      vi.stubGlobal("fetch", fetch);
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        const spec = events.filter((event) => event.scopeKind === "speculative");
+        expect(spec).toContainEqual(
+          expect.objectContaining({ stage: "validation", reason: outcome }),
+        );
+        expect(
+          spec.some((event) => event.stage === "invalidation" && event.reason === "cancelled"),
+        ).toBe(false);
+        expect(fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "reports a reentrant native acknowledgment correctly when it succeeds: %s",
+    async (succeeds) => {
+      const h = setup();
+      const cursor = { line: 0, character: 3 },
+        moved = { line: 0, character: 4 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const events: any[] = [];
+      let acknowledged = false;
+      let observerFailure: unknown;
+      const session = createExtensionSession(h.api, h.context, {
+        request: async () => ({ start: 3, end: 3, text: "x" }),
+        observeDiagnostic: (event) => {
+          events.push(event);
+          if (event.stage !== "provider-handoff" || acknowledged) return;
+          acknowledged = true;
+          try {
+            const [item] = h.inlineProvider.provideInlineCompletionItems(
+              h.document,
+              cursor,
+              {},
+              { isCancellationRequested: false },
+            );
+            h.document.text = "a😀xbc";
+            h.document.version++;
+            h.changes.fire({
+              document: h.document,
+              contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+            });
+            if (succeeds) {
+              h.editor.selection = { active: moved, start: moved, end: moved };
+              h.selection.fire({ textEditor: h.editor });
+            }
+            h.commands.get(item.command.command)!(...item.command.arguments);
+          } catch (error) {
+            observerFailure = error;
+          }
+        },
+      });
+      try {
+        await session.trigger("manual");
+        expect(acknowledged).toBe(true);
+        expect(observerFailure).toBeUndefined();
+        const id = events.find((event) => event.stage === "eligibility").requestId;
+        const scoped = h.contentProvider
+          .provideTextDocumentContent()
+          .split("\n")
+          .map((line: string) => JSON.parse(line))
+          .filter((event: { requestId: number }) => event.requestId === id) as SessionObservation[];
+        expect(scoped.filter((event) => event.stage === "accepted")).toHaveLength(succeeds ? 1 : 0);
+        expect(scoped.filter((event) => event.stage === "invalidation")).toHaveLength(
+          succeeds ? 0 : 1,
+        );
+        if (succeeds)
+          expect(
+            scoped.some((event) => event.stage === "invalidation" && event.reason === "cancelled"),
+          ).toBe(false);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["invalid-response", "refusal"] as const)(
+    "reports %s from speculative continuation",
+    async (reason) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\n  ";
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const envelope = (content: object) =>
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              { type: "message", role: "assistant", status: "completed", content: [content] },
+            ],
+          }),
+        );
+      const first = envelope({
+        type: "output_text",
+        text: JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }),
+      });
+      const second =
+        reason === "refusal"
+          ? envelope({ type: "refusal", refusal: "no" })
+          : envelope({
+              type: "output_text",
+              text: "<|no_completion|> extra",
+            });
+      let entered!: () => void;
+      const started = new Promise<void>((done) => {
+        entered = done;
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValueOnce(first)
+          .mockImplementationOnce(async () => {
+            entered();
+            return second;
+          }),
+      );
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        expect(events).toContainEqual(
+          expect.objectContaining({ scopeKind: "speculative", stage: "validation", reason }),
+        );
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each(["invalid", "throw", "abort"] as const)(
+    "reports a controlled speculative %s outcome correctly",
+    async (outcome) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let entered!: (signal: AbortSignal) => void, reject!: (error: Error) => void;
+      const started = new Promise<AbortSignal>((done) => {
+        entered = done;
+      });
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+        .mockImplementationOnce(async (_snapshot, signal) => {
+          entered(signal);
+          if (outcome === "invalid") return { start: -1, end: 0, text: "x" };
+          if (outcome === "throw") throw new Error("failure");
+          return new Promise((_resolve, fail) => {
+            reject = fail;
+          });
+        });
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request,
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        const signal = await started;
+        if (outcome === "abort") {
+          h.configuration.fire({ affectsConfiguration: () => true });
+          expect(signal.aborted).toBe(true);
+          reject(new Error("cancelled"));
+        }
+        await new Promise<void>((done) => setImmediate(done));
+        const spec = events.filter((event) => event.scopeKind === "speculative");
+        if (outcome === "abort")
+          expect(spec).toContainEqual(
+            expect.objectContaining({ stage: "invalidation", reason: "cancelled" }),
+          );
+        else
+          expect(spec).toContainEqual(
+            expect.objectContaining({
+              stage: "validation",
+              reason: outcome === "invalid" ? "invalid-response" : "transport-error",
+            }),
+          );
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("reports a suppressed speculative continuation without claiming cancellation", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\n  ";
+    const cursor = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }),
+            },
+          ],
+        },
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body))));
+    let entered!: () => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const complete = vi
+      .spyOn(completion, "requestCompletionResult")
+      .mockImplementation(async () => {
+        entered();
+        return { status: "suppressed" };
+      });
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await started;
+      await new Promise<void>((done) => setImmediate(done));
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          scopeKind: "speculative",
+          stage: "validation",
+          reason: "suppressed",
+        }),
+      );
+      expect(
+        events.some((event) => event.scopeKind === "speculative" && event.stage === "invalidation"),
+      ).toBe(false);
+    } finally {
+      session.dispose();
+      complete.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not start queued work after eligibility observation reentrantly invalidates it", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const events: any[] = [];
+    let changed = false;
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+        if (event.stage === "eligibility" && !changed) {
+          changed = true;
+          h.selection.fire({ textEditor: h.editor });
+        }
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(changed).toBe(true);
+      expect(request).not.toHaveBeenCalled();
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({
+          stage: "invalidation",
+          requestId: events.find((event) => event.stage === "eligibility").requestId,
+        }),
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("supersedes an eligibility observer's queued request when the snapshot changes", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const events: any[] = [];
+    let nested: Promise<void> | undefined;
+    let changed = false;
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+        if (event.stage === "eligibility" && !changed) {
+          changed = true;
+          const moved = { line: 0, character: 4 };
+          h.editor.selection = { active: moved, start: moved, end: moved };
+          nested = session.trigger("manual");
+        }
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(nested).toBeDefined();
+      await nested;
+      expect(request).toHaveBeenCalledOnce();
+      expect(request.mock.calls[0][0].cursor).toBe(4);
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({
+          stage: "invalidation",
+          requestId: events.find((event) => event.stage === "eligibility").requestId,
+        }),
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("invalidates a preview immediately and ignores selection lookup after another selection", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    const original = contextModule.collectContext;
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await session.trigger("manual");
+      const collect = vi
+        .spyOn(contextModule, "collectContext")
+        .mockImplementationOnce(async (...args) => {
+          entered();
+          await gate;
+          return original(...args);
+        });
+      const moved = { line: 0, character: 4 };
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      const pending = h.selection.fire({ textEditor: h.editor });
+      await started;
+      expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+        "editor.action.inlineSuggest.hide",
+      );
+      h.settings.anticipation = false;
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      h.selection.fire({ textEditor: h.editor });
+      release();
+      await Promise.all(pending);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀bc");
+      collect.mockRestore();
+    } finally {
+      session.dispose();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("does not claim speculative reuse when publication is invalidated reentrantly", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\nnext";
+    const cursor = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let entered!: () => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+      .mockImplementationOnce(async () => {
+        entered();
+        return { start: 3, end: 7, text: "later" };
+      });
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await started;
+      await new Promise<void>((done) => setImmediate(done));
+      let invalidated = false;
+      vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
+        if (command === "setContext" && args[1] === true && !invalidated) {
+          invalidated = true;
+          const moved = { line: 1, character: 1 };
+          h.editor.selection = { active: moved, start: moved, end: moved };
+          h.selection.fire({ textEditor: h.editor });
+        }
+        return Promise.resolve(undefined);
+      });
+      const target = { line: 1, character: 0 };
+      h.editor.selection = { active: target, start: target, end: target };
+      await Promise.all(h.selection.fire({ textEditor: h.editor }));
+      expect(invalidated).toBe(true);
+      const lookup = events.findLast(
+        (event) => event.scopeKind === "automatic" && event.stage === "anticipation",
+      );
+      expect(lookup).toMatchObject({ reason: "suppressed" });
+      expect(lookup).not.toHaveProperty("relatedRequestId");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a!\nnext");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each([true, false])(
+    "handles anticipation being disabled during selection lookup when publication succeeds: %s",
+    async (succeeds) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let entered!: () => void;
+      const started = new Promise<void>((done) => {
+        entered = done;
+      });
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+        .mockImplementationOnce(async () => {
+          entered();
+          return { start: 3, end: 7, text: "later" };
+        });
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request,
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((done) => setImmediate(done));
+        const original = h.api.workspace.getConfiguration;
+        let anticipationReads = 0;
+        h.api.workspace.getConfiguration = ((...args: Parameters<typeof original>) => {
+          const config = original(...args);
+          const get = config.get.bind(config);
+          return {
+            ...config,
+            get: (name: string, fallback: unknown) =>
+              name === "anticipation" ? ++anticipationReads <= 2 : get(name, fallback),
+          } as VSCode.WorkspaceConfiguration;
+        }) as typeof original;
+        if (!succeeds) {
+          let invalidated = false;
+          vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
+            if (command === "setContext" && args[1] === true && !invalidated) {
+              invalidated = true;
+              const moved = { line: 1, character: 1 };
+              h.editor.selection = { active: moved, start: moved, end: moved };
+              h.selection.fire({ textEditor: h.editor });
+            }
+            return Promise.resolve(undefined);
+          });
+        }
+        const target = { line: 1, character: 0 };
+        h.editor.selection = { active: target, start: target, end: target };
+        await Promise.all(h.selection.fire({ textEditor: h.editor }));
+        expect(anticipationReads).toBeGreaterThanOrEqual(3);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("a!\nnext");
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["immediate", "deferred"] as const)(
+    "preserves a real completion remainder through diagnostic changes after %s typing",
+    async (ordering) => {
+      vi.useFakeTimers();
+      const h = setup();
+      h.document.text = "const value = ";
+      const offset = h.document.text.length;
+      const initial = { line: 0, character: offset },
+        moved = { line: 0, character: offset + 1 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } };
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        { range, severity: 0 },
+      ] as VSCode.Diagnostic[]);
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: "a+b;" }],
+              },
+            ],
+          }),
+        ),
+      );
+      vi.stubGlobal("fetch", fetch);
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        h.document.text += "a";
+        h.document.version++;
+        if (ordering === "immediate")
+          h.editor.selection = { active: moved, start: moved, end: moved };
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "a" }],
+        });
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+        const provide = () =>
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            moved,
+            {},
+            { isCancellationRequested: false },
+          );
+        const before = provide();
+        expect(before).toHaveLength(1);
+        expect(before[0].insertText).toBe("+b;");
+        vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+          { range, severity: 1 },
+        ] as VSCode.Diagnostic[]);
+        h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        expect(provide()[0]).toEqual(before[0]);
+        vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([]);
+        h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        expect(provide()[0]).toEqual(before[0]);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(fetch).toHaveBeenCalledOnce();
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("const value = a+b;");
+        expect(fetch).toHaveBeenCalledOnce();
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["selection", "configuration", "native rejection"] as const)(
+    "does not preserve a real completion remainder after %s invalidation",
+    async (change) => {
+      vi.useFakeTimers();
+      const h = setup();
+      h.document.text = "const value = ";
+      const offset = h.document.text.length;
+      const initial = { line: 0, character: offset },
+        moved = { line: 0, character: offset + 1 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: "a+b;" }],
+              },
+            ],
+          }),
+        ),
+      );
+      vi.stubGlobal("fetch", fetch);
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        h.document.text += "a";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "a" }],
+        });
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+        const provide = () =>
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            h.editor.selection.active,
+            {},
+            { isCancellationRequested: false },
+          );
+        const [item] = provide();
+        expect(item.insertText).toBe("+b;");
+        if (change === "selection") {
+          h.editor.selection = { active: initial, start: initial, end: initial };
+          h.selection.fire({ textEditor: h.editor });
+        } else if (change === "configuration") {
+          h.settings.enabled = false;
+          h.configuration.fire({ affectsConfiguration: () => true });
+        } else h.inlineProvider.handleEndOfLifetime(item, { kind: 1 });
+        const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+        vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+          { range, severity: 0 },
+        ] as VSCode.Diagnostic[]);
+        h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        expect(provide()).toEqual([]);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("const value = a");
+        await vi.advanceTimersByTimeAsync(300);
+        expect(fetch).toHaveBeenCalledOnce();
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not preserve a real next-edit insertion after diagnostics change", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    h.document.text = "old";
+    const cursor = { line: 0, character: 0 },
+      moved = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const output = JSON.stringify({
+      kind: "edit",
+      anchor: "",
+      occurrence: 0,
+      replacement: "a+b;",
+    });
+    const fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [{ type: "output_text", text: output }],
+            },
+          ],
+        }),
+      ),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      h.document.text = "";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 3, text: "" }],
+      });
+      await session.trigger("manual");
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(String(fetch.mock.calls[0][1].body)).not.toContain("Complete code at the cursor");
+      h.document.text = "a";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: "a" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      const provide = () =>
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          moved,
+          {},
+          { isCancellationRequested: false },
+        );
+      expect(provide()[0].insertText).toBe("+b;");
+      const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        { range, severity: 0 },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      expect(provide()).toEqual([]);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["before", "during"] as const)(
+    "does not preserve a real completion remainder when closed context changes %s validation",
+    async (timing) => {
+      vi.useFakeTimers();
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+      f.h.document.text = 'import { b } from "./b";\nconst value = ';
+      const offset = f.h.document.text.length;
+      const initial = { line: 1, character: 14 },
+        moved = { line: 1, character: 15 };
+      f.h.editor.selection = { active: initial, start: initial, end: initial };
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: "a+b;" }],
+              },
+            ],
+          }),
+        ),
+      );
+      vi.stubGlobal("fetch", fetch);
+      const open = vi.spyOn(fs, "openSync");
+      const actualStat = fs.statSync;
+      let armed = false,
+        changed = false,
+        checks = 0;
+      const stat = vi.spyOn(fs, "statSync").mockImplementation(((
+        path: fs.PathLike,
+        options?: fs.StatOptions,
+      ) => {
+        const result = actualStat(path, options as never);
+        if (armed && String(path) === realpathSync(f.related.fsPath)) {
+          checks++;
+          if (!changed) {
+            changed = true;
+            writeFileSync(f.related.fsPath, "export const b = 'disk-new';");
+          }
+        }
+        return result;
+      }) as typeof fs.statSync);
+      syncBuiltinESMExports();
+      const session = createExtensionSession(f.h.api, f.h.context);
+      try {
+        await session.trigger("manual");
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(
+          open.mock.calls.some(([path]) => String(path) === realpathSync(f.related.fsPath)),
+        ).toBe(true);
+
+        f.h.document.text += "a";
+        f.h.document.version++;
+        f.h.changes.fire({
+          document: f.h.document,
+          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "a" }],
+        });
+        f.h.editor.selection = { active: moved, start: moved, end: moved };
+        f.h.selection.fire({ textEditor: f.h.editor });
+        const provide = () =>
+          f.h.inlineProvider.provideInlineCompletionItems(
+            f.h.document,
+            moved,
+            {},
+            { isCancellationRequested: false },
+          );
+        expect(provide()[0].insertText).toBe("+b;");
+        if (timing === "before") writeFileSync(f.related.fsPath, "export const b = 'disk-new';");
+        else armed = true;
+        const range = { start: { line: 1, character: 0 }, end: { line: 1, character: 1 } };
+        vi.mocked(f.h.api.languages.getDiagnostics).mockReturnValue([
+          { range, severity: 0 },
+        ] as VSCode.Diagnostic[]);
+        f.h.diagnosticsChanged.fire({ uris: [f.h.document.uri] });
+        expect(provide()).toEqual([]);
+        if (timing === "during") {
+          expect(changed).toBe(true);
+          expect(checks).toBeGreaterThanOrEqual(2);
+        }
+        await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(f.h.document.text).toBe('import { b } from "./b";\nconst value = a');
+        await vi.advanceTimersByTimeAsync(300);
+        expect(fetch).toHaveBeenCalledOnce();
+      } finally {
+        session.dispose();
+        stat.mockRestore();
+        open.mockRestore();
+        syncBuiltinESMExports();
+        f.cleanup();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["selection-first", "foreground-first"] as const)(
+    "preserves a real speculative completion remainder after a diagnostic change with %s",
+    async (order) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\n  ";
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const envelope = (text: string) =>
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text }],
+              },
+            ],
+          }),
+        );
+      let ready!: () => void;
+      const started = new Promise<void>((resolve) => {
+        ready = resolve;
+      });
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          envelope(JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" })),
+        )
+        .mockImplementationOnce(async () => {
+          ready();
+          return envelope("a+b;");
+        });
+      vi.stubGlobal("fetch", fetch);
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await started;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const target = { line: 1, character: 0 },
+          moved = { line: 1, character: 1 };
+        h.editor.selection = { active: target, start: target, end: target };
+        if (order === "selection-first") h.selection.fire({ textEditor: h.editor });
+        await session.trigger("automatic");
+        h.document.text = "a!\na  ";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "a" }],
+        });
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+        const provide = () =>
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            moved,
+            {},
+            { isCancellationRequested: false },
+          );
+        const before = provide();
+        expect(before[0].insertText).toBe("+b;");
+        const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+        vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+          { range, severity: 0 },
+        ] as VSCode.Diagnostic[]);
+        h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        expect(provide()[0]).toEqual(before[0]);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("a!\na+b;  ");
+        expect(fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("discards a speculative completion canceled synchronously by its response observer", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\n  ";
+    const cursor = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const envelope = (text: string) =>
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [{ type: "output_text", text }],
+            },
+          ],
+        }),
+      );
+    let observed!: () => void;
+    const canceled = new Promise<void>((resolve) => {
+      observed = resolve;
+    });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        envelope(JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" })),
+      )
+      .mockResolvedValueOnce(envelope("a+b;"));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context, {
+      observeDiagnostic: (event) => {
+        if (event.scopeKind === "speculative" && event.stage === "response-usable") {
+          h.commands.get("openaiNextEdit.dismissSuggestion")!();
+          observed();
+        }
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await canceled;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const target = { line: 1, character: 0 };
+      h.editor.selection = { active: target, start: target, end: target };
+      expect(
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          target,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toEqual([]);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["injected", "published"] as const)(
+    "does not preserve a %s suggestion remainder through changed diagnostics",
+    async (source) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const initial = { line: 0, character: 3 },
+        moved = { line: 0, character: 4 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "next" });
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        if (source === "injected") await session.trigger("manual");
+        else
+          expect(session.publish(session.snapshot()!, { start: 3, end: 3, text: "next" })).toBe(
+            true,
+          );
+        h.document.text = "a😀nbc";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+        });
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+        const provide = () =>
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            moved,
+            {},
+            { isCancellationRequested: false },
+          );
+        expect(provide()[0].insertText).toBe("ext");
+        const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+        vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+          { range, severity: 0 },
+        ] as VSCode.Diagnostic[]);
+        h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        expect(provide()).toEqual([]);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("a😀nbc");
+        await vi.advanceTimersByTimeAsync(300);
+        expect(request).toHaveBeenCalledTimes(source === "injected" ? 1 : 0);
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("preserves deferred completion reuse across an empty document notification", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const initial = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "next" });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      h.document.text = "a😀nbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "n" }],
+      });
+      h.changes.fire({ document: h.document, contentChanges: [] });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        moved,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items).toHaveLength(1);
+      expect(items[0].insertText).toBe("ext");
+      h.document.text = "a😀nebc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 4, rangeLength: 0, text: "e" }],
+      });
+      const next = { line: 0, character: 5 };
+      h.editor.selection = { active: next, start: next, end: next };
+      h.selection.fire({ textEditor: h.editor });
+      const remainder = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        next,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(remainder).toHaveLength(1);
+      expect(remainder[0].insertText).toBe("xt");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(h.document.text).toBe("a😀nextbc");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves native acknowledgment and queued successor across an empty document notification", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "x" });
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      const future = {
+        ...session.snapshot()!,
+        version: 2,
+        text: "a😀xbc",
+        cursor: 4,
+        selection: { start: 4, end: 4 },
+      };
+      expect(session.enqueue(future, { start: 4, end: 4, text: "y" })).toBe(true);
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.changes.fire({ document: h.document, contentChanges: [] });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      expect(classify).not.toHaveBeenCalled();
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.results[0].value).toBe(true);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(h.document.text).toBe("a😀xybc");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores an empty notification for an unrelated document while keeping the current suggestion", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "x" });
+    const related = {
+      uri: {
+        scheme: "file",
+        fsPath: `${process.cwd()}/src/history/index.ts`,
+        toString: () => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString(),
+      },
+      version: 1,
+      languageId: "typescript",
+      getText: () => "unchanged",
+    };
+    (h.api.workspace.textDocuments as unknown as object[]).push(related);
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      h.changes.fire({ document: related, contentChanges: [] });
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀xbc");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each([
+    [1, "undo"],
+    [2, "redo"],
+  ] as const)("invalidates a suggestion on an empty %s event", async (reason, _name) => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      h.changes.fire({ document: h.document, reason, contentChanges: [] });
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀bc");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each(["version", "text"] as const)(
+    "fails closed if an empty event changes document %s",
+    async (changed) => {
+      const h = setup();
+      const cursor = { line: 0, character: 3 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const session = createExtensionSession(h.api, h.context, {
+        request: async () => ({ start: 3, end: 3, text: "x" }),
+      });
+      try {
+        await session.trigger("manual");
+        if (changed === "version") h.document.version++;
+        else h.document.text = "b😀bc";
+        h.changes.fire({ document: h.document, contentChanges: [] });
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe(changed === "text" ? "b😀bc" : "a😀bc");
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("preserves a staged edit when an empty notification follows the first command acceptance", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const edit = h.editor.edit.bind(h.editor);
+    h.editor.edit = async (builder) => {
+      const result = edit(builder);
+      h.changes.fire({ document: h.document, contentChanges: [] });
+      return result;
+    };
+    const request = vi.fn().mockResolvedValue({ start: 0, end: 1, text: "A", postApplyCursor: 0 });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      const future = {
+        ...session.snapshot()!,
+        version: 2,
+        text: "A😀bc",
+        cursor: 0,
+        selection: { start: 0, end: 0 },
+      };
+      expect(session.enqueue(future, { start: 4, end: 5, text: "C" })).toBe(true);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("A😀bc");
+      h.selection.fire({ textEditor: h.editor });
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(h.document.text).toBe("A😀bC");
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["immediate", "remainder"],
+    ["deferred", "remainder"],
+    ["immediate", "consumed"],
+    ["deferred", "consumed"],
+  ] as const)("reports %s %s typing reuse on the originating scope", async (ordering, outcome) => {
+    vi.useFakeTimers();
+    const h = setup();
+    const initial = { line: 0, character: 3 },
+      inserted = outcome === "consumed" ? "next" : "n",
+      moved = { line: 0, character: 3 + inserted.length };
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const request = vi.fn().mockResolvedValue({ start: 3, end: 3, text: "next" });
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      const id = events.find((event) => event.stage === "eligibility").requestId;
+      h.document.text = `a😀${inserted}bc`;
+      h.document.version++;
+      if (ordering === "immediate")
+        h.editor.selection = { active: moved, start: moved, end: moved };
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: inserted }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      const reuses = events.filter((event) => event.stage === "reuse" && event.requestId === id);
+      expect(reuses).toEqual([
+        expect.objectContaining({ reason: outcome === "consumed" ? "consumed" : "reused" }),
+      ]);
+      expect(reuses[0]).not.toHaveProperty("requestCount");
+
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        moved,
+        {},
+        { isCancellationRequested: false },
+      );
+      if (outcome === "consumed") expect(items).toEqual([]);
+      else expect(items[0].insertText).toBe("ext");
+      vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+        {
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+          severity: 0,
+        },
+      ] as VSCode.Diagnostic[]);
+      h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["manual", "continuation"],
+    ["manual", "next-edit"],
+    ["automatic", "continuation"],
+    ["automatic", "next-edit"],
+  ] as const)("reports the chosen %s route %s", async (kind, route) => {
+    const h = setup();
+    h.document.text = route === "continuation" ? "const value = " : "old value";
+    const start = route === "continuation" ? h.document.text.length : 0,
+      end = route === "continuation" ? start : 3;
+    h.editor.selection = {
+      start: { line: 0, character: start },
+      end: { line: 0, character: end },
+      active: { line: 0, character: end },
+    };
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => undefined,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger(kind);
+      const eligibility = events.find((event) => event.stage === "eligibility");
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          stage: "routing",
+          scopeKind: kind,
+          requestId: eligibility.requestId,
+          route,
+        }),
+      );
+      expect(JSON.stringify(events)).not.toContain("old value");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each([
+    ["a\nnext", "next-edit"],
+    ["a\n  ", "continuation"],
+  ] as const)("reports the speculative route %s as %s", async (text, route) => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = text;
+    const cursor = { line: 0, character: 1 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let entered!: () => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+      .mockImplementationOnce(async () => {
+        entered();
+        return undefined;
+      });
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await started;
+      expect(events).toContainEqual(
+        expect.objectContaining({ stage: "routing", scopeKind: "speculative", route }),
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("reports an editor-shown native item once per current presentation and ignores stale callbacks", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 3, end: 3, text: "x" })
+      .mockResolvedValueOnce({ start: 3, end: 3, text: "y" });
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      const provide = () =>
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        );
+      const [first] = provide();
+      const [samePresentation] = provide();
+      expect(events.some((event) => event.stage === "displayed")).toBe(false);
+      h.inlineProvider.handleDidShowCompletionItem(first);
+      h.inlineProvider.handleDidShowCompletionItem(samePresentation);
+      const shown = events.filter((event) => event.stage === "displayed");
+      expect(shown).toHaveLength(1);
+      const handoff = events.find((event) => event.stage === "provider-handoff");
+      expect(shown[0].requestId).toBe(handoff.requestId);
+      h.commands.get("openaiNextEdit.dismissSuggestion")!();
+      await session.trigger("manual");
+      const [second] = provide();
+      h.inlineProvider.handleDidShowCompletionItem(first);
+      expect(events.filter((event) => event.stage === "displayed")).toHaveLength(1);
+      h.inlineProvider.handleDidShowCompletionItem(second);
+      expect(events.filter((event) => event.stage === "displayed")).toHaveLength(2);
+      session.dispose();
+      h.inlineProvider.handleDidShowCompletionItem(second);
+      expect(events.filter((event) => event.stage === "displayed")).toHaveLength(2);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("persists only recent identities and reloads closed-file contents across session recreation", async () => {
+    const f = recentFixture();
+    vi.stubGlobal("fetch", f.fetch);
+    let session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(f.relatedFrom(0)).toContainEqual(
+        expect.objectContaining({ path: "b.ts", text: "export const b = 'unsaved';" }),
+      );
+      expect(JSON.stringify([...f.state])).not.toContain("unsaved");
+      expect(JSON.stringify([...f.state])).toContain(f.related.toString());
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.h.closed.fire(f.openRelated);
+      writeFileSync(f.related.fsPath, "export const b = 'disk-current';");
+      await session.trigger("manual");
+      expect(f.relatedFrom(1)).toContainEqual(
+        expect.objectContaining({ path: "b.ts", text: "export const b = 'disk-current';" }),
+      );
+      session.dispose();
+      session = createExtensionSession(f.h.api, f.h.context);
+      await session.trigger("manual");
+      expect(f.relatedFrom(2)).toContainEqual(
+        expect.objectContaining({ path: "b.ts", text: "export const b = 'disk-current';" }),
+      );
+      expect(JSON.stringify([...f.state])).not.toContain("disk-current");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it.each(["missing", "oversized"] as const)(
+    "skips and prunes %s closed files and non-file recent identities",
+    async (condition) => {
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      if (condition === "missing") rmSync(f.related.fsPath);
+      else writeFileSync(f.related.fsPath, "z".repeat(1_000_001));
+      f.state.set("openaiNextEdit.recentFiles", [
+        f.related.toString(),
+        "untitled:private",
+        "https://example.test/private",
+      ]);
+      vi.stubGlobal("fetch", f.fetch);
+      const session = createExtensionSession(f.h.api, f.h.context);
+      try {
+        await session.trigger("manual");
+        expect(f.relatedFrom(0)).toEqual([]);
+        const saved = JSON.stringify([...f.state]);
+        expect(saved).not.toContain("untitled:private");
+        expect(saved).not.toContain("https://example.test/private");
+        expect(saved).not.toContain(f.related.toString());
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("purges newly excluded related identities so unexcluding cannot reload a closed file", async () => {
+    const f = recentFixture();
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(f.relatedFrom(0)).toHaveLength(1);
+      f.h.settings.exclusions = ["b.ts"];
+      f.h.configuration.fire({ affectsConfiguration: () => true });
+      await session.trigger("manual");
+      expect(f.relatedFrom(1)).toEqual([]);
+      expect(JSON.stringify([...f.state])).not.toContain(f.related.toString());
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.h.closed.fire(f.openRelated);
+      f.h.settings.exclusions = [];
+      f.h.configuration.fire({ affectsConfiguration: () => true });
+      await session.trigger("manual");
+      expect(f.relatedFrom(2)).toEqual([]);
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("aborts an in-flight request when a related file becomes excluded and discards its late response", async () => {
+    const f = recentFixture();
+    let entered!: (signal: AbortSignal) => void, resolve!: (response: Response) => void;
+    const started = new Promise<AbortSignal>((done) => {
+      entered = done;
+    });
+    const fetch = vi.fn((_url, init: RequestInit) => {
+      entered(init.signal as AbortSignal);
+      return new Promise<Response>((done) => {
+        resolve = done;
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const events: any[] = [];
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      const work = session.trigger("manual");
+      const signal = await started;
+      expect(String(fetch.mock.calls[0][1].body)).toContain("unsaved");
+      f.h.settings.exclusions = ["b.ts"];
+      f.h.configuration.fire({ affectsConfiguration: () => true });
+      expect(signal.aborted).toBe(true);
+      resolve(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+      );
+      await work;
+      expect(events.some((event) => event.stage === "provider-handoff")).toBe(false);
+      expect(f.h.document.text).toContain("const x = b");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("updates recent-file cache in event order while prior persistence remains pending", async () => {
+    const f = recentFixture();
+    let release!: () => void, filtered!: () => void;
+    const firstWrite = new Promise<void>((done) => {
+      release = done;
+    });
+    const filteredWrite = new Promise<void>((done) => {
+      filtered = done;
+    });
+    const writes: unknown[] = [];
+    f.h.context.workspaceState.update = vi.fn(async (key, value) => {
+      writes.push(value);
+      f.state.set(key, value);
+      if (writes.length === 1) await firstWrite;
+      else if (Array.isArray(value) && !value.includes(f.related.toString())) filtered();
+    });
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      f.h.settings.exclusions = ["b.ts"];
+      f.h.configuration.fire({ affectsConfiguration: () => true });
+      await session.trigger("manual");
+      expect(writes).toHaveLength(1);
+      release();
+      await filteredWrite;
+      expect(writes.length).toBeGreaterThan(1);
+      expect(JSON.stringify([...f.state])).not.toContain(f.related.toString());
+    } finally {
+      release();
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("uses the latest native memento cache across session recreation while an earlier write settles", async () => {
+    const f = recentFixture();
+    let release!: () => void, entered!: () => void;
+    const blocked = new Promise<void>((done) => {
+      release = done;
+    });
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    let held = false;
+    f.h.context.workspaceState.update = vi.fn(async (key, value) => {
+      f.state.set(key, value);
+      if (!held && Array.isArray(value) && value.includes(f.related.toString())) {
+        held = true;
+        entered();
+        await blocked;
+      }
+    });
+    vi.stubGlobal("fetch", f.fetch);
+    let session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      await started;
+      session.dispose();
+      f.h.settings.exclusions = ["b.ts"];
+      session = createExtensionSession(f.h.api, f.h.context);
+      await session.trigger("manual");
+      await new Promise<void>((done) => setImmediate(done));
+      release();
+      await new Promise<void>((done) => setImmediate(done));
+      expect(JSON.stringify([...f.state])).not.toContain(f.related.toString());
+      expect(JSON.stringify([...f.state])).not.toContain("unsaved");
+    } finally {
+      release();
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("allows a tracked sensitive filename as active context", async () => {
+    vi.mocked(gitContext.getGitContextState).mockRestore();
+    const f = recentFixture();
+    const sensitive = join(f.directory, ".env");
+    writeFileSync(sensitive, "tracked configuration");
+    fixtureGit(f.directory, "init", "-q");
+    fixtureGit(f.directory, "add", ".env");
+    const tree = fixtureGit(f.directory, "write-tree").trim();
+    const commit = fixtureGit(f.directory, "commit-tree", tree, "-m", "fixture").trim();
+    fixtureGit(f.directory, "update-ref", "HEAD", commit);
+    f.h.document.uri = {
+      scheme: "file",
+      fsPath: sensitive,
+      toString: () => pathToFileURL(sensitive).toString(),
+    };
+    f.h.document.text = "tracked configuration";
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(f.fetch).toHaveBeenCalledOnce();
+      expect(String(f.fetch.mock.calls[0][1].body)).toContain("tracked configuration");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it.each(["selection", "inactive", "dispose"] as const)(
+    "does not send or persist collected related files after %s during Git lookup",
+    async (change) => {
+      const f = recentFixture();
+      let release!: () => void;
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      vi.mocked(gitContext.getGitContextState).mockImplementation(async () => {
+        entered();
+        await gate;
+        return "existing";
+      });
+      const update = vi.spyOn(f.h.context.workspaceState, "update");
+      vi.stubGlobal("fetch", f.fetch);
+      const session = createExtensionSession(f.h.api, f.h.context);
+      try {
+        const work = session.trigger("manual");
+        await started;
+        if (change === "dispose") session.dispose();
+        else if (change === "inactive") {
+          f.h.api.window.activeTextEditor = undefined;
+          f.h.active.fire(undefined);
+        } else {
+          const cursor = { line: 0, character: 0 };
+          f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+          f.h.selection.fire({ textEditor: f.h.editor });
+        }
+        update.mockClear();
+        release();
+        await work;
+        expect(f.fetch).not.toHaveBeenCalled();
+        expect(JSON.stringify(update.mock.calls)).not.toContain(f.related.toString());
+      } finally {
+        release();
+        session.dispose();
+        vi.unstubAllGlobals();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("routes a reversed selection to next-edit", async () => {
+    const h = setup();
+    h.editor.selection = {
+      start: { line: 0, character: 1 },
+      end: { line: 0, character: 3 },
+      active: { line: 0, character: 1 },
+    };
+    const events: SessionObservation[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => undefined,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(events).toContainEqual(
+        expect.objectContaining({ stage: "routing", route: "next-edit" }),
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("persists a switched editor in recent files without requesting inference", async () => {
+    const f = recentFixture();
+    let persisted!: () => void;
+    const written = new Promise<void>((resolve) => {
+      persisted = resolve;
+    });
+    const update = f.h.context.workspaceState.update;
+    f.h.context.workspaceState.update = async (key, value) => {
+      await update(key, value);
+      if (Array.isArray(value) && value.includes(f.related.toString())) persisted();
+    };
+    const request = vi.fn();
+    const session = createExtensionSession(f.h.api, f.h.context, { request });
+    try {
+      const editor = { ...f.h.editor, document: f.openRelated } as unknown as VSCode.TextEditor;
+      f.h.api.window.activeTextEditor = editor;
+      f.h.active.fire(editor);
+      await written;
+      expect(f.state.get("openaiNextEdit.recentFiles")).toContain(f.related.toString());
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      f.cleanup();
+    }
+  });
+
+  it("does not send an ignored canonical file through a non-sensitive symlink", async () => {
+    vi.mocked(gitContext.getGitContextState).mockRestore();
+    const f = recentFixture();
+    const target = join(f.directory, "private.ts"),
+      alias = join(f.directory, "alias.ts");
+    writeFileSync(join(f.directory, ".gitignore"), "private.ts\n");
+    writeFileSync(target, "private content");
+    symlinkSync(target, alias);
+    fixtureGit(f.directory, "init", "-q");
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [pathToFileURL(alias).toString()]);
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(f.fetch).toHaveBeenCalledOnce();
+      expect(JSON.stringify(f.relatedFrom(0))).not.toContain("private content");
+      expect(JSON.stringify([...f.state])).not.toContain(pathToFileURL(alias).toString());
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("does not read a retargeted alias while its Git eligibility is pending", async () => {
+    const f = recentFixture();
+    const alias = join(f.directory, "alias.ts"),
+      replacement = join(f.directory, "private.ts");
+    writeFileSync(replacement, "private replacement");
+    symlinkSync(f.related.fsPath, alias);
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [pathToFileURL(alias).toString()]);
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(gitContext.getGitContextState).mockImplementation(async (uri) => {
+      if (uri === pathToFileURL(alias).toString()) {
+        entered();
+        await gate;
+      }
+      if (uri === pathToFileURL(realpathSync(replacement)).toString()) return "ignored";
+      return "existing";
+    });
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      const work = session.trigger("manual");
+      await started;
+      rmSync(alias);
+      symlinkSync(replacement, alias);
+      release();
+      await work;
+      if (f.fetch.mock.calls.length)
+        expect(JSON.stringify(f.relatedFrom(0))).not.toContain("private replacement");
+      expect(JSON.stringify([...f.state])).not.toContain(pathToFileURL(alias).toString());
+    } finally {
+      release();
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("checks exclusions and resolved workspace boundaries before opening closed recent files", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    const outside = mkdtempSync(join(tmpdir(), "next-edit-outside-"));
+    const externalPath = join(outside, "outside.ts"),
+      link = join(f.directory, "link.ts"),
+      insideLink = join(f.directory, "inside-link.ts"),
+      allowed = join(f.directory, "c.ts");
+    writeFileSync(externalPath, "external-private");
+    writeFileSync(allowed, "export const c = 1;");
+    symlinkSync(externalPath, link);
+    symlinkSync(f.related.fsPath, insideLink);
+    f.state.set("openaiNextEdit.recentFiles", [
+      pathToFileURL(allowed).toString(),
+      f.related.toString(),
+      pathToFileURL(link).toString(),
+      pathToFileURL(insideLink).toString(),
     ]);
-    activate(context);
-    expect(api.registrations).toHaveLength(6);
-    expect(context.subscriptions).toHaveLength(3);
+    f.h.settings.exclusions = ["b.ts"];
+    vi.stubGlobal("fetch", f.fetch);
+    const opened = vi.spyOn(fs, "openSync");
+    syncBuiltinESMExports();
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      const paths = opened.mock.calls.map(([path]) => String(path));
+      expect(paths).toContain(realpathSync(allowed));
+      expect(paths).not.toContain(realpathSync(f.related.fsPath));
+      expect(paths).not.toContain(realpathSync(externalPath));
+      expect(f.relatedFrom(0)).toContainEqual(
+        expect.objectContaining({ path: "c.ts", text: "export const c = 1;" }),
+      );
+      expect(JSON.stringify(f.relatedFrom(0))).not.toContain("disk-old");
+      expect(JSON.stringify(f.relatedFrom(0))).not.toContain("external-private");
+    } finally {
+      session.dispose();
+      opened.mockRestore();
+      syncBuiltinESMExports();
+      vi.unstubAllGlobals();
+      f.cleanup();
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("skips an invalid UTF-8 closed file without leaking its bytes", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    writeFileSync(f.related.fsPath, Buffer.from([0xff, 0xfe, 0x61]));
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(f.relatedFrom(0)).toEqual([]);
+      expect(JSON.stringify([...f.state])).not.toContain(f.related.toString());
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("keeps requests usable when recent-file persistence rejects", async () => {
+    const f = recentFixture();
+    const update = vi.fn(async (key: string, value: unknown) => {
+      f.state.set(key, value);
+      throw new Error("persistence unavailable");
+    });
+    f.h.context.workspaceState.update = update;
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      await session.trigger("manual");
+      await Promise.resolve();
+      expect(f.fetch).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenCalled();
+      expect(f.relatedFrom(1)).toContainEqual(
+        expect.objectContaining({ path: "b.ts", text: "export const b = 'unsaved';" }),
+      );
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("bounds persisted recent identities and applies the related-file budget", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    const identities = Array.from({ length: 55 }, (_, index) => {
+      const file = join(f.directory, `r${index}.ts`);
+      writeFileSync(file, `export const marker${index} = ${index};`);
+      return pathToFileURL(file).toString();
+    });
+    f.state.set("openaiNextEdit.recentFiles", identities);
+    f.h.settings.relatedContext = 2;
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(f.relatedFrom(0).map((file) => file.path)).toEqual(["r0.ts", "r1.ts"]);
+      const saved = f.state.get("openaiNextEdit.recentFiles") as string[];
+      expect(saved.length).toBeLessThanOrEqual(50);
+      expect(saved).toEqual(expect.arrayContaining(identities.slice(0, 2)));
+      expect(JSON.stringify(saved)).not.toContain("marker0");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("does not read closed content on activation and stops after five successful related files", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    const files = Array.from({ length: 10 }, (_, index) => {
+      const file = join(f.directory, `bound${index}.ts`);
+      writeFileSync(file, `export const item${index} = ${index};`);
+      return file;
+    });
+    f.state.set(
+      "openaiNextEdit.recentFiles",
+      files.map((file) => pathToFileURL(file).toString()),
+    );
+    vi.stubGlobal("fetch", f.fetch);
+    const opened = vi.spyOn(fs, "openSync");
+    syncBuiltinESMExports();
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      const openedRelated = () =>
+        opened.mock.calls
+          .map(([path]) => String(path))
+          .filter((path) => files.map((file) => realpathSync(file)).includes(path));
+      expect(openedRelated()).toEqual([]);
+      const start = monotonicPerformance.now();
+      await session.trigger("manual");
+      const elapsed = monotonicPerformance.now() - start;
+      expect(Number.isFinite(elapsed)).toBe(true);
+      expect(elapsed).toBeGreaterThanOrEqual(0);
+      expect(openedRelated()).toHaveLength(5);
+      expect(f.relatedFrom(0)).toHaveLength(5);
+    } finally {
+      session.dispose();
+      opened.mockRestore();
+      syncBuiltinESMExports();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("bounds unsuccessful closed-file reads while retaining unattempted recent identities", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    const files = Array.from({ length: 55 }, (_, index) => {
+      const file = join(f.directory, `invalid${index}.ts`);
+      writeFileSync(file, Buffer.from([0xff]));
+      return file;
+    });
+    const realFiles = new Set(files.map((file) => realpathSync(file)));
+    f.state.set(
+      "openaiNextEdit.recentFiles",
+      files.map((file) => pathToFileURL(file).toString()),
+    );
+    vi.stubGlobal("fetch", f.fetch);
+    const opened = vi.spyOn(fs, "openSync");
+    syncBuiltinESMExports();
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      const start = monotonicPerformance.now();
+      await session.trigger("manual");
+      const elapsed = monotonicPerformance.now() - start;
+      const reads = opened.mock.calls
+        .map(([path]) => String(path))
+        .filter((path) => realFiles.has(path));
+      expect(reads).toHaveLength(5);
+      expect(f.relatedFrom(0)).toEqual([]);
+      const saved = f.state.get("openaiNextEdit.recentFiles") as string[];
+      const deferredFirst = pathToFileURL(files[5]).toString();
+      const deferredSecond = pathToFileURL(files[6]).toString();
+      expect(saved).toContain(deferredFirst);
+      expect(saved).toContain(deferredSecond);
+      expect(saved.indexOf(deferredFirst)).toBeLessThan(saved.indexOf(deferredSecond));
+      expect(saved).not.toContain(pathToFileURL(files[0]).toString());
+      expect(Number.isFinite(elapsed) && elapsed >= 0).toBe(true);
+    } finally {
+      session.dispose();
+      opened.mockRestore();
+      syncBuiltinESMExports();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it.each(["immediate", "deferred"] as const)(
+    "retries typing when a %s remainder cannot publish against changed closed context",
+    async (timing) => {
+      vi.useFakeTimers();
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+      const initial = { line: 0, character: 1 },
+        moved = { line: 0, character: 2 };
+      f.h.editor.selection = { active: initial, start: initial, end: initial };
+      const request = vi.fn().mockResolvedValue({ start: 1, end: 1, text: "next" });
+      const session = createExtensionSession(f.h.api, f.h.context, { request });
+      try {
+        await session.trigger("manual");
+        f.h.document.text = f.h.document.text.slice(0, 1) + "n" + f.h.document.text.slice(1);
+        f.h.document.version++;
+        writeFileSync(f.related.fsPath, "export const b = 'disk-new';");
+        if (timing === "immediate")
+          f.h.editor.selection = { active: moved, start: moved, end: moved };
+        f.h.changes.fire({
+          document: f.h.document,
+          contentChanges: [{ rangeOffset: 1, rangeLength: 0, text: "n" }],
+        });
+        if (timing === "deferred") {
+          f.h.editor.selection = { active: moved, start: moved, end: moved };
+          f.h.selection.fire({ textEditor: f.h.editor });
+        }
+        await vi.advanceTimersByTimeAsync(300);
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        session.dispose();
+        f.cleanup();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("discards a late response when a closed related file changes on disk", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    let entered!: () => void, resolve!: (response: Response) => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const fetch = vi.fn(() => {
+      entered();
+      return new Promise<Response>((done) => {
+        resolve = done;
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const events: any[] = [];
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      const work = session.trigger("manual");
+      await started;
+      const sameSizeRewrite = "export const b = 'disk-new';";
+      expect(Buffer.byteLength(sameSizeRewrite)).toBe(
+        Buffer.byteLength("export const b = 'disk-old';"),
+      );
+      writeFileSync(f.related.fsPath, sameSizeRewrite);
+      resolve(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+      );
+      await work;
+      expect(events.some((event) => event.stage === "provider-handoff")).toBe(false);
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(f.h.document.text).toContain("const x = b");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("rejects command acceptance if closed related context changes after preview", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    const body = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+            },
+          ],
+        },
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body))));
+    const events: any[] = [];
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(events.some((event) => event.stage === "provider-handoff")).toBe(true);
+      writeFileSync(f.related.fsPath, "export const b = 'changed-after-preview';");
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(f.h.document.text).toContain("const x = b");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("does not advertise a native item after closed related context changes", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    const cursor = { line: 0, character: 1 };
+    f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      request: async () => ({ start: 1, end: 1, text: "x" }),
+    });
+    try {
+      await session.trigger("manual");
+      writeFileSync(f.related.fsPath, "export const b = 'changed-before-item';");
+      expect(
+        f.h.inlineProvider.provideInlineCompletionItems(
+          f.h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toEqual([]);
+      expect(f.h.document.text).toContain("const x = b");
+    } finally {
+      session.dispose();
+      f.cleanup();
+    }
+  });
+
+  it("does not read a previous workspace's recent file after switching roots", async () => {
+    const f = recentFixture();
+    const nextRoot = mkdtempSync(join(tmpdir(), "next-edit-other-root-"));
+    const nextActive = join(nextRoot, "a.ts");
+    writeFileSync(nextActive, "const x = 1;");
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    const rootUri = {
+      scheme: "file",
+      fsPath: nextRoot,
+      toString: () => pathToFileURL(nextRoot).toString(),
+    };
+    const activeUri = {
+      scheme: "file",
+      fsPath: nextActive,
+      toString: () => pathToFileURL(nextActive).toString(),
+    };
+    f.h.document.uri = activeUri;
+    f.h.document.text = "const x = 1;";
+    f.h.api.workspace.workspaceFolders = [
+      { uri: rootUri, name: "other", index: 0 } as unknown as VSCode.WorkspaceFolder,
+    ];
+    f.h.api.workspace.getWorkspaceFolder = (() => ({
+      uri: rootUri,
+      name: "other",
+      index: 0,
+    })) as unknown as typeof f.h.api.workspace.getWorkspaceFolder;
+    vi.stubGlobal("fetch", f.fetch);
+    const opened = vi.spyOn(fs, "openSync");
+    syncBuiltinESMExports();
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(opened.mock.calls.map(([path]) => String(path))).not.toContain(
+        realpathSync(f.related.fsPath),
+      );
+      expect(f.relatedFrom(0)).toEqual([]);
+      expect(JSON.stringify([...f.state])).not.toContain(f.related.toString());
+    } finally {
+      session.dispose();
+      opened.mockRestore();
+      syncBuiltinESMExports();
+      vi.unstubAllGlobals();
+      f.cleanup();
+      rmSync(nextRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps newer closed-file evidence independent from a superseded late response", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    let entered!: () => void, resolve!: (response: Response) => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const envelope = (replacement: string) =>
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify({ kind: "edit", anchor: "x", occurrence: 0, replacement }),
+                },
+              ],
+            },
+          ],
+        }),
+      );
+    const fetch = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        entered();
+        return new Promise<Response>((done) => {
+          resolve = done;
+        });
+      })
+      .mockResolvedValueOnce(envelope("z"));
+    vi.stubGlobal("fetch", fetch);
+    const events: any[] = [];
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      const old = session.trigger("manual");
+      await started;
+      writeFileSync(f.related.fsPath, "export const b = 'new-current';");
+      const offset = f.h.document.text.length;
+      f.h.document.text += "\n";
+      f.h.document.version++;
+      f.h.changes.fire({
+        document: f.h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "\n" }],
+      });
+      await session.trigger("manual");
+      resolve(envelope("stale"));
+      await old;
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(events.filter((event) => event.stage === "provider-handoff")).toHaveLength(1);
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(f.h.document.text).toContain("const z = b");
+      expect(f.h.document.text).not.toContain("stale");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("does not publish a queued edit after closed context changes during a concurrent acceptance", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    let release!: () => void, entered!: () => void;
+    const waiting = new Promise<void>((done) => {
+      release = done;
+    });
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const edit = f.h.editor.edit.bind(f.h.editor);
+    f.h.editor.edit = vi.fn(async (builder) => {
+      entered();
+      await waiting;
+      return edit(builder);
+    });
+    const request = vi.fn().mockResolvedValue({ start: 0, end: 1, text: "I", postApplyCursor: 0 });
+    const session = createExtensionSession(f.h.api, f.h.context, { request });
+    try {
+      await session.trigger("manual");
+      const before = f.h.document.text;
+      const future = {
+        ...session.snapshot()!,
+        text: `I${before.slice(1)}`,
+        version: 2,
+        cursor: 0,
+        selection: { start: 0, end: 0 },
+      };
+      expect(session.enqueue(future, { start: 1, end: 1, text: "!" })).toBe(true);
+      const first = f.h.commands.get("openaiNextEdit.acceptSuggestion")!() as Promise<boolean>;
+      await started;
+      expect(await f.h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+      writeFileSync(f.related.fsPath, "export const b = 'changed-during-apply';");
+      release();
+      await first;
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(f.h.document.text).toBe(`I${before.slice(1)}`);
+      expect(f.h.editor.edit).toHaveBeenCalledOnce();
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      session.dispose();
+      f.cleanup();
+    }
+  });
+
+  it("records exact native acceptance but blocks its queued follow-up when closed context becomes stale", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    const cursor = { line: 0, character: 1 },
+      moved = { line: 0, character: 2 };
+    f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn().mockResolvedValue({ start: 1, end: 1, text: "x" });
+    const events: any[] = [];
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      const [item] = f.h.inlineProvider.provideInlineCompletionItems(
+        f.h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(item).toBeDefined();
+      const before = f.h.document.text,
+        afterNative = `${before.slice(0, 1)}x${before.slice(1)}`;
+      const future = {
+        ...session.snapshot()!,
+        version: 2,
+        text: afterNative,
+        cursor: 2,
+        selection: { start: 2, end: 2 },
+      };
+      expect(session.enqueue(future, { start: 2, end: 2, text: "y" })).toBe(true);
+      writeFileSync(f.related.fsPath, "export const b = 'changed-after-item';");
+      f.h.document.text = afterNative;
+      f.h.document.version++;
+      f.h.changes.fire({
+        document: f.h.document,
+        contentChanges: [{ rangeOffset: 1, rangeLength: 0, text: "x" }],
+      });
+      f.h.editor.selection = { active: moved, start: moved, end: moved };
+      f.h.selection.fire({ textEditor: f.h.editor });
+      f.h.commands.get(item.command.command)!(...item.command.arguments);
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(f.h.document.text).toBe(afterNative);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.results[0].value).toBe(true);
+      expect(events.filter((event) => event.stage === "accepted")).toHaveLength(1);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+      f.cleanup();
+    }
+  });
+
+  it("measures bounded five-file closed-context collection without a latency gate", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    const files = Array.from({ length: 5 }, (_, index) => {
+      const file = join(f.directory, `measure${index}.ts`);
+      writeFileSync(file, "a".repeat(1_000_000));
+      return file;
+    });
+    f.h.document.text = files.map((_, index) => `import "./measure${index}";`).join("\n");
+    writeFileSync(f.active.fsPath, f.h.document.text);
+    f.state.set(
+      "openaiNextEdit.recentFiles",
+      files.map((file) => pathToFileURL(file).toString()),
+    );
+    const request = vi.fn().mockResolvedValue(undefined);
+    const opened = vi.spyOn(fs, "openSync"),
+      read = vi.spyOn(fs, "readSync");
+    syncBuiltinESMExports();
+    const session = createExtensionSession(f.h.api, f.h.context, { request });
+    try {
+      const expected = new Set(files.map((file) => realpathSync(file)));
+      const start = monotonicPerformance.now();
+      await session.trigger("manual");
+      const elapsedMs = monotonicPerformance.now() - start;
+      const relatedOpens = opened.mock.calls.flatMap(([path], index) =>
+        expected.has(String(path)) ? [opened.mock.results[index].value] : [],
+      );
+      const descriptors = new Set(relatedOpens);
+      const bytesRead = read.mock.calls.reduce(
+        (total, [fd], index) =>
+          total +
+          (descriptors.has(fd) && typeof read.mock.results[index].value === "number"
+            ? read.mock.results[index].value
+            : 0),
+        0,
+      );
+      expect(relatedOpens).toHaveLength(5);
+      expect(bytesRead).toBe(5_000_000);
+      expect(Number.isFinite(elapsedMs) && elapsedMs >= 0).toBe(true);
+      expect(request).toHaveBeenCalledOnce();
+      process.stdout.write(
+        `${JSON.stringify({ measurement: "recent-context-measurement", sampleCount: 1, clock: "node:perf_hooks performance.now", boundary: "manual trigger to settled controlled request", elapsedMs, closedFiles: relatedOpens.length, bytesRead })}\n`,
+      );
+    } finally {
+      session.dispose();
+      opened.mockRestore();
+      read.mockRestore();
+      syncBuiltinESMExports();
+      f.cleanup();
+    }
+  });
+
+  it("rejects a recent file replaced by a FIFO before attempting to open it", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    rmSync(f.related.fsPath);
+    execFileSync("/usr/bin/mkfifo", [f.related.fsPath], { timeout: 1000 });
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    vi.stubGlobal("fetch", f.fetch);
+    const path = realpathSync(f.related.fsPath),
+      original = fs.openSync;
+    const opened = vi.spyOn(fs, "openSync").mockImplementation(((
+      file: fs.PathLike,
+      ...args: unknown[]
+    ) => {
+      if (String(file) === path) throw new Error("FIFO must not be opened");
+      return Reflect.apply(original, fs, [file, ...args]);
+    }) as typeof fs.openSync);
+    syncBuiltinESMExports();
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(opened.mock.calls.map(([file]) => String(file))).not.toContain(path);
+      expect(f.relatedFrom(0)).toEqual([]);
+    } finally {
+      session.dispose();
+      opened.mockRestore();
+      syncBuiltinESMExports();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("opens closed files nonblocking and rejects a descriptor that changes to a non-file", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    vi.stubGlobal("fetch", f.fetch);
+    const path = realpathSync(f.related.fsPath),
+      originalOpen = fs.openSync,
+      originalStat = fs.fstatSync;
+    let targetFd: number | undefined;
+    const opened = vi.spyOn(fs, "openSync").mockImplementation(((
+      file: fs.PathLike,
+      ...args: unknown[]
+    ) => {
+      const fd = Reflect.apply(originalOpen, fs, [file, ...args]);
+      if (String(file) === path) targetFd = fd;
+      return fd;
+    }) as typeof fs.openSync);
+    const stat = vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, ...args: unknown[]) => {
+      const result = Reflect.apply(originalStat, fs, [fd, ...args]);
+      return fd === targetFd
+        ? Object.assign(Object.create(Object.getPrototypeOf(result)), result, {
+            isFile: () => false,
+          })
+        : result;
+    }) as typeof fs.fstatSync);
+    syncBuiltinESMExports();
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      const call = opened.mock.calls.find(([file]) => String(file) === path);
+      expect(call).toBeDefined();
+      expect((Number(call![1]) & fs.constants.O_NONBLOCK) !== 0).toBe(true);
+      expect(f.relatedFrom(0)).toEqual([]);
+    } finally {
+      session.dispose();
+      opened.mockRestore();
+      stat.mockRestore();
+      syncBuiltinESMExports();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it.each(["exclusion", "workspace roots"] as const)(
+    "purges recent identities and history when %s changes",
+    async (change) => {
+      const f = recentFixture();
+      const outside = mkdtempSync(join(tmpdir(), "next-edit-new-root-"));
+      const record = vi.spyOn(HistoryTracker.prototype, "record");
+      let filtered!: () => void;
+      let waitingForPrune = false;
+      const filteredWrite = new Promise<void>((resolve) => {
+        filtered = resolve;
+      });
+      const update = f.h.context.workspaceState.update;
+      f.h.context.workspaceState.update = async (key, value) => {
+        await update(key, value);
+        if (waitingForPrune && Array.isArray(value) && !value.includes(f.related.toString()))
+          filtered();
+      };
+      vi.stubGlobal("fetch", f.fetch);
+      const session = createExtensionSession(f.h.api, f.h.context);
+      try {
+        await session.trigger("manual");
+        expect(JSON.stringify([...f.state])).toContain(f.related.toString());
+        const before = f.openRelated.text;
+        f.openRelated.text = "export const b = 'edited';";
+        f.openRelated.version++;
+        f.h.changes.fire({
+          document: f.openRelated,
+          contentChanges: [
+            { rangeOffset: 0, rangeLength: before.length, text: f.openRelated.text },
+          ],
+        });
+        const tracker = record.mock.contexts.at(-1) as HistoryTracker;
+        expect(tracker.getRecords().some((item) => item.fileId === f.related.toString())).toBe(
+          true,
+        );
+        if (change === "exclusion") {
+          const offset = f.h.document.text.length;
+          f.h.document.text += ";";
+          f.h.document.version++;
+          f.h.changes.fire({
+            document: f.h.document,
+            contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: ";" }],
+          });
+          expect(tracker.getRecords().some((item) => item.fileId === f.active.toString())).toBe(
+            true,
+          );
+        }
+        const originalFolders = f.h.api.workspace.workspaceFolders;
+        waitingForPrune = true;
+        if (change === "exclusion") {
+          f.h.settings.exclusions = ["b.ts"];
+          f.h.configuration.fire({ affectsConfiguration: () => true });
+        } else {
+          const uri = {
+            scheme: "file",
+            fsPath: outside,
+            toString: () => pathToFileURL(outside).toString(),
+          };
+          f.h.api.workspace.workspaceFolders = [
+            { uri, name: "other", index: 0 } as unknown as VSCode.WorkspaceFolder,
+          ];
+          f.h.folders.fire({ added: [], removed: [] });
+        }
+        await filteredWrite;
+        expect(JSON.stringify([...f.state])).not.toContain(f.related.toString());
+        expect(tracker.getRecords().some((item) => item.fileId === f.related.toString())).toBe(
+          false,
+        );
+        if (change === "exclusion") {
+          expect(tracker.getRecords().some((item) => item.fileId === f.active.toString())).toBe(
+            true,
+          );
+          f.h.settings.exclusions = [];
+          f.h.configuration.fire({ affectsConfiguration: () => true });
+        } else {
+          f.h.api.workspace.workspaceFolders = originalFolders;
+          f.h.folders.fire({ added: [], removed: [] });
+        }
+        await session.trigger("manual");
+        expect(tracker.getRecords().some((item) => item.fileId === f.related.toString())).toBe(
+          false,
+        );
+      } finally {
+        session.dispose();
+        record.mockRestore();
+        vi.unstubAllGlobals();
+        f.cleanup();
+        rmSync(outside, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["provider", "navigation"] as const)(
+    "does not expose a stale preview through %s after closed context changes",
+    async (path) => {
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+      const body = {
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [
+              {
+                type: "output_text",
+                text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+              },
+            ],
+          },
+        ],
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body))));
+      const session = createExtensionSession(f.h.api, f.h.context);
+      try {
+        await session.trigger("manual");
+        const items = () =>
+          f.h.editProvider.provideInlineCompletionItems(
+            f.h.document,
+            f.h.editor.selection.active,
+            {},
+            { isCancellationRequested: false },
+          );
+        expect(items()).toHaveLength(1);
+        writeFileSync(f.related.fsPath, "export const b = 'changed-before-navigation';");
+        if (path === "provider") expect(items()).toEqual([]);
+        else {
+          const target = { line: 0, character: 0 };
+          f.h.editor.selection = { active: target, start: target, end: target };
+          await Promise.all(f.h.selection.fire({ textEditor: f.h.editor, kind: undefined }));
+        }
+        expect(f.h.commands.get("openaiNextEdit.navigateSuggestion")!()).toBe(false);
+        expect(f.h.editor.revealRange).not.toHaveBeenCalled();
+        await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(f.h.document.text).toContain("const x = b");
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("never reads an excluded open document for history and does not resurrect excluded edits", async () => {
+    const f = recentFixture();
+    f.h.settings.exclusions = ["b.ts"];
+    const getText = vi.spyOn(f.openRelated, "getText");
+    const record = vi.spyOn(HistoryTracker.prototype, "record");
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      f.h.opened.fire(f.openRelated);
+      const before = f.openRelated.text;
+      f.openRelated.text = "export const b = 'excluded-edit';";
+      f.openRelated.version++;
+      f.h.changes.fire({
+        document: f.openRelated,
+        contentChanges: [{ rangeOffset: 0, rangeLength: before.length, text: f.openRelated.text }],
+      });
+      expect(getText).not.toHaveBeenCalled();
+      expect(record.mock.calls.some(([event]) => event.fileId === f.related.toString())).toBe(
+        false,
+      );
+      f.h.settings.exclusions = [];
+      f.h.configuration.fire({ affectsConfiguration: () => true });
+      await session.trigger("manual");
+      expect(record.mock.calls.some(([event]) => event.fileId === f.related.toString())).toBe(
+        false,
+      );
+      expect(JSON.stringify([...f.state])).not.toContain("excluded-edit");
+    } finally {
+      session.dispose();
+      getText.mockRestore();
+      record.mockRestore();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("classifies a late native acknowledgment after closed context changes without clearing a newer preview", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    const cursor = { line: 0, character: 1 },
+      moved = { line: 0, character: 2 };
+    f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn().mockResolvedValue({ start: 1, end: 1, text: "x" });
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const events: any[] = [];
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      const [item] = f.h.inlineProvider.provideInlineCompletionItems(
+        f.h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      const before = f.h.document.text,
+        afterNative = `${before.slice(0, 1)}x${before.slice(1)}`;
+      const future = {
+        ...session.snapshot()!,
+        version: 2,
+        text: afterNative,
+        cursor: 2,
+        selection: { start: 2, end: 2 },
+      };
+      expect(session.enqueue(future, { start: 2, end: 2, text: "y" })).toBe(true);
+      f.h.document.text = afterNative;
+      f.h.document.version++;
+      f.h.changes.fire({
+        document: f.h.document,
+        contentChanges: [{ rangeOffset: 1, rangeLength: 0, text: "x" }],
+      });
+      f.h.editor.selection = { active: moved, start: moved, end: moved };
+      f.h.selection.fire({ textEditor: f.h.editor });
+      writeFileSync(f.related.fsPath, "export const b = 'changed-after-native';");
+      expect(session.publish(session.snapshot()!, { start: 2, end: 2, text: "z" })).toBe(true);
+      f.h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.results[0].value).toBe(true);
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(f.h.document.text).toBe(`${before.slice(0, 1)}xz${before.slice(1)}`);
+      expect(events.filter((event) => event.stage === "accepted")).toHaveLength(2);
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      classify.mockRestore();
+      f.cleanup();
+    }
+  });
+
+  it.each(["related", "active"] as const)(
+    "retains native provenance only for an allowed target after %s becomes excluded",
+    async (excluded) => {
+      const f = recentFixture();
+      const cursor = { line: 0, character: 1 },
+        moved = { line: 0, character: 2 };
+      f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+      const events: any[] = [];
+      const session = createExtensionSession(f.h.api, f.h.context, {
+        request: async () => ({ start: 1, end: 1, text: "x" }),
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        const [item] = f.h.inlineProvider.provideInlineCompletionItems(
+          f.h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        );
+        const before = f.h.document.text,
+          afterNative = `${before.slice(0, 1)}x${before.slice(1)}`;
+        const future = {
+          ...session.snapshot()!,
+          text: afterNative,
+          version: 2,
+          cursor: 2,
+          selection: { start: 2, end: 2 },
+        };
+        expect(session.enqueue(future, { start: 2, end: 2, text: "y" })).toBe(true);
+        f.h.document.text = afterNative;
+        f.h.document.version++;
+        f.h.changes.fire({
+          document: f.h.document,
+          contentChanges: [{ rangeOffset: 1, rangeLength: 0, text: "x" }],
+        });
+        f.h.editor.selection = { active: moved, start: moved, end: moved };
+        f.h.selection.fire({ textEditor: f.h.editor });
+        f.h.settings.exclusions = [excluded === "related" ? "b.ts" : "a.ts"];
+        f.h.configuration.fire({ affectsConfiguration: () => true });
+        f.h.commands.get(item.command.command)!(...item.command.arguments);
+        expect(classify).toHaveBeenCalledTimes(excluded === "related" ? 1 : 0);
+        if (excluded === "related") expect(classify.mock.results[0].value).toBe(true);
+        expect(events.filter((event) => event.stage === "accepted")).toHaveLength(
+          excluded === "related" ? 1 : 0,
+        );
+        await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(f.h.document.text).toBe(afterNative);
+      } finally {
+        session.dispose();
+        classify.mockRestore();
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(["no active editor", "excluded active editor"] as const)(
+    "prunes disallowed persisted identities at startup with %s without reading closed content",
+    async (state) => {
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      const c = join(f.directory, "c.ts"),
+        d = join(f.directory, "d.ts");
+      writeFileSync(c, "export const c = 1;");
+      writeFileSync(d, "export const d = 2;");
+      const cUri = pathToFileURL(c).toString(),
+        dUri = pathToFileURL(d).toString();
+      f.state.set("openaiNextEdit.recentFiles", [f.related.toString(), cUri, dUri]);
+      let filtered!: () => void;
+      const filteredWrite = new Promise<void>((resolve) => {
+        filtered = resolve;
+      });
+      const update = f.h.context.workspaceState.update;
+      f.h.context.workspaceState.update = async (key, value) => {
+        await update(key, value);
+        if (Array.isArray(value) && !value.includes(f.related.toString())) filtered();
+      };
+      f.h.settings.exclusions = state === "excluded active editor" ? ["a.ts", "b.ts"] : ["b.ts"];
+      if (state === "no active editor") f.h.api.window.activeTextEditor = undefined;
+      const opened = vi.spyOn(fs, "openSync");
+      syncBuiltinESMExports();
+      const session = createExtensionSession(f.h.api, f.h.context);
+      try {
+        await filteredWrite;
+        expect(f.state.get("openaiNextEdit.recentFiles")).toEqual([cUri, dUri]);
+        const closedPaths = new Set([f.related.fsPath, c, d].map((path) => realpathSync(path)));
+        expect(opened.mock.calls.some(([path]) => closedPaths.has(String(path)))).toBe(false);
+      } finally {
+        session.dispose();
+        opened.mockRestore();
+        syncBuiltinESMExports();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("skips a closed file containing NUL bytes", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    writeFileSync(f.related.fsPath, Buffer.from([0x61, 0, 0x62]));
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(f.relatedFrom(0)).toEqual([]);
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it.each(["replace after open", "grow during read"] as const)(
+    "rejects a closed file that changes %s",
+    async (race) => {
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+      vi.stubGlobal("fetch", f.fetch);
+      const target = realpathSync(f.related.fsPath),
+        originalOpen = fs.openSync,
+        originalRead = fs.readSync;
+      let fd: number | undefined,
+        changed = false;
+      const opened = vi.spyOn(fs, "openSync").mockImplementation(((
+        path: fs.PathLike,
+        ...args: unknown[]
+      ) => {
+        const result = Reflect.apply(originalOpen, fs, [path, ...args]);
+        if (String(path) === target && fd === undefined) {
+          fd = result;
+          if (race === "replace after open") {
+            changed = true;
+            renameSync(target, `${target}.old`);
+            writeFileSync(target, "replacement");
+          }
+        }
+        return result;
+      }) as typeof fs.openSync);
+      const read = vi.spyOn(fs, "readSync").mockImplementation(((
+        descriptor: number,
+        ...args: unknown[]
+      ) => {
+        const count = Reflect.apply(originalRead, fs, [descriptor, ...args]);
+        if (race === "grow during read" && descriptor === fd && !changed) {
+          changed = true;
+          appendFileSync(target, "growth");
+        }
+        return count;
+      }) as typeof fs.readSync);
+      syncBuiltinESMExports();
+      const session = createExtensionSession(f.h.api, f.h.context);
+      try {
+        await session.trigger("manual");
+        expect(changed).toBe(true);
+        expect(f.relatedFrom(0)).toEqual([]);
+      } finally {
+        session.dispose();
+        opened.mockRestore();
+        read.mockRestore();
+        syncBuiltinESMExports();
+        vi.unstubAllGlobals();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("does not open a recent file removed just before context collection", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    const original = contextModule.collectContext;
+    const collect = vi.spyOn(contextModule, "collectContext").mockImplementation((...args) => {
+      rmSync(f.related.fsPath, { force: true });
+      return original(...args);
+    });
+    const opened = vi.spyOn(fs, "openSync");
+    syncBuiltinESMExports();
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(f.relatedFrom(0)).toEqual([]);
+      expect(opened.mock.calls.map(([path]) => String(path))).not.toContain(f.related.fsPath);
+    } finally {
+      session.dispose();
+      collect.mockRestore();
+      opened.mockRestore();
+      syncBuiltinESMExports();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it.each(["retarget", "parse failure"] as const)(
+    "rejects a preview when its closed-file identity changes: %s",
+    async (change) => {
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+      const body = {
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [
+              {
+                type: "output_text",
+                text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+              },
+            ],
+          },
+        ],
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(body))));
+      const session = createExtensionSession(f.h.api, f.h.context);
+      const parse = f.h.api.Uri.parse;
+      try {
+        await session.trigger("manual");
+        expect(
+          f.h.editProvider.provideInlineCompletionItems(
+            f.h.document,
+            f.h.editor.selection.active,
+            {},
+            { isCancellationRequested: false },
+          ),
+        ).toHaveLength(1);
+        if (change === "retarget") {
+          const replacement = join(f.directory, "replacement.ts");
+          writeFileSync(replacement, "changed");
+          renameSync(f.related.fsPath, `${f.related.fsPath}.old`);
+          symlinkSync(replacement, f.related.fsPath);
+        } else {
+          f.h.api.Uri.parse = ((value: string) => {
+            if (value === f.related.toString()) throw new Error("invalid URI");
+            return parse(value);
+          }) as typeof parse;
+        }
+        await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(f.h.document.text).toContain("const x = b");
+      } finally {
+        f.h.api.Uri.parse = parse;
+        session.dispose();
+        vi.unstubAllGlobals();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("suppresses a speculative result if its closed context changes before completion", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    f.h.settings.anticipation = true;
+    const cursor = { line: 0, character: 1 };
+    f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let entered!: () => void,
+      resolve!: (edit: { start: number; end: number; text: string }) => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "x" })
+      .mockImplementationOnce(() => {
+        entered();
+        return new Promise((done) => {
+          resolve = done;
+        });
+      });
+    const events: any[] = [];
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await started;
+      writeFileSync(f.related.fsPath, "export const b = 'disk-new';");
+      resolve({ start: 0, end: 1, text: "I" });
+      await new Promise<void>((done) => setImmediate(done));
+      expect(events).toContainEqual(
+        expect.objectContaining({ scopeKind: "speculative", stage: "validation", reason: "stale" }),
+      );
+    } finally {
+      session.dispose();
+      f.cleanup();
+    }
+  });
+
+  it("does not publish a speculative hit whose closed context changes during lookup", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    f.h.settings.anticipation = true;
+    const cursor = { line: 0, character: 1 };
+    f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    let entered!: () => void;
+    const started = new Promise<void>((done) => {
+      entered = done;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "x" })
+      .mockImplementationOnce(async () => {
+        entered();
+        return { start: 0, end: 1, text: "I" };
+      });
+    const events: any[] = [];
+    let changed = false;
+    const session = createExtensionSession(f.h.api, f.h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+        if (
+          event.scopeKind === "automatic" &&
+          event.stage === "anticipation" &&
+          event.reason === "reused" &&
+          !changed
+        ) {
+          changed = true;
+          writeFileSync(f.related.fsPath, "export const b = 'disk-new';");
+        }
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await started;
+      await new Promise<void>((done) => setImmediate(done));
+      const target = { line: 1, character: 0 };
+      f.h.editor.selection = { active: target, start: target, end: target };
+      await session.trigger("automatic");
+      expect(changed).toBe(true);
+      const lookup = events.find(
+        (event) => event.scopeKind === "automatic" && event.stage === "anticipation",
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          stage: "invalidation",
+          reason: "stale",
+          requestId: lookup.requestId,
+        }),
+      );
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(f.h.document.text.startsWith("ix")).toBe(true);
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      session.dispose();
+      f.cleanup();
+    }
+  });
+
+  it("fails closed on URI parsing errors while pruning history and native receipts", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 },
+      moved = { line: 0, character: 4 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const classify = vi.spyOn(HistoryTracker.prototype, "classifyAssistant");
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "x" }),
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    const parse = h.api.Uri.parse;
+    try {
+      await session.trigger("manual");
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a😀xbc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 3, rangeLength: 0, text: "x" }],
+      });
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      h.api.Uri.parse = ((value: string) => {
+        if (value === h.document.uri.toString()) throw new Error("bad URI");
+        return parse(value);
+      }) as typeof parse;
+      expect(() => h.configuration.fire({ affectsConfiguration: () => true })).not.toThrow();
+      h.api.Uri.parse = parse;
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(classify).not.toHaveBeenCalled();
+      expect(events.some((event) => event.stage === "accepted")).toBe(false);
+    } finally {
+      h.api.Uri.parse = parse;
+      session.dispose();
+      classify.mockRestore();
+    }
+  });
+
+  it("invalidates a preview when the active editor closes", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue({ start: 0, end: 1, text: "A" });
+    const session = createExtensionSession(h.api, h.context, { request });
+    try {
+      await session.trigger("manual");
+      h.api.window.activeTextEditor = undefined;
+      h.active.fire(undefined);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("a😀bc");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("does not read excluded open files when a history budget change rebuilds history", () => {
+    const f = recentFixture();
+    f.h.settings.exclusions = ["b.ts"];
+    const read = vi.spyOn(f.openRelated, "getText");
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      read.mockClear();
+      f.h.settings.historyRecords = 1;
+      f.h.configuration.fire({ affectsConfiguration: () => true });
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      read.mockRestore();
+      f.cleanup();
+    }
+  });
+
+  it.each(["O_NONBLOCK", "O_NOFOLLOW"] as const)(
+    "does not open closed files when the host lacks %s",
+    async (missingFlag) => {
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+      const opened = vi.spyOn(fs, "openSync");
+      syncBuiltinESMExports();
+      vi.stubGlobal("fetch", f.fetch);
+      vi.doMock("node:fs", async (importOriginal) => {
+        const actual = await importOriginal<typeof import("node:fs")>();
+        return { ...actual, constants: { ...actual.constants, [missingFlag]: undefined } };
+      });
+      vi.resetModules();
+      try {
+        const { createSession } = await import("../src/platform/session.js");
+        const session = createSession(f.h.api, f.h.context, {});
+        try {
+          await session.trigger("manual");
+          expect(f.relatedFrom(0)).toEqual([]);
+          expect(opened.mock.calls.map(([path]) => String(path))).not.toContain(
+            realpathSync(f.related.fsPath),
+          );
+        } finally {
+          session.dispose();
+        }
+      } finally {
+        vi.doUnmock("node:fs");
+        vi.resetModules();
+        opened.mockRestore();
+        syncBuiltinESMExports();
+        vi.unstubAllGlobals();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("preserves a reentrant command acceptance when a failed native acknowledgment cancels speculation", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    h.document.text = "a\nnext";
+    const firstCursor = { line: 0, character: 1 };
+    h.editor.selection = { active: firstCursor, start: firstCursor, end: firstCursor };
+    let speculativeEntered!: () => void, finishSpeculation!: (value: undefined) => void;
+    const started = new Promise<void>((done) => {
+      speculativeEntered = done;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+      .mockImplementationOnce(() => {
+        speculativeEntered();
+        return new Promise<undefined>((done) => {
+          finishSpeculation = done;
+        });
+      });
+    let nested: Promise<boolean> | undefined,
+      callbackRan = false;
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+        if (event.scopeKind !== "speculative" || event.stage !== "invalidation" || callbackRan)
+          return;
+        callbackRan = true;
+        expect(session.publish(session.snapshot()!, { start: 2, end: 2, text: "z" })).toBe(true);
+        nested = h.commands.get("openaiNextEdit.acceptSuggestion")!() as Promise<boolean>;
+      },
+    });
+    try {
+      await session.trigger("manual");
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await started;
+      const cursor = { line: 0, character: 2 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      expect(session.publish(session.snapshot()!, { start: 2, end: 2, text: "x" })).toBe(true);
+      const [item] = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        cursor,
+        {},
+        { isCancellationRequested: false },
+      );
+      h.document.text = "a!x\nnext";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 2, rangeLength: 0, text: "x" }],
+      });
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(callbackRan).toBe(true);
+      expect(nested).toBeDefined();
+      finishSpeculation(undefined);
+      expect(await nested).toBe(true);
+      expect(h.document.text).toBe("a!zx\nnext");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("rejects a path replaced after descriptor metadata is captured", async () => {
+    const f = recentFixture();
+    f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+    vi.stubGlobal("fetch", f.fetch);
+    const path = realpathSync(f.related.fsPath),
+      originalOpen = fs.openSync,
+      originalStat = fs.fstatSync;
+    let targetFd: number | undefined,
+      replaced = false;
+    const opened = vi.spyOn(fs, "openSync").mockImplementation(((
+      file: fs.PathLike,
+      ...args: unknown[]
+    ) => {
+      const fd = Reflect.apply(originalOpen, fs, [file, ...args]);
+      if (String(file) === path && targetFd === undefined) targetFd = fd;
+      return fd;
+    }) as typeof fs.openSync);
+    const stat = vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, ...args: unknown[]) => {
+      const captured = Reflect.apply(originalStat, fs, [fd, ...args]);
+      if (fd === targetFd && !replaced) {
+        replaced = true;
+        renameSync(path, `${path}.old`);
+        writeFileSync(path, "replacement");
+      }
+      return captured;
+    }) as typeof fs.fstatSync);
+    syncBuiltinESMExports();
+    const session = createExtensionSession(f.h.api, f.h.context);
+    try {
+      await session.trigger("manual");
+      expect(replaced).toBe(true);
+      expect(f.relatedFrom(0)).toEqual([]);
+    } finally {
+      session.dispose();
+      opened.mockRestore();
+      stat.mockRestore();
+      syncBuiltinESMExports();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("skips a history record whose URI parser fails during request preparation", async () => {
+    const h = setup();
+    const record = vi.spyOn(HistoryTracker.prototype, "record");
+    const response = {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+        },
+      ],
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(response)));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
+    const parse = h.api.Uri.parse;
+    try {
+      h.document.text = "b😀bc";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 0, rangeLength: 1, text: "b" }],
+      });
+      const tracker = record.mock.contexts.at(-1) as HistoryTracker;
+      expect(tracker.getRecords()).toHaveLength(1);
+      const getRecords = HistoryTracker.prototype.getRecords;
+      vi.spyOn(HistoryTracker.prototype, "getRecords").mockImplementation(function (
+        this: HistoryTracker,
+      ) {
+        return getRecords.call(this).map((entry) => ({ ...entry, fileId: "invalid-history-uri" }));
+      });
+      let failures = 0;
+      h.api.Uri.parse = ((value: string) => {
+        if (value === "invalid-history-uri") {
+          failures++;
+          throw new Error("bad URI");
+        }
+        return parse(value);
+      }) as typeof parse;
+      await session.trigger("manual");
+      expect(failures).toBeGreaterThanOrEqual(1);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(String(fetch.mock.calls[0][1].body)).not.toContain("removedText");
+    } finally {
+      h.api.Uri.parse = parse;
+      session.dispose();
+      record.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });

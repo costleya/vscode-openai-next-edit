@@ -11,10 +11,22 @@ if (!vsix || !fs.existsSync(vsix))
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "next-edit-host-"));
 const workspace = path.join(root, "workspace");
 fs.mkdirSync(workspace);
+fs.writeFileSync(path.join(workspace, ".next-edit-fixture"), "controlled-editor-fixture-v1");
+const userSettingsDirectory = path.join(root, "profile", "User");
+fs.mkdirSync(userSettingsDirectory, { recursive: true });
+fs.writeFileSync(
+  path.join(userSettingsDirectory, "settings.json"),
+  JSON.stringify({ "nextEditEditorFixture.disposableProfile": true }),
+);
 fs.mkdirSync(path.join(workspace, ".vscode"));
 fs.writeFileSync(
   path.join(workspace, ".vscode", "settings.json"),
-  JSON.stringify({ "editor.inlineSuggest.enabled": true, "workbench.startupEditor": "none" }),
+  JSON.stringify({
+    "openaiNextEdit.anticipation": false,
+    "editor.inlineSuggest.enabled": true,
+    "security.workspace.trust.enabled": false,
+    "workbench.startupEditor": "none",
+  }),
 );
 const profile = [
   "--user-data-dir",
@@ -25,38 +37,37 @@ const profile = [
 const env = { ...process.env };
 delete env.OPENAI_API_KEY;
 delete env.ELECTRON_RUN_AS_NODE;
-function run(args: string[]): void {
-  const result = spawnSync(cli, [...profile, ...args], { env, encoding: "utf8", timeout: 120000 });
+function run(args: string[], timeout: number): void {
+  const result = spawnSync(cli, [...profile, ...args], { env, encoding: "utf8", timeout });
   process.stdout.write(result.stdout || "");
   process.stderr.write(result.stderr || "");
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`VS Code exited with ${result.status}`);
 }
 console.log(`Editor evidence directory ${root}`);
-run(["--install-extension", path.resolve(vsix), "--force"]);
-run([
-  "--new-window",
-  "--enable-proposed-api",
-  "costleya.openai-next-edit",
-  "--wait",
-  "--skip-welcome",
-  "--skip-release-notes",
-  "--disable-workspace-trust",
-  `--extensionDevelopmentPath=${path.resolve("fixtures/editor")}`,
-  `--extensionTestsPath=${path.resolve("fixtures/editor/dist/run.cjs")}`,
-  workspace,
-]);
+run(["--install-extension", path.resolve(vsix), "--force"], 120000);
+run(
+  [
+    "--new-window",
+    "--wait",
+    "--verbose",
+    "--skip-welcome",
+    "--skip-release-notes",
+    "--disable-workspace-trust",
+    "--enable-proposed-api",
+    "costleya.openai-next-edit",
+    "--enable-proposed-api",
+    "costleya.next-edit-editor-fixture",
+    `--extensionDevelopmentPath=${path.resolve("fixtures/editor")}`,
+    `--extensionTestsPath=${path.resolve("fixtures/editor/dist/run.cjs")}`,
+    workspace,
+  ],
+  process.env.NEXT_EDIT_VISUAL === "1" ? 900000 : 180000,
+);
 const receipt = path.join(workspace, "receipt.json");
-if (!fs.existsSync(receipt)) throw new Error("Extension host did not write its receipt");
-const evidence: unknown = JSON.parse(fs.readFileSync(receipt, "utf8"));
-if (
-  typeof evidence !== "object" ||
-  evidence === null ||
-  !("status" in evidence) ||
-  evidence.status !== "passed"
-)
-  throw new Error("Extension host fixture failed");
-const result: Record<string, unknown> = { ...evidence };
-result.vsixSha256 = crypto.createHash("sha256").update(fs.readFileSync(vsix)).digest("hex");
-fs.writeFileSync(receipt, JSON.stringify(result, null, 2));
-console.log(JSON.stringify(result, null, 2));
+if (!fs.existsSync(receipt)) throw new Error("Actual extension host did not write its receipt");
+const evidence = JSON.parse(fs.readFileSync(receipt, "utf8"));
+if (evidence.status !== "passed") throw new Error("Actual extension host fixture failed");
+evidence.vsixSha256 = crypto.createHash("sha256").update(fs.readFileSync(vsix)).digest("hex");
+fs.writeFileSync(receipt, JSON.stringify(evidence, null, 2));
+console.log(JSON.stringify(evidence, null, 2));

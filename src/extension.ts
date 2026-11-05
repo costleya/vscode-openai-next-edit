@@ -1,81 +1,21 @@
 import * as vscode from "vscode";
+import { createSession } from "./platform/session";
+import type { SessionDependencies } from "./shared/contracts";
 
-export interface FixtureSnapshot {
-  uri: string;
-  version: number;
-  text: string;
-  /** UTF-16 offset in text. */
-  cursor: number;
-}
-
-export interface FixtureChange {
-  uri: string;
-  version: number;
-  changes: { rangeOffset: number; rangeLength: number; text: string }[];
-}
-
-export interface FixtureResult {
-  text: string;
-  /** UTF-16 offsets in the captured document. */
-  range: { start: number; end: number };
-}
-
-export function createFoundation(
+let session: ReturnType<typeof createSession> | undefined;
+export function createExtensionSession(
   api: typeof vscode,
-  request: (snapshot: FixtureSnapshot) => Promise<FixtureResult | undefined>,
-  onChange: (change: FixtureChange) => void,
-): vscode.Disposable {
-  const provider = api.languages.registerInlineCompletionItemProvider(
-    { pattern: "**" },
-    {
-      async provideInlineCompletionItems(document, position) {
-        const version = document.version;
-        const result = await request({
-          uri: document.uri.toString(),
-          version,
-          text: document.getText(),
-          cursor: document.offsetAt(position),
-        });
-        if (!result || document.version !== version) return [];
-        return [
-          new api.InlineCompletionItem(
-            result.text,
-            new api.Range(
-              document.positionAt(result.range.start),
-              document.positionAt(result.range.end),
-            ),
-          ),
-        ];
-      },
-    },
-  );
-  const listener = api.workspace.onDidChangeTextDocument((event) => {
-    onChange({
-      uri: event.document.uri.toString(),
-      version: event.document.version,
-      changes: event.contentChanges.map(({ rangeOffset, rangeLength, text }) => ({
-        rangeOffset,
-        rangeLength,
-        text,
-      })),
-    });
-  });
-  return api.Disposable.from(provider, listener);
+  context: Pick<vscode.ExtensionContext, "subscriptions" | "workspaceState">,
+  dependencies: SessionDependencies = {},
+) {
+  return createSession(api, context, dependencies);
 }
-
-let session: vscode.Disposable | undefined;
-
-export function activate(context: vscode.ExtensionContext): void {
+export function activate(context: vscode.ExtensionContext) {
   session?.dispose();
-  session = createFoundation(
-    vscode,
-    async () => undefined,
-    () => {},
-  );
-  context.subscriptions.push(session);
+  session = createExtensionSession(vscode, context);
+  return session;
 }
-
-export function deactivate(): void {
+export function deactivate() {
   session?.dispose();
   session = undefined;
 }

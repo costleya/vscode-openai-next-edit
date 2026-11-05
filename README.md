@@ -1,13 +1,48 @@
 # OpenAI Next Edit
 
-This package establishes the extension host foundation. It does not yet generate suggestions or make network requests.
+Code continuation and related edit suggestions for desktop VS Code.
 
-VS Code 1.105 or later is the API baseline. Native edit previews use the `inlineCompletionsAdditions` proposal. Launch the supported desktop editor with `--enable-proposed-api costleya.openai-next-edit` when testing this adapter. Proposal compatibility must be checked for each supported build. The fixture boundary in `src/extension.ts` accepts a controlled result and observes document changes so editor integration can be exercised without inference.
+This build requires VS Code 1.144.0 or later and its proposed
+`inlineCompletionsAdditions` API. Launch the supported editor with
+`--enable-proposed-api costleya.openai-next-edit`. Reverify proposal compatibility
+when upgrading the editor. The package identifier is `costleya.openai-next-edit`.
 
-Use Node 24 and pnpm 12.8.1. Run `vp install --frozen-lockfile`, `vp run typecheck`, `vp test`, `vp run build`, and `vp run package:vsix` to develop and package. `vp lint`, `vp fmt --check`, `vp run check`, and `vp test run --coverage` provide additional automated checks. The package command verifies the VSIX file list.
+Configure `openaiNextEdit.apiKey` in User Settings, or inherit `OPENAI_API_KEY`
+when starting VS Code. A nonblank User setting takes precedence. Workspace
+settings cannot supply the credential.
 
-Licensed under the MIT License; see LICENSE.
+Use **Request Suggestion** from the Command Palette or the status bar menu.
+Use the contributed acceptance, target navigation, and dismissal commands for
+edit suggestions. Native inline suggestions also support the editor's inline
+acceptance controls. The status bar menu provides enable, pause, resume, setup,
+and log actions. Configure file exclusions with `openaiNextEdit.exclusions`.
 
-The exported `createFoundation` fixture accepts an asynchronous request callback. Its snapshot cursor and result range use UTF-16 offsets, matching VS Code document offsets. Its change callback receives document identity, version, and the event's offset, length, and inserted text. The disposable returned by the fixture removes the provider and listener. Actual editor edit APIs should be exercised by the editor fixture; the extension does not apply fixture results itself.
+Use this build in ordinary writable editors outside active snippets. VS Code's
+extension API does not expose active snippet or per-editor read-only state to
+the automatic request path. The contributed commands and keyboard shortcuts
+are disabled in those UI contexts, but automatic requests can still run there.
 
-After packaging, `vp run test:editor openai-next-edit.vsix [code-cli]` installs the VSIX in an isolated VS Code profile and runs the extension-host fixture. It exercises an injected inline request, document snapshots and change events, a workspace edit, and disposal without inference. It does not establish that a suggestion was visually displayed or accepted. The command retains its temporary evidence directory and records the VSIX hash in the receipt.
+## Development
+
+Use Node.js 24 and pnpm 12.8.1.
+
+```sh
+vp install --frozen-lockfile
+vp run typecheck
+vp test run --coverage
+vp run check
+vp lint --deny-warnings
+vp fmt --check
+vp run duplication
+vp run package:vsix
+vp run test:editor openai-next-edit.vsix
+```
+
+The editor fixture installs the VSIX into a temporary isolated profile and uses
+controlled results to exercise actual editor APIs. It requires the supported
+desktop editor and a graphical session. Packaging checks require `unzip`.
+Production code under `src/` requires 100% line and branch coverage per file.
+
+See [extension foundation](docs/extension-foundation.md) for host contracts and
+[installed editor acceptance](docs/installed-editor-acceptance.md) for the full
+product verification matrix. Licensed under MIT.
