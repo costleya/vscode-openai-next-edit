@@ -88,7 +88,7 @@ export function reuseCompletion(
     kind: "remainder",
     candidate: {
       snapshot: next,
-      edit: { start: cursor, end: cursor, text: edit.text.slice(change.text.length) },
+      edit: { ...edit, start: cursor, end: cursor, text: edit.text.slice(change.text.length) },
     },
   };
 }

@@ -78,6 +78,461 @@ describe("acceptance controller", () => {
     expect(h.host.accept).not.toHaveBeenCalled();
   });
 
+  it("acknowledges an exact native edit once, records it, guards rewrites, and advances the queue", () => {
+    const h = setup();
+    const before = h.get();
+    const token = h.controller.observePreview(edit, before)!;
+    const after = {
+      ...before,
+      version: 2,
+      text: edit.text,
+      cursor: edit.text.length,
+      selection: { start: edit.text.length, end: edit.text.length },
+    };
+    const next = { start: edit.text.length, end: edit.text.length, text: ";" };
+    h.controller.enqueue(next, after);
+    h.set(after);
+    const event = { before, after, edit };
+    expect(h.controller.acknowledgeNative(token, event)).toBe(true);
+    expect(h.host.accept).not.toHaveBeenCalled();
+    expect(h.host.outcome).toHaveBeenCalledExactlyOnceWith({
+      kind: "accepted",
+      record: {
+        fileId: before.uri,
+        beforeText: before.text,
+        afterText: edit.text,
+        kind: "assistant",
+        changes: [{ offset: 0, removedText: "call()", insertedText: edit.text }],
+      },
+    });
+    expect(h.controller.allowsAutomatic({ start: 0, end: 4, text: "other" }, after)).toBe(false);
+    expect(h.host.publishQueued).toHaveBeenCalledExactlyOnceWith({ edit: next, snapshot: after });
+    expect(h.controller.acknowledgeNative(token, event)).toBe(false);
+    expect(h.host.outcome).toHaveBeenCalledOnce();
+  });
+
+  it.each(["before", "edit", "text", "version", "live"] as const)(
+    "rejects native acknowledgement with mismatched %s evidence",
+    (mismatch) => {
+      const h = setup();
+      const before = h.get();
+      const token = h.controller.observePreview(edit, before)!;
+      const after = {
+        ...before,
+        version: 2,
+        text: edit.text,
+        cursor: edit.text.length,
+        selection: { start: edit.text.length, end: edit.text.length },
+      };
+      h.controller.enqueue({ start: edit.text.length, end: edit.text.length, text: ";" }, after);
+      h.set(mismatch === "live" ? { ...after, cursor: 0 } : after);
+      const evidence = {
+        before: mismatch === "before" ? { ...before, version: 0 } : before,
+        after:
+          mismatch === "text"
+            ? { ...after, text: "unrelated" }
+            : mismatch === "version"
+              ? { ...after, version: before.version }
+              : after,
+        edit: mismatch === "edit" ? { ...edit, text: "unrelated" } : edit,
+      };
+      expect(h.controller.acknowledgeNative(token, evidence)).toBe(false);
+      expect(h.host.outcome).not.toHaveBeenCalled();
+      expect(h.host.publishQueued).not.toHaveBeenCalled();
+      expect(h.host.accept).not.toHaveBeenCalled();
+      h.set(after);
+      expect(h.controller.acknowledgeNative(token, { before, after, edit })).toBe(false);
+      expect(h.host.cancelSpeculative).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("accepts a native edit at its custom cursor and preserves the next queued cursor", () => {
+    const h = setup();
+    const before = h.get();
+    const custom = { ...edit, postApplyCursor: 5 };
+    const token = h.controller.observePreview(custom, before)!;
+    const after = {
+      ...before,
+      version: 2,
+      text: edit.text,
+      cursor: 5,
+      selection: { start: 5, end: 5 },
+    };
+    const next = { start: edit.text.length, end: edit.text.length, text: ";", postApplyCursor: 3 };
+    h.controller.enqueue(next, after);
+    h.set(after);
+    expect(h.controller.acknowledgeNative(token, { before, after, edit: custom })).toBe(true);
+    expect(h.host.publishQueued).toHaveBeenCalledWith({ edit: next, snapshot: after });
+  });
+
+  it.each(["cursor", "selectionStart", "selectionEnd"] as const)(
+    "rejects a native edit when %s differs from the target",
+    (field) => {
+      const h = setup();
+      const before = h.get();
+      const token = h.controller.observePreview(edit, before)!;
+      const target = edit.text.length;
+      const after = {
+        ...before,
+        version: 2,
+        text: edit.text,
+        cursor: field === "cursor" ? target - 1 : target,
+        selection: {
+          start: field === "selectionStart" ? target - 1 : target,
+          end: field === "selectionEnd" ? target - 1 : target,
+        },
+      };
+      h.set(after);
+      expect(h.controller.acknowledgeNative(token, { before, after, edit })).toBe(false);
+      expect(h.host.outcome).not.toHaveBeenCalled();
+    },
+  );
+
+  it("ignores an obsolete native token without disturbing a newer preview", () => {
+    const h = setup();
+    const before = h.get();
+    const old = h.controller.observePreview(edit, before)!;
+    const current = h.controller.observePreview(edit, before)!;
+    const after = {
+      ...before,
+      version: 2,
+      text: edit.text,
+      cursor: edit.text.length,
+      selection: { start: edit.text.length, end: edit.text.length },
+    };
+    h.set(after);
+    const evidence = { before, after, edit };
+    expect(h.controller.acknowledgeNative(old, evidence)).toBe(false);
+    expect(h.controller.acknowledgeNative(current, evidence)).toBe(true);
+    expect(h.host.outcome).toHaveBeenCalledOnce();
+  });
+
+  it.each(["request becomes stale", "live snapshot conflicts"] as const)(
+    "preserves the current native token when a guarded observation's %s",
+    (scenario) => {
+      const h = setup();
+      const before = h.get();
+      const token = h.controller.observePreview(edit, before)!;
+      let current = true;
+      vi.spyOn(h.host, "snapshot").mockImplementationOnce(() => {
+        if (scenario === "request becomes stale") current = false;
+        return scenario === "live snapshot conflicts" ? { ...before, version: 2 } : before;
+      });
+
+      expect(
+        h.controller.observePreview({ ...edit, text: "new" }, before, () => current),
+      ).toBeUndefined();
+
+      const after = {
+        ...before,
+        version: 2,
+        text: edit.text,
+        cursor: edit.text.length,
+        selection: { start: edit.text.length, end: edit.text.length },
+      };
+      h.set(after);
+      expect(h.controller.acknowledgeNative(token, { before, after, edit })).toBe(true);
+      expect(h.host.outcome).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("does not restore a preview invalidated while reading the live snapshot", async () => {
+    const h = setup();
+    const before = h.get();
+    h.controller.observePreview(edit, before);
+    vi.spyOn(h.host, "snapshot").mockImplementationOnce(() => {
+      h.controller.invalidate();
+      return before;
+    });
+
+    expect(h.controller.observePreview(edit, before, () => true)).toBeUndefined();
+    expect(await h.controller.accept()).toBe(false);
+    expect(h.host.accept).not.toHaveBeenCalled();
+  });
+
+  it("does not acknowledge a native event while explicit acceptance is pending", async () => {
+    const h = setup();
+    const pending = deferred<false | { version: number }>();
+    vi.mocked(h.host.accept).mockReturnValueOnce(pending.promise);
+    const before = h.get();
+    const token = h.controller.observePreview(edit, before)!;
+    const accepting = h.controller.accept();
+    const after = {
+      ...before,
+      version: 2,
+      text: edit.text,
+      cursor: edit.text.length,
+      selection: { start: edit.text.length, end: edit.text.length },
+    };
+    h.set(after);
+    expect(h.controller.acknowledgeNative(token, { before, after, edit })).toBe(false);
+    pending.resolve({ version: 2 });
+    expect(await accepting).toBe(true);
+    expect(h.host.outcome).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    "cancel changes generation",
+    "cancel throws",
+    "cancel changes generation and throws",
+    "snapshot throws",
+    "snapshot changes generation and throws",
+  ] as const)("handles native cleanup when %s without losing newer work", async (scenario) => {
+    const h = setup();
+    const before = h.get();
+    const token = h.controller.observePreview(edit, before)!;
+    const after = {
+      ...before,
+      version: 2,
+      text: edit.text,
+      cursor: edit.text.length,
+      selection: { start: edit.text.length, end: edit.text.length },
+    };
+    const next = { start: edit.text.length, end: edit.text.length, text: "!" };
+    const final = { ...after, version: 3, text: `${edit.text}!` };
+    const queued = { start: final.text.length, end: final.text.length, text: ";" };
+    const reentrant = scenario.includes("changes generation");
+    const offerNewWork = () => {
+      h.controller.invalidate();
+      h.controller.observePreview(next, after);
+      h.controller.enqueue(queued, final);
+    };
+    if (scenario.startsWith("cancel")) {
+      vi.mocked(h.host.cancelSpeculative).mockImplementationOnce(() => {
+        if (reentrant) offerNewWork();
+        if (scenario.includes("throws")) throw new Error("cancel failed");
+      });
+    } else {
+      const snapshot = h.host.snapshot;
+      vi.spyOn(h.host, "snapshot")
+        .mockImplementationOnce(snapshot)
+        .mockImplementationOnce(() => {
+          if (reentrant) offerNewWork();
+          throw new Error("snapshot failed");
+        });
+    }
+    h.controller.enqueue({ start: edit.text.length, end: edit.text.length, text: ";" }, after);
+    h.set(after);
+    expect(h.controller.acknowledgeNative(token, { before, after, edit })).toBe(true);
+    if (scenario.startsWith("snapshot")) {
+      expect(h.host.outcome).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "accepted",
+          record: expect.objectContaining({ beforeText: before.text, afterText: edit.text }),
+        }),
+      );
+      expect(h.controller.allowsAutomatic({ start: 0, end: 4, text: "other" }, after)).toBe(false);
+    }
+    if (reentrant) {
+      vi.mocked(h.host.accept).mockImplementationOnce(() => {
+        h.set(final);
+        return { version: 3 };
+      });
+      expect(await h.controller.accept()).toBe(true);
+      expect(h.host.publishQueued).toHaveBeenCalledWith({ edit: queued, snapshot: final });
+    } else {
+      expect(h.host.publishQueued).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["reobserve", "stale", "malformed"] as const)(
+    "preserves queued work during a pending apply after a %s observation",
+    async (observation) => {
+      const h = setup();
+      const before = h.get();
+      const after = { ...before, version: 2, text: edit.text };
+      const next = { start: edit.text.length, end: edit.text.length, text: ";" };
+      const pending = deferred<false | { version: number }>();
+      vi.mocked(h.host.accept).mockReturnValueOnce(pending.promise);
+      h.controller.observePreview(edit, before);
+      h.controller.enqueue(next, after);
+      const accepting = h.controller.accept();
+      h.controller.observePreview(
+        observation === "malformed" ? { ...edit, start: -1 } : edit,
+        observation === "stale" ? { ...before, version: 0 } : before,
+      );
+      h.set(after);
+      pending.resolve({ version: 2 });
+      expect(await accepting).toBe(true);
+      expect(h.host.publishQueued).toHaveBeenCalledWith({ edit: next, snapshot: after });
+    },
+  );
+
+  it.each([
+    ["start", { ...edit, start: 1 }],
+    ["end", { ...edit, end: 5 }],
+    ["text", { ...edit, text: "different" }],
+    ["cursor", { ...edit, postApplyCursor: 2 }],
+  ] as const)(
+    "retains a different %s preview on the same snapshot when a pending apply fails",
+    async (_field, replacement) => {
+      const h = setup();
+      const before = h.get();
+      const pending = deferred<false | { version: number }>();
+      vi.mocked(h.host.accept)
+        .mockReturnValueOnce(pending.promise)
+        .mockReturnValueOnce({ version: 2 });
+      h.controller.observePreview(edit, before);
+      const first = h.controller.accept();
+      expect(h.controller.observePreview(replacement, before)).toBeUndefined();
+      pending.resolve(false);
+      expect(await first).toBe(false);
+      expect(await h.controller.accept()).toBe(true);
+      expect(h.host.accept).toHaveBeenCalledTimes(2);
+      expect(h.host.outcome).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: "accepted",
+          record: expect.objectContaining({
+            afterText:
+              before.text.slice(0, replacement.start) +
+              replacement.text +
+              before.text.slice(replacement.end),
+          }),
+        }),
+      );
+    },
+  );
+
+  it.each(["false", "rejected"] as const)(
+    "preserves the parked preview queue after the first apply is %s",
+    async (failure) => {
+      const h = setup();
+      const before = h.get();
+      const replacement = { ...edit, text: "different" };
+      const afterFirst = { ...before, version: 2, text: edit.text };
+      const afterReplacement = { ...before, version: 2, text: replacement.text };
+      const stale = { start: edit.text.length, end: edit.text.length, text: ";" };
+      const next = { start: replacement.text.length, end: replacement.text.length, text: ";" };
+      let resolve!: (value: false | { version: number }) => void;
+      let reject!: (error: Error) => void;
+      const pending = new Promise<false | { version: number }>((yes, no) => {
+        resolve = yes;
+        reject = no;
+      });
+      vi.mocked(h.host.accept)
+        .mockReturnValueOnce(pending)
+        .mockImplementationOnce(() => {
+          h.set(afterReplacement);
+          return { version: 2 };
+        });
+      h.controller.observePreview(edit, before);
+      h.controller.enqueue(stale, afterFirst);
+      const first = h.controller.accept();
+      h.controller.observePreview(replacement, before);
+      h.controller.enqueue(next, afterReplacement);
+      if (failure === "false") resolve(false);
+      else reject(new Error("apply failed"));
+      expect(await first).toBe(false);
+      expect(await h.controller.accept()).toBe(true);
+      expect(h.host.publishQueued).toHaveBeenCalledExactlyOnceWith({
+        edit: next,
+        snapshot: afterReplacement,
+      });
+    },
+  );
+
+  it("advances the queue when a different same-snapshot preview becomes stale after successful apply", async () => {
+    const h = setup();
+    const before = h.get();
+    const after = { ...before, version: 2, text: edit.text };
+    const next = { start: edit.text.length, end: edit.text.length, text: ";" };
+    const pending = deferred<false | { version: number }>();
+    vi.mocked(h.host.accept).mockReturnValueOnce(pending.promise);
+    h.controller.observePreview(edit, before);
+    h.controller.enqueue(next, after);
+    const first = h.controller.accept();
+    expect(h.controller.observePreview({ ...edit, text: "different" }, before)).toBeUndefined();
+    h.set(after);
+    pending.resolve({ version: 2 });
+    expect(await first).toBe(true);
+    expect(h.host.publishQueued).toHaveBeenCalledWith({ edit: next, snapshot: after });
+  });
+
+  it("ignores the old preview reobserved during native acceptance cleanup", () => {
+    const h = setup();
+    const before = h.get();
+    const token = h.controller.observePreview(edit, before)!;
+    const target = edit.text.length;
+    const after = {
+      ...before,
+      version: 2,
+      text: edit.text,
+      cursor: target,
+      selection: { start: target, end: target },
+    };
+    const next = { start: target, end: target, text: ";" };
+    h.controller.enqueue(next, after);
+    vi.mocked(h.host.cancelSpeculative).mockImplementationOnce(() => {
+      h.set(before);
+      expect(h.controller.observePreview(edit, before)).toBeUndefined();
+      h.set(after);
+    });
+    h.set(after);
+    expect(h.controller.acknowledgeNative(token, { before, after, edit })).toBe(true);
+    expect(h.host.publishQueued).toHaveBeenCalledWith({ edit: next, snapshot: after });
+  });
+
+  it("prioritizes a genuinely newer preview over a pending acceptance queue", async () => {
+    const h = setup();
+    const before = h.get();
+    const after = { ...before, version: 2, text: edit.text };
+    const next = { start: edit.text.length, end: edit.text.length, text: ";" };
+    const pending = deferred<false | { version: number }>();
+    vi.mocked(h.host.accept).mockReturnValueOnce(pending.promise);
+    h.controller.observePreview(edit, before);
+    h.controller.enqueue(next, after);
+    const accepting = h.controller.accept();
+    h.set(after);
+    expect(h.controller.observePreview(next, after)).toBeUndefined();
+    pending.resolve({ version: 2 });
+    expect(await accepting).toBe(true);
+    expect(h.host.publishQueued).not.toHaveBeenCalled();
+    vi.mocked(h.host.accept).mockImplementationOnce(() => {
+      h.set({ ...after, version: 3, text: `${edit.text};` });
+      return { version: 3 };
+    });
+    expect(await h.controller.accept()).toBe(true);
+  });
+
+  it("does not issue a native token for a preview advertised while an explicit apply is pending", async () => {
+    const h = setup();
+    const pending = deferred<false | { version: number }>();
+    vi.mocked(h.host.accept).mockReturnValueOnce(pending.promise);
+    h.controller.observePreview(edit, h.get());
+    const accepting = h.controller.accept();
+    const token = h.controller.observePreview(edit, h.get());
+    expect(token).toBeUndefined();
+    pending.resolve(false);
+    expect(await accepting).toBe(false);
+  });
+
+  it("issues a native token to a queued preview published synchronously after acceptance", async () => {
+    const h = setup();
+    const after = { ...h.get(), version: 2, text: edit.text };
+    const next = { start: edit.text.length, end: edit.text.length, text: ";" };
+    let token: ReturnType<typeof h.controller.observePreview>;
+    vi.mocked(h.host.publishQueued).mockImplementationOnce((candidate) => {
+      token = h.controller.observePreview(candidate.edit, candidate.snapshot, () => true);
+      return true;
+    });
+    h.controller.observePreview(edit, h.get());
+    h.controller.enqueue(next, after);
+    expect(await h.controller.accept()).toBe(true);
+    expect(token).toBeDefined();
+    const final = {
+      ...after,
+      version: 3,
+      text: `${edit.text};`,
+      cursor: edit.text.length + 1,
+      selection: { start: edit.text.length + 1, end: edit.text.length + 1 },
+    };
+    h.set(final);
+    expect(
+      h.controller.acknowledgeNative(token!, { before: after, after: final, edit: next }),
+    ).toBe(true);
+    expect(h.host.outcome).toHaveBeenCalledTimes(2);
+  });
+
   it("records the complete applied replacement and advances only an exact queued snapshot", async () => {
     const h = setup();
     const predicted = { ...h.get(), version: 2, text: edit.text };
@@ -395,8 +850,6 @@ describe("acceptance controller", () => {
   it("integrates with the foreground coordinator and applies a multiline edit atomically", async () => {
     let snapshot = initial();
     let controller: ReturnType<typeof createAcceptanceController>;
-    let queuedEdit: typeof edit | undefined;
-    let queuedWork: Promise<void> | undefined;
     const inference = vi.fn(async () => edit);
     const apply = vi.fn((candidate: typeof edit) => {
       snapshot = {
@@ -419,14 +872,7 @@ describe("acceptance controller", () => {
       context: async () => "context",
       history: async () => "history",
       intent: async () => "intent",
-      request: async () => {
-        if (queuedEdit) {
-          const candidate = queuedEdit;
-          queuedEdit = undefined;
-          return candidate;
-        }
-        return inference();
-      },
+      request: inference,
       present: (candidate, captured) => controller.observePreview(candidate, captured),
       clear: vi.fn(),
       apply,
@@ -438,11 +884,8 @@ describe("acceptance controller", () => {
       accept: async () => ((await foreground.accept()) ? { version: snapshot.version } : false),
       invalidate: foreground.invalidate,
       cancelSpeculative: vi.fn(),
-      publishQueued: (suggestion) => {
-        queuedEdit = suggestion.edit;
-        queuedWork = foreground.trigger("automatic");
-        return true;
-      },
+      publishQueued: ({ snapshot: captured, edit: candidate }) =>
+        foreground.publish(captured, candidate),
       outcome,
     });
     await foreground.trigger("manual");
@@ -458,7 +901,6 @@ describe("acceptance controller", () => {
     expect(apply).toHaveBeenCalledOnce();
     expect(snapshot.text).toBe(edit.text);
     expect(snapshot.cursor).toBe(edit.text.length);
-    await queuedWork;
     expect(await controller.accept()).toBe(true);
     expect(snapshot.text).toBe(`${edit.text};`);
     expect(apply).toHaveBeenCalledTimes(2);

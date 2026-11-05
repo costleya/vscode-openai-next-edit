@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { ForegroundEdit, ForegroundSnapshot } from "../src/lifecycle";
+import {
+  createForegroundCoordinator,
+  type ForegroundEdit,
+  type ForegroundSnapshot,
+} from "../src/lifecycle";
 import { reuseCompletion, type CompletedInsertion } from "../src/reuse";
 
 const snapshot = (): ForegroundSnapshot => ({
@@ -47,6 +51,85 @@ function apply(s: ForegroundSnapshot, edit: ForegroundEdit): string {
 }
 
 describe("completed insertion reuse", () => {
+  it.each([
+    { target: 0, valid: true },
+    { target: -1, valid: false },
+  ])(
+    "preserves cursor target $target through reuse and validates publication",
+    async ({ target, valid }) => {
+      const base = candidate("hello");
+      const original = { ...base, edit: { ...base.edit, postApplyCursor: target } };
+      const [next, changes] = typed(original, "hel");
+      const host = {
+        snapshot: () => next,
+        context: vi.fn(async () => "context"),
+        history: vi.fn(async () => "history"),
+        intent: vi.fn(async () => "intent"),
+        request: vi.fn(async () => undefined),
+        present: vi.fn(),
+        clear: vi.fn(),
+        apply: vi.fn(() => true),
+        reveal: vi.fn(),
+      };
+      const coordinator = createForegroundCoordinator(host);
+      const result = reuseCompletion(original, next, changes);
+      expect(result?.kind).toBe("remainder");
+      if (result?.kind !== "remainder") throw new Error("missing remainder");
+      const edit = { start: 9, end: 9, text: "lo", postApplyCursor: target };
+      expect(result.candidate.edit).toEqual(edit);
+      expect(coordinator.publish(result.candidate.snapshot, result.candidate.edit)).toBe(valid);
+      if (valid) {
+        expect(host.present).toHaveBeenCalledWith(edit, next);
+        expect(await coordinator.accept()).toBe(true);
+        expect(host.apply).toHaveBeenCalledWith(edit, next);
+      } else {
+        expect(host.present).not.toHaveBeenCalled();
+        expect(await coordinator.accept()).toBe(false);
+        expect(host.apply).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("publishes a current remainder through the coordinator without requesting work, and rejects stale publication", async () => {
+    const original = candidate("hello");
+    const [next, changes] = typed(original, "hel");
+    let active = next;
+    const host = {
+      snapshot: () => active,
+      context: vi.fn(async () => "context"),
+      history: vi.fn(async () => "history"),
+      intent: vi.fn(async () => "intent"),
+      request: vi.fn(async () => undefined),
+      present: vi.fn(),
+      clear: vi.fn(),
+      apply: vi.fn(() => true),
+      reveal: vi.fn(),
+    };
+    const coordinator = createForegroundCoordinator(host);
+    const result = reuseCompletion(original, next, changes);
+    expect(result?.kind).toBe("remainder");
+    if (result?.kind !== "remainder") throw new Error("missing remainder");
+    expect(coordinator.publish(result.candidate.snapshot, result.candidate.edit)).toBe(true);
+    expect(host.present).toHaveBeenCalledWith({ start: 9, end: 9, text: "lo" }, next);
+    expect(await coordinator.accept()).toBe(true);
+    expect(host.apply).toHaveBeenCalledWith({ start: 9, end: 9, text: "lo" }, next);
+
+    expect(coordinator.publish(result.candidate.snapshot, result.candidate.edit)).toBe(true);
+    const [consumedSnapshot, consumedChanges] = typed(result.candidate, "lo");
+    active = consumedSnapshot;
+    expect(reuseCompletion(result.candidate, consumedSnapshot, consumedChanges)).toEqual({
+      kind: "consumed",
+    });
+    coordinator.invalidate();
+    expect(host.clear).toHaveBeenCalledTimes(2);
+    expect(coordinator.publish(result.candidate.snapshot, result.candidate.edit)).toBe(false);
+    expect(host.present).toHaveBeenCalledTimes(2);
+    expect(host.context).not.toHaveBeenCalled();
+    expect(host.history).not.toHaveBeenCalled();
+    expect(host.intent).not.toHaveBeenCalled();
+    expect(host.request).not.toHaveBeenCalled();
+  });
+
   it("reuses repeated typing and accepts a multiline remainder without losing the existing suffix", () => {
     const original = candidate();
     const [first, firstChanges] = typed(original, "he");

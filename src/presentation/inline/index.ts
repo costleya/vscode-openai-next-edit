@@ -1,9 +1,12 @@
 import type { ForegroundEdit, ForegroundSnapshot } from "../../lifecycle/index";
+import type { CompletedInsertion } from "../../reuse";
+import { reconcileInlineSuggestion, type SelectedCompletion } from "../intellisense";
 
 interface InlineDocument<Position> {
   readonly uri: { toString(): string };
   readonly version: number;
   offsetAt(position: Position): number;
+  positionAt(offset: number): Position;
 }
 
 interface Editor<Document> {
@@ -18,6 +21,7 @@ interface Disposable {
 interface InlineItem<Range> {
   insertText: string;
   range: Range;
+  command?: { title: string; command: string; arguments: [string] };
 }
 
 interface InlineHost<Position, Range, Document extends InlineDocument<Position>> {
@@ -27,11 +31,20 @@ interface InlineHost<Position, Range, Document extends InlineDocument<Position>>
       document: Document,
       position: Position,
       token: { readonly isCancellationRequested: boolean },
+      selected?: SelectedCompletion,
     ) => InlineItem<Range>[],
   ): Disposable;
-  range(position: Position): Range;
+  range(start: Position, end: Position): Range;
   show(): void;
   hide(editor: ForegroundSnapshot["editor"]): void;
+  nativeCommit?: {
+    command: string;
+    /** Prepare without changing acceptance state. The returned callback must check
+     * isCurrent before registering the exact edit and returning its opaque token. */
+    prepare(
+      candidate: CompletedInsertion,
+    ): ((isCurrent: () => boolean) => string | undefined) | undefined;
+  };
 }
 
 /** Binds completed lifecycle insertions to the native inline completion provider. */
@@ -40,12 +53,12 @@ export function registerInlinePresentation<
   Range,
   Document extends InlineDocument<Position>,
 >(host: InlineHost<Position, Range, Document>) {
-  let preview: { document: Document; snapshot: ForegroundSnapshot; text: string } | undefined;
+  let preview: (CompletedInsertion & { document: Document }) | undefined;
   let disposed = false;
 
-  const registration = host.register((document, position, token) => {
+  const registration = host.register((document, position, cancellation, selected) => {
     const value = preview;
-    if (!value || token.isCancellationRequested || document !== value.document) {
+    if (!value || cancellation.isCancellationRequested || document !== value.document) {
       return [];
     }
 
@@ -61,7 +74,32 @@ export function registerInlinePresentation<
       return [];
     }
 
-    return [{ insertText: value.text, range: host.range(position) }];
+    const edit = reconcileInlineSuggestion(value, selected);
+    if (!edit) {
+      return [];
+    }
+
+    const item: InlineItem<Range> = {
+      insertText: edit.text,
+      range: host.range(document.positionAt(edit.start), document.positionAt(edit.end)),
+    };
+    const nativeCommit = host.nativeCommit;
+    if (nativeCommit) {
+      const isCurrent = () => preview === value && !cancellation.isCancellationRequested;
+      const publish = nativeCommit.prepare({ snapshot: value.snapshot, edit });
+      const token = isCurrent() ? publish?.(isCurrent) : undefined;
+      if (token === undefined) {
+        return [];
+      }
+
+      item.command = {
+        title: "Acknowledge Inline Completion",
+        command: nativeCommit.command,
+        arguments: [token],
+      };
+    }
+
+    return [item];
   });
 
   function clear() {
@@ -94,7 +132,7 @@ export function registerInlinePresentation<
         return;
       }
 
-      preview = { document: editor.document, snapshot, text: edit.text };
+      preview = { document: editor.document, snapshot, edit: { ...edit } };
       host.show();
     },
     clear,

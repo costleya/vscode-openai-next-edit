@@ -8,6 +8,16 @@ type GenerationId = string & { readonly [generationIdBrand]: true };
 
 const createGenerationId = (): GenerationId => randomUUID() as GenerationId;
 
+declare const previewTokenBrand: unique symbol;
+export type AcceptancePreviewToken = string & { readonly [previewTokenBrand]: true };
+let nextPreviewToken = 0n;
+
+export interface NativeAcceptanceEvidence {
+  readonly before: ForegroundSnapshot;
+  readonly after: ForegroundSnapshot;
+  readonly edit: ForegroundEdit;
+}
+
 /** The host sets this context only while its exact preview is eligible. */
 export const ACCEPTANCE_CONTEXT = "openaiNextEdit.suggestionVisible";
 export const ACCEPTANCE_COMMANDS = {
@@ -89,23 +99,61 @@ function capture(edit: ForegroundEdit, snapshot: ForegroundSnapshot): Acceptance
   };
 }
 
+function resultText({ snapshot, edit }: AcceptanceSuggestion): string {
+  return snapshot.text.slice(0, edit.start) + edit.text + snapshot.text.slice(edit.end);
+}
+
 /** Coordinates acceptance-specific state around the foreground coordinator. */
 export function createAcceptanceController(host: AcceptanceHost) {
   let preview: AcceptanceSuggestion | undefined;
+  let token: AcceptancePreviewToken | undefined;
   let queue: AcceptanceSuggestion[] = [];
   let accepted:
     | { uri: string; version: number; text: string; start: number; end: number }
     | undefined;
-  let busy = false;
+  let pending: { suggestion: AcceptanceSuggestion; generationId: GenerationId } | undefined;
+  let publishing = false;
   let disposed = false;
   // Invalidation replaces this ID so a pending acceptance cannot publish obsolete queued work.
   let generationId = createGenerationId();
 
   /** Call when the foreground coordinator advertises its exact edit. */
-  function observePreview(edit: ForegroundEdit, snapshot: ForegroundSnapshot): void {
-    if (!disposed && valid(edit, snapshot) && isSameForegroundSnapshot(snapshot, host.snapshot()))
-      preview = capture(edit, snapshot);
-    else preview = undefined;
+  function observePreview(
+    edit: ForegroundEdit,
+    snapshot: ForegroundSnapshot,
+    isCurrent?: () => boolean,
+  ): AcceptancePreviewToken | undefined {
+    const observedGeneration = generationId;
+    const eligible =
+      !disposed && valid(edit, snapshot) && isSameForegroundSnapshot(snapshot, host.snapshot());
+    // A native request that cannot return an item must leave the observed preview intact.
+    if (
+      isCurrent &&
+      (!eligible || generationId !== observedGeneration || (pending && !publishing) || !isCurrent())
+    )
+      return undefined;
+    const pendingEdit = pending?.suggestion.edit;
+    const samePendingSnapshot =
+      pending?.generationId === generationId &&
+      isSameForegroundSnapshot(snapshot, pending.suggestion.snapshot);
+    if (pending && !publishing) {
+      if (
+        !eligible ||
+        (samePendingSnapshot &&
+          pendingEdit?.start === edit.start &&
+          pendingEdit.end === edit.end &&
+          pendingEdit.text === edit.text &&
+          pendingEdit.postApplyCursor === edit.postApplyCursor)
+      )
+        return undefined;
+    }
+    if (!pending || publishing || !samePendingSnapshot) generationId = createGenerationId();
+    preview = eligible ? capture(edit, snapshot) : undefined;
+    token =
+      eligible && (!pending || publishing)
+        ? (`acceptance-${++nextPreviewToken}` as AcceptancePreviewToken)
+        : undefined;
+    return token;
   }
 
   /** Save a computed follow-up for the document state expected after acceptance.
@@ -120,100 +168,160 @@ export function createAcceptanceController(host: AcceptanceHost) {
   function invalidate(): void {
     generationId = createGenerationId();
     preview = undefined;
+    token = undefined;
     queue = [];
     host.cancelSpeculative();
     host.invalidate();
   }
 
+  function finish(
+    value: AcceptanceSuggestion,
+    version: number,
+    acceptanceGenerationId: GenerationId,
+    text = resultText(value),
+  ): void {
+    const { snapshot, edit } = value;
+    const record: HistoryRecord = {
+      fileId: snapshot.uri,
+      beforeText: snapshot.text,
+      afterText: text,
+      kind: "assistant",
+      changes: [
+        {
+          offset: edit.start,
+          removedText: snapshot.text.slice(edit.start, edit.end),
+          insertedText: edit.text,
+        },
+      ],
+    };
+    accepted = {
+      uri: snapshot.uri,
+      version,
+      text,
+      start: edit.start,
+      end: edit.start + edit.text.length,
+    };
+    try {
+      host.outcome({ kind: "accepted", record });
+    } catch {
+      // Observers cannot undo an already applied edit.
+    }
+    const after = host.snapshot();
+    if (
+      (!after || after.uri !== snapshot.uri || after.text !== text || after.version !== version) &&
+      generationId === acceptanceGenerationId
+    ) {
+      queue = [];
+    }
+    if (
+      after &&
+      after.uri === snapshot.uri &&
+      after.editor === snapshot.editor &&
+      after.text === text &&
+      after.version === version &&
+      !disposed &&
+      generationId === acceptanceGenerationId
+    ) {
+      while (generationId === acceptanceGenerationId && queue.length) {
+        const next = queue.shift()!;
+        try {
+          if (
+            isSameForegroundSnapshot(next.snapshot, host.snapshot()) &&
+            allowsAutomatic(next.edit, next.snapshot)
+          ) {
+            publishing = true;
+            try {
+              if (host.publishQueued(next)) break;
+            } finally {
+              publishing = false;
+            }
+          }
+        } catch {
+          if (generationId === acceptanceGenerationId) queue = [];
+          break;
+        }
+      }
+    }
+  }
+
+  function begin(suggestion: AcceptanceSuggestion): GenerationId {
+    pending = { suggestion, generationId };
+    preview = undefined;
+    token = undefined;
+    return generationId;
+  }
+
   async function accept(): Promise<boolean> {
-    if (disposed || busy) return false;
+    if (disposed || pending) return false;
     const value = preview;
     if (!value || !isSameForegroundSnapshot(value.snapshot, host.snapshot())) {
       invalidate();
       return false;
     }
-    busy = true;
-    preview = undefined;
-    const acceptanceGenerationId = generationId;
+    const acceptanceGenerationId = begin(value);
     let applied = false;
     try {
       const receipt = await host.accept();
       if (!receipt) {
-        if (generationId === acceptanceGenerationId) {
+        if (generationId === acceptanceGenerationId && !preview) {
           queue = [];
           host.cancelSpeculative();
         }
         return false;
       }
       applied = true;
-      const { snapshot, edit } = value;
-      const text = snapshot.text.slice(0, edit.start) + edit.text + snapshot.text.slice(edit.end);
-      const after = host.snapshot();
-      const record: HistoryRecord = {
-        fileId: snapshot.uri,
-        beforeText: snapshot.text,
-        afterText: text,
-        kind: "assistant",
-        changes: [
-          {
-            offset: edit.start,
-            removedText: snapshot.text.slice(edit.start, edit.end),
-            insertedText: edit.text,
-          },
-        ],
-      };
-      accepted = {
-        uri: snapshot.uri,
-        version: receipt.version,
-        text,
-        start: edit.start,
-        end: edit.start + edit.text.length,
-      };
-      if (
-        (!after ||
-          after.uri !== snapshot.uri ||
-          after.text !== text ||
-          after.version !== receipt.version) &&
-        generationId === acceptanceGenerationId
-      ) {
-        queue = [];
-      }
-      try {
-        host.outcome({ kind: "accepted", record });
-      } catch {
-        // Observers cannot undo an already applied edit.
-      }
-      if (
-        after &&
-        after.uri === snapshot.uri &&
-        after.editor === snapshot.editor &&
-        after.text === text &&
-        after.version === receipt.version &&
-        !disposed &&
-        generationId === acceptanceGenerationId
-      ) {
-        while (generationId === acceptanceGenerationId && queue.length) {
-          const next = queue.shift()!;
-          try {
-            if (
-              isSameForegroundSnapshot(next.snapshot, host.snapshot()) &&
-              allowsAutomatic(next.edit, next.snapshot) &&
-              host.publishQueued(next)
-            )
-              break;
-          } catch {
-            if (generationId === acceptanceGenerationId) queue = [];
-            break;
-          }
-        }
-      }
+      if (generationId === acceptanceGenerationId) preview = undefined;
+      finish(value, receipt.version, acceptanceGenerationId);
       return true;
     } catch {
-      if (generationId === acceptanceGenerationId) queue = [];
+      if (generationId === acceptanceGenerationId && !preview) queue = [];
       return applied;
     } finally {
-      busy = false;
+      pending = undefined;
     }
+  }
+
+  /** Acknowledge a native mutation already applied by the editor. */
+  function acknowledgeNative(candidate: string, evidence: NativeAcceptanceEvidence): boolean {
+    const value = preview;
+    if (disposed || pending || !value || !token || candidate !== token) return false;
+    const { snapshot, edit } = value;
+    const { before, after } = evidence;
+    const expected = resultText(value);
+    const cursor = edit.postApplyCursor ?? edit.start + edit.text.length;
+    if (
+      !isSameForegroundSnapshot(snapshot, before) ||
+      evidence.edit.start !== edit.start ||
+      evidence.edit.end !== edit.end ||
+      evidence.edit.text !== edit.text ||
+      after.uri !== snapshot.uri ||
+      after.editor !== snapshot.editor ||
+      !Number.isSafeInteger(after.version) ||
+      after.version <= snapshot.version ||
+      after.text !== expected ||
+      after.cursor !== cursor ||
+      after.selection.start !== cursor ||
+      after.selection.end !== cursor ||
+      !isSameForegroundSnapshot(after, host.snapshot())
+    ) {
+      invalidate();
+      return false;
+    }
+    const acceptanceGenerationId = begin(value);
+    try {
+      try {
+        host.cancelSpeculative();
+        if (generationId === acceptanceGenerationId && !disposed) host.invalidate();
+      } catch {
+        if (generationId === acceptanceGenerationId) queue = [];
+      }
+      finish(value, after.version, acceptanceGenerationId, expected);
+    } catch {
+      if (generationId === acceptanceGenerationId) queue = [];
+    } finally {
+      pending = undefined;
+    }
+    return true;
   }
 
   function dismiss(): boolean {
@@ -253,5 +361,14 @@ export function createAcceptanceController(host: AcceptanceHost) {
     accepted = undefined;
   }
 
-  return { observePreview, enqueue, accept, dismiss, invalidate, allowsAutomatic, dispose };
+  return {
+    observePreview,
+    enqueue,
+    accept,
+    acknowledgeNative,
+    dismiss,
+    invalidate,
+    allowsAutomatic,
+    dispose,
+  };
 }

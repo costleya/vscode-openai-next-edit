@@ -60,6 +60,24 @@ describe("reconcileInlineSuggestion", () => {
     expect(apply(c.snapshot.text, result!)).toBe("foo\n  bar; tail");
   });
 
+  it("preserves cursor metadata with the widget closed and open", () => {
+    for (const postApplyCursor of [0, 5, 999]) {
+      const c = candidate("fo; tail", 2, {
+        start: 2,
+        end: 2,
+        text: "o\nbar",
+        postApplyCursor,
+      });
+      expect(reconcileInlineSuggestion(c)).toEqual(c.edit);
+      expect(reconcileInlineSuggestion(c, selected(0, 2, "foo"))).toEqual({
+        start: 0,
+        end: 2,
+        text: "foo\nbar",
+        postApplyCursor,
+      });
+    }
+  });
+
   it("allows the cursor at the start of a range ending at the document end", () => {
     const c = candidate("fo", 0, { start: 0, end: 2, text: "foobar" });
     const result = reconcileInlineSuggestion(c, selected(0, 2, "foo"));

@@ -59,5 +59,10 @@ export function reconcileInlineSuggestion(
   if (!replacement.startsWith(selected.text) || replacement.length <= selected.text.length) {
     return undefined;
   }
-  return { start, end, text: replacement };
+  const reconciled = { ...edit, start, end, text: replacement };
+  const canonicalEnd = edit.start + edit.text.length;
+  if (edit.postApplyCursor === undefined && canonicalEnd !== start + replacement.length) {
+    return { ...reconciled, postApplyCursor: canonicalEnd };
+  }
+  return reconciled;
 }
