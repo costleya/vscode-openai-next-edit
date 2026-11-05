@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   collectContext,
+  DEFERRED_DOCUMENT,
   DiagnosticSeverity,
   isAllowed,
   type ContextHost,
@@ -342,6 +343,75 @@ describe("collectContext", () => {
     expect(result.related.map((file) => file.path)).toEqual(["valid.ts"]);
     expect(JSON.stringify(result)).not.toContain("MALFORMED CONTENT");
     for (const uri of invalidUris) expect(setRecent.mock.calls[0][0]).not.toContain(uri);
+  });
+  it("retains deferred recent identities in order, then includes fresh content on a later collection", async () => {
+    const deferred = doc("one/deferred.ts", "fresh content");
+    const missing = "file:///workspace/one/missing.ts";
+    const other = doc("one/other.ts", "other content");
+    let recent = [deferred.uri, missing, other.uri];
+    let ready = false;
+    const getDocument = vi.fn<NonNullable<ContextHost["getDocument"]>>((uri) => {
+      if (uri === deferred.uri) return ready ? deferred : DEFERRED_DOCUMENT;
+      if (uri === other.uri) return other;
+      return undefined;
+    });
+    const h = host({
+      getRecent: () => recent,
+      setRecent: (uris) => {
+        recent = uris;
+      },
+      getDocument,
+    });
+    const first = (await collectContext(h))!;
+    expect(first.related.map((file) => file.path)).toEqual(["other.ts"]);
+    expect(JSON.stringify(first)).not.toContain("fresh content");
+    expect(recent).toEqual([editor().uri, deferred.uri, other.uri]);
+    ready = true;
+    const second = (await collectContext(h))!;
+    expect(second.related.map(({ path, text }) => ({ path, text }))).toEqual([
+      { path: "deferred.ts", text: "fresh content" },
+      { path: "other.ts", text: "other content" },
+    ]);
+  });
+  it("never looks up excluded or outside-workspace recent identities even when reads can defer", async () => {
+    const excluded = "file:///workspace/one/.env";
+    const outside = "file:///workspace/other/private.ts";
+    const allowed = "file:///workspace/one/allowed.ts";
+    const getDocument = vi.fn<NonNullable<ContextHost["getDocument"]>>(() => DEFERRED_DOCUMENT);
+    const setRecent = vi.fn<(uris: string[]) => void>();
+    const result = (await collectContext(
+      host({ getRecent: () => [excluded, outside, allowed], getDocument, setRecent }),
+    ))!;
+    expect(getDocument).toHaveBeenCalledExactlyOnceWith(allowed);
+    expect(result.related).toEqual([]);
+    expect(setRecent).toHaveBeenCalledExactlyOnceWith([editor().uri, allowed]);
+    expect(JSON.stringify(result)).not.toContain("private.ts");
+  });
+  it("bounds deferred identities and related files while prioritizing open unsaved snapshots", async () => {
+    const deferred = "file:///workspace/one/deferred.ts";
+    const open = Array.from({ length: 6 }, (_, i) => doc(`one/open${i}.ts`, `unsaved ${i}`));
+    const remaining = Array.from({ length: 55 }, (_, i) => `file:///workspace/one/recent${i}.ts`);
+    const getDocument = vi.fn<NonNullable<ContextHost["getDocument"]>>(() => DEFERRED_DOCUMENT);
+    const setRecent = vi.fn<(uris: string[]) => void>();
+    const result = (await collectContext(
+      host({
+        getRecent: () => [deferred, ...open.map((file) => file.uri), ...remaining],
+        getOpenDocuments: () => open,
+        getDocument,
+        setRecent,
+      }),
+      { related: 99 },
+    ))!;
+    expect(result.related.map(({ path, text }) => ({ path, text }))).toEqual(
+      open.slice(0, 5).map(({ uri, text }) => ({ path: uri.split("/").pop(), text })),
+    );
+    expect(getDocument).toHaveBeenCalledExactlyOnceWith(deferred);
+    expect(setRecent).toHaveBeenCalledExactlyOnceWith([
+      editor().uri,
+      deferred,
+      ...open.map((file) => file.uri),
+      ...remaining.slice(0, 42),
+    ]);
   });
 });
 

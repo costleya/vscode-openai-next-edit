@@ -10,6 +10,9 @@ export interface TextRange {
   start: number;
   end: number;
 }
+/** A host lookup skipped by its current collection's read budget. */
+export const DEFERRED_DOCUMENT = Symbol("deferred-document");
+export type DocumentLookupResult = DocumentSnapshot | typeof DEFERRED_DOCUMENT | undefined;
 export interface EditorSnapshot extends DocumentSnapshot {
   cursor: number;
   selection: TextRange;
@@ -32,7 +35,7 @@ export interface Diagnostic {
 export interface ContextHost {
   getActive(): EditorSnapshot | undefined;
   getOpenDocuments(): DocumentSnapshot[];
-  getDocument?(uri: string): DocumentSnapshot | undefined;
+  getDocument?(uri: string): DocumentLookupResult;
   getRoots(): string[];
   getExclusions(): string[];
   getGitContextState?(uri: string, checkNew: boolean): Promise<GitContextState>;
@@ -110,7 +113,7 @@ function location(uri: string, roots: string[]): { root: number; path: string } 
 function patternRegex(pattern: string): RegExp {
   let result = "^";
   for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i];
+    const c = pattern.charAt(i);
     if (c === "*") {
       if (pattern[i + 1] === "*") {
         i++;
@@ -174,8 +177,8 @@ function boundary(text: string, offset: number, direction: -1 | 1): number {
   if (
     n > 0 &&
     n < text.length &&
-    /[\uD800-\uDBFF]/.test(text[n - 1]) &&
-    /[\uDC00-\uDFFF]/.test(text[n])
+    /[\uD800-\uDBFF]/.test(text.charAt(n - 1)) &&
+    /[\uDC00-\uDFFF]/.test(text.charAt(n))
   )
     return n + direction;
   return n;
@@ -287,7 +290,9 @@ export async function collectContext(
     let document = documents.find((doc) => identity(doc.uri) === uri);
     if (!document && host.getDocument) {
       try {
-        document = host.getDocument(uri);
+        const result = host.getDocument(uri);
+        if (result === DEFERRED_DOCUMENT) continue;
+        document = result;
       } catch {
         missing.add(uri);
         continue;
