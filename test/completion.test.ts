@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { OutboundContext } from "../src/context/index";
 import type { ModelProvider, ProviderOutcome } from "../src/provider/index";
-import { requestCompletion } from "../src/completion/index";
+import { requestCompletion, requestCompletionResult } from "../src/completion/index";
 
 function context(
   prefix: string,
@@ -26,11 +26,159 @@ function provider(outcome: ProviderOutcome) {
   };
 }
 
+function partitionedInput(mock: ReturnType<typeof provider>) {
+  const { input } = firstCall(mock.request.mock.calls)[0];
+  if (typeof input === "string") throw new Error("Expected partitioned input");
+  return input;
+}
+
 function firstCall<T extends unknown[]>(calls: T[]): T {
   const call = calls[0];
   if (!call) throw new Error("Expected provider request");
   return call;
 }
+
+describe("requestCompletionResult", () => {
+  it("propagates an unexpected provider rejection through both APIs", async () => {
+    const error = new Error("provider rejected");
+    const mock = { request: vi.fn().mockRejectedValue(error) };
+    const ctx = context("const x = ", ";");
+    await expect(requestCompletionResult(ctx, mock)).rejects.toBe(error);
+    await expect(requestCompletion(ctx, mock)).rejects.toBe(error);
+    expect(mock.request).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["typescript", "function done() {\n  return 1;\n}\n"],
+    ["python", "def done():\n    return 1\n"],
+  ])(
+    "recognizes an explicit no-edit response after a complete %s function",
+    async (languageId, prefix) => {
+      const mock = provider({ status: "completed", text: "<|no_completion|>" });
+      expect(await requestCompletionResult(context(prefix, "", languageId), mock)).toEqual({
+        status: "no_edit",
+      });
+      expect(mock.request).toHaveBeenCalledTimes(1);
+      const { input } = firstCall(mock.request.mock.calls)[0];
+      if (typeof input !== "string") throw new Error("Expected string input");
+      expect(JSON.parse(input)).toEqual({
+        languageId,
+        prefix,
+        suffix: "",
+      });
+    },
+  );
+
+  it("keeps the legacy wrapper compatible for explicit no-edit", async () => {
+    expect(
+      await requestCompletion(
+        context("const x = 1;\n", ""),
+        provider({ status: "completed", text: "<|no_completion|>" }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    "",
+    " \n",
+    "<|no_completion",
+    "<|no_completion|> extra",
+    "<|no_completion|>\n",
+    "```\ncode\n```",
+  ])("reports malformed or empty completed output as invalid", async (text) => {
+    expect(
+      await requestCompletionResult(
+        context("const x = ", ";"),
+        provider({ status: "completed", text }),
+      ),
+    ).toEqual({ status: "invalid" });
+  });
+
+  it("reports missing completed text as invalid", async () => {
+    expect(
+      await requestCompletionResult(context("x = ", "\n"), provider({ status: "completed" })),
+    ).toEqual({ status: "invalid" });
+  });
+
+  it.each([
+    "cancelled",
+    "refused",
+    "incomplete",
+    "timeout",
+    "busy",
+    "authentication",
+    "rate_limited",
+    "transport_error",
+    "malformed",
+    "api_error",
+  ] as const)("reports %s even if provider text contains the marker", async (status) => {
+    expect(
+      await requestCompletionResult(
+        context("x = ", "\n"),
+        provider({ status, text: "<|no_completion|>" }),
+      ),
+    ).toEqual({ status: "provider_failure", providerStatus: status });
+  });
+
+  it("suppresses a noncollapsed selection and an aborted request", async () => {
+    const ctx = context("x = ", "\n");
+    ctx.selection.end++;
+    const mock = provider({ status: "completed", text: "<|no_completion|>" });
+    expect(await requestCompletionResult(ctx, mock)).toEqual({ status: "suppressed" });
+    const controller = new AbortController();
+    controller.abort();
+    expect(await requestCompletionResult(context("x = ", "\n"), mock, controller.signal)).toEqual({
+      status: "suppressed",
+    });
+    expect(mock.request).not.toHaveBeenCalled();
+  });
+
+  it("suppresses a marker returned after cancellation", async () => {
+    const controller = new AbortController();
+    let resolve: (value: ProviderOutcome) => void = () => {
+      throw new Error("Request not started");
+    };
+    const mock = {
+      request: vi.fn().mockReturnValue(
+        new Promise<ProviderOutcome>((done) => {
+          resolve = done;
+        }),
+      ),
+    };
+    const result = requestCompletionResult(context("x = ", "\n"), mock, controller.signal);
+    controller.abort();
+    resolve({ status: "completed", text: "<|no_completion|>" });
+    expect(await result).toEqual({ status: "suppressed" });
+  });
+
+  it("retains the bounded cache partition for an explicit no-edit", async () => {
+    const prefix = "a".repeat(26000);
+    const mock = provider({ status: "completed", text: "<|no_completion|>" });
+    expect(await requestCompletionResult(context(prefix, "suffix"), mock)).toEqual({
+      status: "no_edit",
+    });
+    expect(mock.request).toHaveBeenCalledTimes(1);
+    const input = partitionedInput(mock);
+    const stable = JSON.parse(input.stablePrefix);
+    const live = JSON.parse(input.liveSuffix);
+    expect(stable.languageId).toBe("typescript");
+    expect(live.prefixBeforeStable + stable.stablePrefix + live.prefixAfterStable).toBe(
+      prefix.slice(-24000),
+    );
+    expect(live.suffix).toBe("suffix");
+  });
+
+  it.each(["value", "first()\nsecond()", '"<|no_completion|>"'])(
+    "returns useful insertion text verbatim",
+    async (text) => {
+      const ctx = context("const x = ", ";\n");
+      expect(await requestCompletionResult(ctx, provider({ status: "completed", text }))).toEqual({
+        status: "edit",
+        edit: { offset: ctx.cursor, text },
+      });
+    },
+  );
+});
 
 describe("requestCompletion", () => {
   it("suppresses a request with missing language metadata", async () => {
@@ -40,6 +188,89 @@ describe("requestCompletion", () => {
     expect(await requestCompletion(ctx, mock)).toBeUndefined();
     expect(mock.request).not.toHaveBeenCalled();
   });
+
+  it("partitions large contexts into stable and live JSON while preserving the bounded text", async () => {
+    const prefix = "a".repeat(26000);
+    const suffix = "end();\n";
+    const mock = provider({ status: "completed", text: "value" });
+    await requestCompletion(context(prefix, suffix), mock);
+    expect(mock.request).toHaveBeenCalledTimes(1);
+    const input = partitionedInput(mock);
+    const stable = JSON.parse(input.stablePrefix);
+    const live = JSON.parse(input.liveSuffix);
+    expect(stable).toEqual({ languageId: "typescript", stablePrefix: prefix.slice(4096, 20480) });
+    expect(live).toEqual({
+      prefixBeforeStable: prefix.slice(2000, 4096),
+      prefixAfterStable: prefix.slice(20480),
+      suffix,
+    });
+    expect(live.prefixBeforeStable + stable.stablePrefix + live.prefixAfterStable).toBe(
+      prefix.slice(-24000),
+    );
+  });
+
+  it("keeps the stable partition across cursor moves and advancing clipped windows", async () => {
+    const document = "a".repeat(27000) + "tail";
+    const inputs = [];
+    for (const cursor of [26000, 26100]) {
+      const mock = provider({ status: "completed", text: "value" });
+      await requestCompletion(context(document.slice(0, cursor), document.slice(cursor)), mock);
+      inputs.push(partitionedInput(mock));
+    }
+    const [first, second] = inputs;
+    if (!first || !second) throw new Error("Expected two requests");
+    expect(first.stablePrefix).toBe(second.stablePrefix);
+    expect(first.liveSuffix).not.toBe(second.liveSuffix);
+    const live = JSON.parse(second.liveSuffix);
+    const stable = JSON.parse(second.stablePrefix);
+    expect(live.prefixBeforeStable + stable.stablePrefix + live.prefixAfterStable).toBe(
+      document.slice(2100, 26100),
+    );
+    expect(live.suffix).toBe(document.slice(26100));
+  });
+
+  it("changes the stable partition when its text changes", async () => {
+    const prefix = "a".repeat(26000);
+    const inputs = [];
+    for (const value of [prefix, prefix.slice(0, 5000) + "b" + prefix.slice(5001)]) {
+      const mock = provider({ status: "completed", text: "value" });
+      await requestCompletion(context(value, "tail"), mock);
+      inputs.push(partitionedInput(mock).stablePrefix);
+    }
+    expect(inputs[0]).not.toBe(inputs[1]);
+  });
+
+  it("aligns stable boundaries to absolute offsets when the active excerpt starts later", async () => {
+    const prefix = "a".repeat(26000);
+    const mock = provider({ status: "completed", text: "value" });
+    await requestCompletion(context(prefix, "tail", "python", 1000), mock);
+    const input = partitionedInput(mock);
+    const stable = JSON.parse(input.stablePrefix);
+    const live = JSON.parse(input.liveSuffix);
+    expect(stable).toEqual({ languageId: "python", stablePrefix: prefix.slice(3096, 19480) });
+    expect(live.prefixBeforeStable + stable.stablePrefix + live.prefixAfterStable).toBe(
+      prefix.slice(2000),
+    );
+  });
+
+  it.each([
+    ["😀", "\r\n"],
+    ["\r\n", "😀"],
+  ])("moves stable boundaries inward across %s and %s", async (first, second) => {
+    let prefix = "a".repeat(26000);
+    prefix = prefix.slice(0, 4095) + first + prefix.slice(4097);
+    prefix = prefix.slice(0, 20479) + second + prefix.slice(20481);
+    const mock = provider({ status: "completed", text: "value" });
+    await requestCompletion(context(prefix, "tail"), mock);
+    const input = partitionedInput(mock);
+    const stable = JSON.parse(input.stablePrefix);
+    const live = JSON.parse(input.liveSuffix);
+    expect(stable.stablePrefix).toBe(prefix.slice(4097, 20479));
+    expect(live.prefixBeforeStable + stable.stablePrefix + live.prefixAfterStable).toBe(
+      prefix.slice(2000),
+    );
+  });
+
   it.each([
     ["typescript", "const result = ", ";\n", "items.length"],
     ["python", "total = ", "\nprint(total)\n", "sum(values)"],
@@ -211,13 +442,14 @@ describe("requestCompletion", () => {
       offset: prefix.length,
       text: "value",
     });
-    const [request] = firstCall(mock.request.mock.calls);
-    if (typeof request.input !== "string") throw new Error("Expected string input");
-    expect(JSON.parse(request.input)).toEqual({
-      languageId: "typescript",
-      prefix: "a".repeat(23999),
-      suffix: "b".repeat(7999),
-    });
+    const input = partitionedInput(mock);
+    const stable = JSON.parse(input.stablePrefix);
+    const live = JSON.parse(input.liveSuffix);
+    expect(stable.languageId).toBe("typescript");
+    expect(live.prefixBeforeStable + stable.stablePrefix + live.prefixAfterStable).toBe(
+      "a".repeat(23999),
+    );
+    expect(live.suffix).toBe("b".repeat(7999));
   });
 
   it.each([-1, 100, 0.5, Number.NaN])(

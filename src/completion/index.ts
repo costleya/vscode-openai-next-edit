@@ -3,19 +3,23 @@ import {
   defaultActiveSuffixCodeUnits,
   type OutboundContext,
 } from "../context/index";
-import type { ModelProvider } from "../provider/index";
+import type { ModelProvider, ProviderOutcome } from "../provider/index";
+import { partitionPrompt } from "../provider-cache";
 
 const maxCompletionCodeUnits = 32_000;
+const cachePrefixBlockCodeUnits = 4_096;
+type CompletionContext = OutboundContext & { languageId: string; eol?: "\n" | "\r\n" };
 
 const instructions =
-  "Complete code at the cursor. Return only the raw text to insert, with no markdown fences, explanation, echoed context, or formatting-only changes. Preserve existing indentation and line endings.";
+  "Complete code at the cursor. Return only the raw text to insert, with no markdown fences, explanation, echoed context, or formatting-only changes. Preserve existing indentation and line endings. If no useful insertion is needed, including when the code is already complete, return exactly <|no_completion|>.";
 
-function unsafeBoundary(text: string, offset: number): boolean {
+function splitsTextPair(text: string, offset: number): boolean {
   if (offset <= 0 || offset >= text.length) return false;
-  return (
-    (/[\uD800-\uDBFF]/.test(text[offset - 1]) && /[\uDC00-\uDFFF]/.test(text[offset])) ||
-    (text[offset - 1] === "\r" && text[offset] === "\n")
-  );
+  const before = text.charAt(offset - 1);
+  const after = text.charAt(offset);
+  // A UTF-16 surrogate pair encodes one character across two code units.
+  const splitsSurrogatePair = /[\uD800-\uDBFF]/.test(before) && /[\uDC00-\uDFFF]/.test(after);
+  return splitsSurrogatePair || (before === "\r" && after === "\n");
 }
 
 function echoes(text: string, prefix: string): boolean {
@@ -24,43 +28,70 @@ function echoes(text: string, prefix: string): boolean {
   );
 }
 
-export async function requestCompletion(
-  context: OutboundContext & { languageId: string; eol?: "\n" | "\r\n" },
-  provider: ModelProvider,
-  signal?: AbortSignal,
-): Promise<{ offset: number; text: string } | undefined> {
-  const { active, cursor, selection } = context;
-  if (
-    signal?.aborted ||
-    !Number.isSafeInteger(cursor) ||
-    !Number.isSafeInteger(active.start) ||
-    active.start < 0 ||
-    selection.start !== cursor ||
-    selection.end !== cursor ||
-    typeof active.text !== "string" ||
-    typeof context.languageId !== "string"
-  )
-    return undefined;
-  const local = cursor - active.start;
-  if (local < 0 || local > active.text.length || unsafeBoundary(active.text, local))
-    return undefined;
-  let start = Math.max(0, local - defaultActivePrefixCodeUnits);
-  let end = Math.min(active.text.length, local + defaultActiveSuffixCodeUnits);
-  if (unsafeBoundary(active.text, start)) start++;
-  if (unsafeBoundary(active.text, end)) end--;
-  const prefix = active.text.slice(start, local);
-  const suffix = active.text.slice(local, end);
-  const result = await provider.request(
-    {
-      input: JSON.stringify({ languageId: context.languageId, prefix, suffix }),
-      instructions: `${instructions} Use ${context.eol === "\r\n" ? "CRLF" : context.eol === "\n" ? "LF" : active.text.includes("\r\n") ? "CRLF" : "LF"} line endings.`,
+export type CompletionResult =
+  | { status: "edit"; edit: { offset: number; text: string } }
+  | { status: "no_edit" }
+  | { status: "suppressed" }
+  | { status: "invalid" }
+  | { status: "provider_failure"; providerStatus: Exclude<ProviderOutcome["status"], "completed"> };
+
+function buildCompletionPrompt(context: CompletionContext, localCursor: number) {
+  const { active, cursor, languageId } = context;
+  const { text, start: excerptStart } = active;
+  let start = Math.max(0, localCursor - defaultActivePrefixCodeUnits);
+  let end = Math.min(text.length, localCursor + defaultActiveSuffixCodeUnits);
+  if (splitsTextPair(text, start)) start++;
+  if (splitsTextPair(text, end)) end--;
+  const prefix = text.slice(start, localCursor);
+  const suffix = text.slice(localCursor, end);
+
+  // Anchor the cache partition to document offsets so it survives a moving excerpt.
+  const absoluteStart = excerptStart + start;
+  let stableStart =
+    Math.ceil(absoluteStart / cachePrefixBlockCodeUnits) * cachePrefixBlockCodeUnits - excerptStart;
+  // Keep the full block before the cursor's block and the partial block at the cursor live.
+  const cursorBlockStart =
+    Math.floor(cursor / cachePrefixBlockCodeUnits) * cachePrefixBlockCodeUnits;
+  let stableEnd = cursorBlockStart - cachePrefixBlockCodeUnits - excerptStart;
+  if (splitsTextPair(text, stableStart)) stableStart++;
+  if (splitsTextPair(text, stableEnd)) stableEnd--;
+  const partitioned = stableStart < stableEnd;
+  const input = partitioned
+    ? partitionPrompt(
+        JSON.stringify({
+          languageId,
+          stablePrefix: text.slice(stableStart, stableEnd),
+        }),
+        JSON.stringify({
+          prefixBeforeStable: text.slice(start, stableStart),
+          prefixAfterStable: text.slice(stableEnd, localCursor),
+          suffix,
+        }),
+      )
+    : JSON.stringify({ languageId, prefix, suffix });
+  const eol = context.eol ?? (text.includes("\r\n") ? "\r\n" : "\n");
+  const reconstruction = partitioned
+    ? " Reconstruct the prefix in order: prefixBeforeStable, stablePrefix, prefixAfterStable."
+    : "";
+  return {
+    prefix,
+    suffix,
+    eol,
+    request: {
+      input,
+      instructions: `${instructions}${reconstruction} Use ${eol === "\r\n" ? "CRLF" : "LF"} line endings.`,
       maxOutputTokens: 1024,
     },
-    signal,
-  );
-  if (signal?.aborted || result?.status !== "completed" || typeof result.text !== "string")
-    return undefined;
-  const text = result.text;
+  };
+}
+
+function isValidInsertion(
+  text: string,
+  prefix: string,
+  suffix: string,
+  eol: "\n" | "\r\n",
+): boolean {
+  if (text.trimStart().startsWith("<|no_completion")) return false;
   const lastPrefixLine = prefix
     .split(/\r?\n/)
     .filter((line) => line.trim())
@@ -95,8 +126,52 @@ export async function requestCompletion(
     (!!nextSuffixLine && nextSuffixLine.length >= 8 && text.trimEnd().endsWith(nextSuffixLine)) ||
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text)
   )
-    return undefined;
-  const crlf = context.eol ? context.eol === "\r\n" : active.text.includes("\r\n");
-  if ((crlf && /(?<!\r)\n|\r(?!\n)/.test(text)) || (!crlf && /\r/.test(text))) return undefined;
-  return { offset: cursor, text };
+    return false;
+  return eol === "\r\n" ? !/(?<!\r)\n|\r(?!\n)/.test(text) : !/\r/.test(text);
+}
+
+export async function requestCompletionResult(
+  context: CompletionContext,
+  provider: ModelProvider,
+  signal?: AbortSignal,
+): Promise<CompletionResult> {
+  const { active, cursor, selection } = context;
+  if (
+    signal?.aborted ||
+    !Number.isSafeInteger(cursor) ||
+    !Number.isSafeInteger(active.start) ||
+    active.start < 0 ||
+    selection.start !== cursor ||
+    selection.end !== cursor ||
+    typeof active.text !== "string" ||
+    typeof context.languageId !== "string"
+  )
+    return { status: "suppressed" };
+  const localCursor = cursor - active.start;
+  if (
+    localCursor < 0 ||
+    localCursor > active.text.length ||
+    splitsTextPair(active.text, localCursor)
+  )
+    return { status: "suppressed" };
+
+  const { prefix, suffix, eol, request } = buildCompletionPrompt(context, localCursor);
+  const result = await provider.request(request, signal);
+  if (signal?.aborted) return { status: "suppressed" };
+  if (result.status !== "completed")
+    return { status: "provider_failure", providerStatus: result.status };
+  if (typeof result.text !== "string") return { status: "invalid" };
+  const { text } = result;
+  if (text === "<|no_completion|>") return { status: "no_edit" };
+  if (!isValidInsertion(text, prefix, suffix, eol)) return { status: "invalid" };
+  return { status: "edit", edit: { offset: cursor, text } };
+}
+
+export async function requestCompletion(
+  context: CompletionContext,
+  provider: ModelProvider,
+  signal?: AbortSignal,
+): Promise<{ offset: number; text: string } | undefined> {
+  const result = await requestCompletionResult(context, provider, signal);
+  return result.status === "edit" ? result.edit : undefined;
 }
