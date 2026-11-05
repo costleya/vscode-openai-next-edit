@@ -1,0 +1,10 @@
+{
+  "name": "next-edit-editor-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "publisher": "costleya",
+  "main": "./extension.cjs",
+  "engines": {
+    "vscode": "^1.105.0"
+  }
+}

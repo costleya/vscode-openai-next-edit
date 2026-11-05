@@ -15,8 +15,9 @@ also pins the local Vite+ toolchain to 1.3.0. Use `vp add`, `vp remove`, and
 `vp update` for dependency changes and commit the resulting `pnpm-lock.yaml`
 with any manifest changes. Use `vp fmt` to apply formatting.
 
-Build configuration can be added when the extension source and runtime
-requirements are defined.
+The pack configuration builds the extension entry as CommonJS and leaves the
+VS Code API external for the extension host. Run `vp run build` to create the
+extension bundle.
 
 ## Tests
 

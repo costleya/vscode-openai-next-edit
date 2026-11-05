@@ -1,24 +1,52 @@
 {
-  "name": "vscode-openai-next-edit",
+  "name": "openai-next-edit",
+  "displayName": "OpenAI Next Edit",
+  "version": "0.1.0",
   "private": true,
+  "description": "Foundation for OpenAI Next Edit for Visual Studio Code.",
+  "categories": [
+    "Other"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/costleya/vscode-openai-next-edit"
+  },
+  "publisher": "costleya",
+  "main": "./dist/extension.cjs",
   "scripts": {
     "lint": "vp lint --deny-warnings",
     "format": "vp fmt",
     "format:check": "vp fmt --check",
     "check": "konsistent validate && konsistent check",
     "prepare": "husky",
-    "duplication": "jscpd --config .jscpd.json --baseline-from-ref main --reporters console"
+    "duplication": "jscpd --config .jscpd.json --baseline-from-ref main --reporters console",
+    "build": "vp pack",
+    "typecheck": "tsc --noEmit",
+    "package:vsix": "vp run build && vsce package --no-dependencies --out openai-next-edit.vsix && node scripts/check-package.cjs openai-next-edit.vsix",
+    "test:editor": "node scripts/verify-editor.cjs"
   },
   "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/vscode": "1.105.0",
     "@vitest/coverage-v8": "5.0.5",
+    "@vscode/vsce": "3.7.1",
     "husky": "9.1.7",
     "jscpd": "5.4.0",
     "konsistent": "1.0.0-beta.13",
+    "typescript": "5.9.3",
     "vite-plus": "1.3.0"
   },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
   "engines": {
     "node": "24.x",
-    "pnpm": "12.8.1"
+    "pnpm": "12.8.1",
+    "vscode": "^1.105.0"
   },
   "packageManager": "pnpm@12.8.1"
 }

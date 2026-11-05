@@ -1,6 +1,11 @@
 import { defineConfig } from "vite-plus";
 
 export default defineConfig({
+  pack: {
+    entry: ["src/extension.ts"],
+    format: "cjs",
+    deps: { neverBundle: ["vscode"] },
+  },
   test: {
     passWithNoTests: true,
     coverage: {
