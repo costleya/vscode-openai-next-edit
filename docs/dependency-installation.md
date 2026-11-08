@@ -1,15 +1,20 @@
 # Install dependencies
 
-From a clean checkout, use Node.js 24 and pnpm `12.8.1`, as declared in
-`package.json`. Make both available on your PATH.
+Use Node.js 24.
+Install the Vite+ CLI using its [installation guide](https://viteplus.dev/guide/).
+The project declares pnpm `12.8.1` in `package.json`.
 
 Run these commands from the repository root:
 
 ```sh
-node --version
-pnpm --version
-pnpm install --frozen-lockfile
+vp install --frozen-lockfile
+vp lint --deny-warnings
+vp fmt --check
 ```
 
+Vite+ invokes pnpm for dependency operations. Commit `package.json` and the
+authoritative `pnpm-lock.yaml` together when changing dependencies with
+`vp add`, `vp remove`, or `vp update`.
+
 The Codex worktree setup uses the same frozen install command and requires
-Node.js and pnpm on its PATH.
+the Vite+ CLI on its PATH.
