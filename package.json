@@ -2,8 +2,6 @@
   "name": "vscode-openai-next-edit",
   "private": true,
   "scripts": {
-    "build": "vp pack",
-    "build:fixture": "vp pack fixtures/extension/extension.ts --out-dir dist-fixture && node scripts/check-extension-bundle.cjs",
     "lint": "vp lint --deny-warnings",
     "format": "vp fmt",
     "format:check": "vp fmt --check"
