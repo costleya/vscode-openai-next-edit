@@ -38,6 +38,19 @@
     "typescript": "5.9.3",
     "vite-plus": "1.3.0"
   },
+  "contributes": {
+    "configuration": {
+      "title": "OpenAI Next Edit",
+      "properties": {
+        "openaiNextEdit.apiKey": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "OpenAI API key. When blank, uses OPENAI_API_KEY from the extension host environment."
+        }
+      }
+    }
+  },
   "activationEvents": [
     "onStartupFinished"
   ],

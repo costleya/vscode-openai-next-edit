@@ -1,0 +1,391 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vite-plus/test";
+import {
+  apiKeyConfiguration,
+  createCredentialProvider,
+  createVSCodeCredentialProvider,
+} from "../../src/credentials/index";
+
+function harness(globalValue: unknown = undefined, environmentValue: unknown = undefined) {
+  let setting = globalValue;
+  let environment = environmentValue;
+  let change = () => {};
+  const unsubscribe = vi.fn();
+  const invalidate = vi.fn();
+  const provider = createCredentialProvider({
+    readGlobalApiKey: () => setting,
+    readEnvironmentApiKey: () => environment,
+    onDidChangeConfiguration: (listener) => {
+      change = listener;
+      return { dispose: unsubscribe };
+    },
+    invalidate,
+  });
+  return {
+    provider,
+    invalidate,
+    unsubscribe,
+    setSetting(value: unknown) {
+      setting = value;
+      change();
+    },
+    setEnvironment(value: unknown) {
+      environment = value;
+    },
+  };
+}
+
+describe("credential provider", () => {
+  it.each([
+    ["explicit setting", "  setting-key  ", "environment-key", "setting-key"],
+    ["unset setting", undefined, "environment-key", "environment-key"],
+    ["blank setting", "  ", "environment-key", "environment-key"],
+  ])("uses the %s", (_label, setting, environment, expected) => {
+    const { provider } = harness(setting, environment);
+    expect(provider.acquire()).toEqual({ apiKey: expected, revision: 0 });
+    expect(provider.getStatus().state).toBe("ready");
+  });
+
+  it.each([undefined, "", "  "])(
+    "reports missing credentials without interrupting acquisition (%s)",
+    (value) => {
+      const { provider } = harness(value, value);
+      expect(provider.acquire()).toBeUndefined();
+      expect(provider.acquire()).toBeUndefined();
+      expect(provider.getStatus()).toMatchObject({ state: "missing", revision: 0 });
+      expect(provider.getStatus().message).toMatch(/api.?key|credential/i);
+    },
+  );
+
+  it.each([123, {}, "secret\nvalue", "secret value", "secret\u0000value"])(
+    "rejects invalid explicit values without falling back or exposing them",
+    (value) => {
+      const { provider } = harness(value, "environment-key");
+      expect(provider.acquire()).toBeUndefined();
+      expect(provider.getStatus().state).toBe("invalid");
+      expect(provider.getStatus().message).not.toContain(String(value));
+      expect(provider.getStatus().message).not.toContain("environment-key");
+    },
+  );
+
+  it.each([42, "bad\nkey"])("rejects malformed environment credentials", (value) => {
+    const { provider } = harness(undefined, value);
+    expect(provider.acquire()).toBeUndefined();
+    expect(provider.getStatus().state).toBe("invalid");
+    expect(provider.getStatus().message).not.toContain(String(value));
+  });
+
+  it("invalidates old work before publishing or acquiring a changed credential", () => {
+    const h = harness("old-key", "env-key");
+    const events: string[] = [];
+    h.invalidate.mockImplementation(() => events.push("invalidate"));
+    h.provider.onDidChange(() => events.push(`change:${h.provider.acquire()?.apiKey}`));
+    const old = h.provider.acquire()!;
+    h.setSetting("new-key");
+    expect(events).toEqual(["invalidate", "change:new-key"]);
+    expect(h.provider.acquire()).toEqual({ apiKey: "new-key", revision: old.revision + 1 });
+    h.setSetting("");
+    expect(h.provider.acquire()).toEqual({ apiKey: "env-key", revision: old.revision + 2 });
+    expect(h.invalidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("invalidates even when a setting change retains the effective credential", () => {
+    const h = harness("", "env-key");
+    const first = h.provider.acquire()!;
+    h.setSetting("env-key");
+    expect(h.invalidate).toHaveBeenCalledOnce();
+    expect(h.provider.acquire()).toEqual({ apiKey: "env-key", revision: first.revision + 1 });
+  });
+
+  it("fails closed when credential reads or invalidation fail", () => {
+    let change = () => {};
+    const invalidate = vi.fn();
+    const provider = createCredentialProvider({
+      readGlobalApiKey: () => {
+        throw new Error("secret in error");
+      },
+      readEnvironmentApiKey: () => "env-key",
+      onDidChangeConfiguration: (listener) => {
+        change = listener;
+        return { dispose() {} };
+      },
+      invalidate,
+    });
+    expect(provider.acquire()).toBeUndefined();
+    expect(provider.getStatus().state).toBe("unavailable");
+    expect(provider.getStatus().message).not.toContain("secret in error");
+    invalidate.mockImplementation(() => {
+      throw new Error("secret in error");
+    });
+    change();
+    expect(provider.acquire()).toBeUndefined();
+    expect(provider.getStatus().state).toBe("unavailable");
+    provider.dispose();
+  });
+
+  it("fails closed if configuration subscription cannot be registered", () => {
+    const provider = createCredentialProvider({
+      readGlobalApiKey: () => "private-key",
+      readEnvironmentApiKey: () => undefined,
+      onDidChangeConfiguration: () => {
+        throw new Error("private-key");
+      },
+      invalidate: () => {},
+    });
+    expect(provider.acquire()).toBeUndefined();
+    expect(provider.getStatus().state).toBe("unavailable");
+    expect(provider.getStatus().message).not.toContain("private-key");
+    provider.dispose();
+  });
+
+  it("does not revive credentials when invalidation disposes the provider", () => {
+    let change = () => {};
+    let disposeDuringInvalidation = false;
+    const provider = createCredentialProvider({
+      readGlobalApiKey: () => "key",
+      readEnvironmentApiKey: () => undefined,
+      onDidChangeConfiguration: (listener) => {
+        change = listener;
+        return { dispose() {} };
+      },
+      invalidate: () => {
+        if (disposeDuringInvalidation) provider.dispose();
+      },
+    });
+    disposeDuringInvalidation = true;
+    change();
+    expect(provider.getStatus().state).toBe("disposed");
+    expect(provider.acquire()).toBeUndefined();
+  });
+
+  it("fails closed if an outer invalidation fails after a nested setting change", () => {
+    let change = () => {};
+    let setting = "old-key";
+    let calls = 0;
+    const observed: unknown[] = [];
+    const provider = createCredentialProvider({
+      readGlobalApiKey: () => setting,
+      readEnvironmentApiKey: () => undefined,
+      onDidChangeConfiguration: (listener) => {
+        change = listener;
+        return { dispose() {} };
+      },
+      invalidate: () => {
+        calls++;
+        observed.push(provider.acquire());
+        if (calls === 1) {
+          setting = "nested-key";
+          change();
+          observed.push(provider.acquire());
+          throw new Error("private failure");
+        }
+      },
+    });
+    change();
+    expect(observed).toEqual([undefined, undefined, undefined]);
+    expect(provider.acquire()).toBeUndefined();
+    expect(provider.getStatus().state).toBe("unavailable");
+    expect(provider.getStatus().message).not.toContain("private failure");
+  });
+
+  it("publishes the latest credential only after nested invalidations finish", () => {
+    let change = () => {};
+    let setting = "old-key";
+    let calls = 0;
+    const observed: unknown[] = [];
+    const provider = createCredentialProvider({
+      readGlobalApiKey: () => setting,
+      readEnvironmentApiKey: () => undefined,
+      onDidChangeConfiguration: (listener) => {
+        change = listener;
+        return { dispose() {} };
+      },
+      invalidate: () => {
+        calls++;
+        observed.push(provider.acquire());
+        if (calls === 1) {
+          setting = "latest-key";
+          change();
+          observed.push(provider.acquire());
+        }
+      },
+    });
+    change();
+    expect(observed).toEqual([undefined, undefined, undefined]);
+    expect(provider.acquire()).toEqual({ apiKey: "latest-key", revision: 2 });
+  });
+
+  it.each([false, true])(
+    "keeps disposal final when a credential read reenters disposal (throws: %s)",
+    (throws) => {
+      let change = () => {};
+      let disposeDuringRead = false;
+      const provider = createCredentialProvider({
+        readGlobalApiKey: () => {
+          if (disposeDuringRead) {
+            provider.dispose();
+            if (throws) throw new Error("private read error");
+          }
+          return "key";
+        },
+        readEnvironmentApiKey: () => undefined,
+        onDidChangeConfiguration: (listener) => {
+          change = listener;
+          return { dispose() {} };
+        },
+        invalidate: () => {},
+      });
+      disposeDuringRead = true;
+      change();
+      expect(provider.getStatus().state).toBe("disposed");
+      expect(provider.acquire()).toBeUndefined();
+    },
+  );
+
+  it.each([false, true])(
+    "discards a credential read superseded by another setting change (throws: %s)",
+    (throws) => {
+      let change = () => {};
+      let triggerNested = false;
+      let setting = "old-key";
+      const provider = createCredentialProvider({
+        readGlobalApiKey: () => {
+          if (triggerNested) {
+            triggerNested = false;
+            setting = "new-key";
+            change();
+            if (throws) throw new Error("private read error");
+            return "stale-key";
+          }
+          return setting;
+        },
+        readEnvironmentApiKey: () => undefined,
+        onDidChangeConfiguration: (listener) => {
+          change = listener;
+          return { dispose() {} };
+        },
+        invalidate: () => {},
+      });
+      triggerNested = true;
+      change();
+      expect(provider.acquire()).toEqual({ apiKey: "new-key", revision: 2 });
+      expect(provider.getStatus().state).toBe("ready");
+    },
+  );
+
+  it("deduplicates rejected credentials and ignores stale authentication failures", () => {
+    const h = harness("old-key");
+    const listener = vi.fn();
+    h.provider.onDidChange(listener);
+    const old = h.provider.acquire()!;
+    h.provider.reportAuthenticationFailure(old.revision);
+    h.provider.reportAuthenticationFailure(old.revision);
+    expect(h.provider.getStatus().state).toBe("rejected");
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(h.provider.getStatus())).not.toContain("old-key");
+    h.setSetting("new-key");
+    const current = h.provider.acquire()!;
+    h.provider.reportAuthenticationFailure(old.revision);
+    expect(h.provider.getStatus().state).toBe("ready");
+    h.provider.reportAuthenticationFailure(current.revision);
+    expect(h.provider.getStatus().state).toBe("rejected");
+  });
+
+  it("keeps lifecycle operations safe when observers or cleanup throw", () => {
+    let change = () => {};
+    const provider = createCredentialProvider({
+      readGlobalApiKey: () => "key",
+      readEnvironmentApiKey: () => undefined,
+      onDidChangeConfiguration: (listener) => {
+        change = listener;
+        return {
+          dispose: () => {
+            throw new Error("cleanup failure");
+          },
+        };
+      },
+      invalidate: () => {
+        throw new Error("invalidation failure");
+      },
+    });
+    provider.onDidChange(() => {
+      throw new Error("observer failure");
+    });
+    const other = vi.fn();
+    provider.onDidChange(other);
+    expect(() => change()).not.toThrow();
+    expect(other).toHaveBeenCalledOnce();
+    expect(provider.acquire()).toBeUndefined();
+    expect(() => provider.dispose()).not.toThrow();
+    expect(() => provider.dispose()).not.toThrow();
+    change();
+    provider.reportAuthenticationFailure(0);
+    expect(provider.getStatus().state).toBe("disposed");
+  });
+
+  it("unsubscribes listeners and prevents acquisition after disposal", () => {
+    const h = harness("key");
+    const listener = vi.fn();
+    const subscription = h.provider.onDidChange(listener);
+    subscription.dispose();
+    h.setSetting("another-key");
+    expect(listener).not.toHaveBeenCalled();
+    h.provider.dispose();
+    expect(h.unsubscribe).toHaveBeenCalledOnce();
+    expect(h.provider.acquire()).toBeUndefined();
+    expect(h.provider.getStatus().state).toBe("disposed");
+  });
+});
+
+describe("VS Code credential adapter", () => {
+  it("only reads the user or machine setting and ignores unrelated changes", () => {
+    let listener: (event: {
+      affectsConfiguration: (section: string) => boolean;
+    }) => void = () => {};
+    const inspect = vi.fn(() => ({
+      globalValue: undefined,
+      workspaceValue: "workspace-secret",
+      workspaceFolderValue: "folder-secret",
+    }));
+    const host = {
+      getConfiguration: vi.fn(() => ({ inspect })),
+      onDidChangeConfiguration: (callback: typeof listener) => {
+        listener = callback;
+        return { dispose() {} };
+      },
+    };
+    const invalidate = vi.fn();
+    const provider = createVSCodeCredentialProvider(
+      host,
+      { OPENAI_API_KEY: "environment-key" },
+      invalidate,
+    );
+    expect(provider.acquire()?.apiKey).toBe("environment-key");
+    expect(host.getConfiguration).toHaveBeenCalledWith("openaiNextEdit");
+    expect(inspect).toHaveBeenCalledWith("apiKey");
+    listener({ affectsConfiguration: () => false });
+    expect(invalidate).not.toHaveBeenCalled();
+    listener({ affectsConfiguration: (section) => section === "openaiNextEdit.apiKey" });
+    expect(invalidate).toHaveBeenCalledOnce();
+    expect(provider.acquire()).toEqual({ apiKey: "environment-key", revision: 1 });
+    expect(JSON.stringify(provider.getStatus())).not.toMatch(
+      /workspace-secret|folder-secret|environment-key/,
+    );
+  });
+
+  it("registers the machine-scoped API key configuration in the extension manifest", () => {
+    const manifest = JSON.parse(readFileSync("package.json", "utf8"));
+    expect(manifest.contributes.configuration).toEqual(apiKeyConfiguration);
+    expect(manifest.contributes.configuration.properties["openaiNextEdit.apiKey"]).toMatchObject({
+      type: "string",
+      scope: "machine",
+    });
+  });
+
+  it("declares a machine-scoped API key setting", () => {
+    expect(apiKeyConfiguration.properties["openaiNextEdit.apiKey"]).toMatchObject({
+      scope: "machine",
+      type: "string",
+    });
+  });
+});
