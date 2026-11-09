@@ -9,3 +9,5 @@ node_modules/
 *.vsix
 
 /dist/
+/dist-fixture/
+/fixtures/editor/dist/

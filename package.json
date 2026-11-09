@@ -22,9 +22,10 @@
     "prepare": "husky",
     "duplication": "jscpd --config .jscpd.json --baseline-from-ref main --reporters console",
     "build": "vp pack",
+    "build:fixture": "vp pack fixtures/editor/extension.ts fixtures/editor/run.ts --format cjs --out-dir fixtures/editor/dist --clean",
     "typecheck": "tsc --noEmit",
-    "package:vsix": "vp run build && vsce package --no-dependencies --out openai-next-edit.vsix && node scripts/check-package.cjs openai-next-edit.vsix",
-    "test:editor": "node scripts/verify-editor.cjs"
+    "package:vsix": "vp run build && vsce package --no-dependencies --out openai-next-edit.vsix && node scripts/check-package.ts openai-next-edit.vsix",
+    "test:editor": "vp run build:fixture && node scripts/verify-editor.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "types": ["node", "vscode"]
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "fixtures/editor/**/*.ts", "scripts/**/*.ts"]
 }

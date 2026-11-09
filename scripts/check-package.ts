@@ -1,6 +1,6 @@
-const { execFileSync } = require("node:child_process");
+import { execFileSync } from "node:child_process";
 const archive = process.argv[2];
-if (!archive) throw new Error("Usage: node scripts/check-package.cjs <archive.vsix>");
+if (!archive) throw new Error("Usage: node scripts/check-package.ts <archive.vsix>");
 const entries = execFileSync("unzip", ["-Z1", archive], { encoding: "utf8" }).trim().split("\n");
 const allowed = new Set([
   "[Content_Types].xml",

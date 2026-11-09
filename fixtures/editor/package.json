@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "publisher": "costleya",
-  "main": "./extension.cjs",
+  "main": "./dist/extension.cjs",
   "engines": {
     "vscode": "^1.105.0"
   }

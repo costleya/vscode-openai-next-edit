@@ -1,13 +1,13 @@
-const { spawnSync } = require("node:child_process");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
-const crypto = require("node:crypto");
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as crypto from "node:crypto";
 
 const vsix = process.argv[2];
 const cli = process.argv[3] || "code";
 if (!vsix || !fs.existsSync(vsix))
-  throw new Error("Usage: node scripts/verify-editor.cjs <release.vsix> [code-cli]");
+  throw new Error("Usage: node scripts/verify-editor.ts <release.vsix> [code-cli]");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "next-edit-host-"));
 const workspace = path.join(root, "workspace");
 fs.mkdirSync(workspace);
@@ -25,7 +25,7 @@ const profile = [
 const env = { ...process.env };
 delete env.OPENAI_API_KEY;
 delete env.ELECTRON_RUN_AS_NODE;
-function run(args) {
+function run(args: string[]): void {
   const result = spawnSync(cli, [...profile, ...args], { env, encoding: "utf8", timeout: 120000 });
   process.stdout.write(result.stdout || "");
   process.stderr.write(result.stderr || "");
@@ -41,13 +41,20 @@ run([
   "--skip-release-notes",
   "--disable-workspace-trust",
   `--extensionDevelopmentPath=${path.resolve("fixtures/editor")}`,
-  `--extensionTestsPath=${path.resolve("fixtures/editor/run.cjs")}`,
+  `--extensionTestsPath=${path.resolve("fixtures/editor/dist/run.cjs")}`,
   workspace,
 ]);
 const receipt = path.join(workspace, "receipt.json");
 if (!fs.existsSync(receipt)) throw new Error("Extension host did not write its receipt");
-const evidence = JSON.parse(fs.readFileSync(receipt, "utf8"));
-if (evidence.status !== "passed") throw new Error("Extension host fixture failed");
-evidence.vsixSha256 = crypto.createHash("sha256").update(fs.readFileSync(vsix)).digest("hex");
-fs.writeFileSync(receipt, JSON.stringify(evidence, null, 2));
-console.log(JSON.stringify(evidence, null, 2));
+const evidence: unknown = JSON.parse(fs.readFileSync(receipt, "utf8"));
+if (
+  typeof evidence !== "object" ||
+  evidence === null ||
+  !("status" in evidence) ||
+  evidence.status !== "passed"
+)
+  throw new Error("Extension host fixture failed");
+const result: Record<string, unknown> = { ...evidence };
+result.vsixSha256 = crypto.createHash("sha256").update(fs.readFileSync(vsix)).digest("hex");
+fs.writeFileSync(receipt, JSON.stringify(result, null, 2));
+console.log(JSON.stringify(result, null, 2));

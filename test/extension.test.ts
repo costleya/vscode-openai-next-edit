@@ -50,7 +50,7 @@ const api = vi.hoisted(() => {
 
 vi.mock("vscode", () => api);
 
-import { activate, createFoundation, deactivate } from "./extension";
+import { activate, createFoundation, deactivate } from "../src/extension";
 
 afterEach(() => {
   deactivate();
