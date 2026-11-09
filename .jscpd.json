@@ -1,0 +1,28 @@
+{
+  "pattern": "src/**/*",
+  "minLines": 5,
+  "minTokens": 50,
+  "mode": "mild",
+  "threshold": 1,
+  "gitignore": true,
+  "ignore": [
+    "**/test/**",
+    "**/tests/**",
+    "**/__tests__/**",
+    "**/__mocks__/**",
+    "**/fixtures/**",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/*.story.*",
+    "**/*.stories.*",
+    "**/stories/**",
+    "**/generated/**",
+    "**/*.generated.*",
+    "**/*.d.ts",
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/out/**",
+    "**/coverage/**"
+  ]
+}

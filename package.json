@@ -6,11 +6,13 @@
     "format": "vp fmt",
     "format:check": "vp fmt --check",
     "check": "konsistent validate && konsistent check",
-    "prepare": "husky"
+    "prepare": "husky",
+    "duplication": "jscpd --config .jscpd.json --baseline-from-ref main --reporters console"
   },
   "devDependencies": {
     "@vitest/coverage-v8": "5.0.5",
     "husky": "9.1.7",
+    "jscpd": "5.4.0",
     "konsistent": "1.0.0-beta.13",
     "vite-plus": "1.3.0"
   },

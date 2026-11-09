@@ -42,3 +42,19 @@ and hook execution after opening a fresh trusted Codex session. Playwright
 testing MCP tools were also unavailable and are outside the configured
 integrations. Before assigning browser work, check for the testing tools
 required by the workflow in the active session.
+
+# Duplication check
+
+Use Vite+ for the repository workflows. After installing dependencies with `vp install`, run the applicable checks with `vp run lint`, `vp run format:check`, and `vp run check`.
+
+Before completing or committing production, infrastructure, operational, dependency, or shared-tooling changes, run:
+
+```sh
+vp run duplication
+```
+
+The pinned local jscpd detector scans `src/` using mild matching, with a minimum of 5 lines and 50 tokens. Tests, fixtures, stories, generated files (including declaration files), dependencies, and build output are excluded by `.jscpd.json`. An empty production source tree passes. Duplication above 1% or a detector error fails the check and must be resolved.
+
+The command compares clone fingerprints against an ephemeral baseline built from the local `main` ref, which must exist. Report each new clone advisory to the owner for refactoring or an explanation of intentional repetition; advisories do not change the detector's pass/fail result. Documentation-only and agent-policy-only changes may skip this check.
+
+The console reporter does not persist a source report. This is a required contributor and agent engineering check. It does not install a commit hook or add a CI workflow.

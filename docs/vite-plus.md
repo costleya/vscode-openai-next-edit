@@ -46,5 +46,6 @@ Confirm `git config --get core.hooksPath` prints `.husky/_`.
 The pre-commit hook runs `vp test run --coverage`, requiring 100% line and
 branch coverage for each production JavaScript or TypeScript file under `src/`,
 including files not imported by tests. Declaration and test files are excluded.
-The command requires tests; the repository currently has no production source
-or tests. CI coverage enforcement must be added when CI is configured.
+An empty source tree with no tests passes; untested production files still fail
+the per-file coverage thresholds. CI coverage enforcement must be added when CI
+is configured.

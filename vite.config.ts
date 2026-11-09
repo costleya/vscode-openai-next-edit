@@ -2,6 +2,7 @@ import { defineConfig } from "vite-plus";
 
 export default defineConfig({
   test: {
+    passWithNoTests: true,
     coverage: {
       provider: "v8",
       include: ["src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"],
