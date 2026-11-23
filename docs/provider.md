@@ -1,0 +1,32 @@
+# Luna provider
+
+The provider sends a single foreground request to the OpenAI Responses API. It
+requests `gpt-6-luna`, reasoning effort `none`, and Fast mode (`service_tier: "fast"`).
+The request disables streaming and response storage. The provider reads
+the complete response before returning any text.
+
+The extension supplies a credential getter backed by its configured settings or
+the inherited environment. The provider reads the credential when a request
+starts, so queued and subsequent requests use the current credential. The
+extension can abort obsolete work when settings change or it deactivates.
+
+Each provider instance admits one active request and one queued request.
+Requests beyond that limit return `busy`. The deadline defaults to 30 seconds
+and includes time spent in the queue. Composition can set it through
+`timeoutMs`. A caller can pass an `AbortSignal` to
+cancel either active or queued work. Each request has its own response and
+cancellation state. Node's fetch transport manages connection reuse. The next
+request can proceed after a cancellation or connection failure.
+
+Completed outcomes carry raw text for the completion or next-edit caller to
+interpret. The caller owns prompt construction, output validation, and
+recognizing a valid no-edit result. Provider outcomes expose token and cache
+counts when available. Failure outcomes expose a typed category and, where
+applicable, the HTTP status. Avoid logging the returned text, prompt, credential,
+or upstream error body.
+
+Live project access and effective service tier require verification with an
+authorized API credential.
+
+- [GPT-6 Luna model](https://developers.openai.com/api/docs/models/gpt-6-luna)
+- [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode)
