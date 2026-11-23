@@ -1,7 +1,3 @@
-
-# BEGIN s-obvious-dev-plugins serena
-/.serena/
-# END s-obvious-dev-plugins serena
 node_modules/
 
 /coverage/
@@ -11,3 +7,7 @@ node_modules/
 /dist/
 /dist-fixture/
 /fixtures/editor/dist/
+
+# BEGIN s-obvious-dev-plugins serena
+/.serena/
+# END s-obvious-dev-plugins serena

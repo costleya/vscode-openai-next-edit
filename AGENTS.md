@@ -1,4 +1,10 @@
 
+## Duplication check
+
+Run `vp run duplication` before completing or committing production, infrastructure, operational, dependency, or shared-tooling changes, alongside the other applicable checks. Documentation-only and agent-policy-only changes may skip it. The check requires a local `main` ref for its baseline.
+
+Fix detector errors and duplication above the 1% limit before completion. Report new clone advisories against `main` to the owner for refactoring or an explanation of intentional repetition; an advisory alone does not fail the check. See `CONTRIBUTING.md` for scope and behavior.
+
 <!-- BEGIN s-obvious-dev-plugins -->
 ### Code navigation
 
@@ -20,9 +26,3 @@ If the selected tool fails, is unavailable, or cannot express the task, briefly 
 
 An empty result is not a tool failure or proof of inapplicability. When the source language is unknown, omit `--lang` initially so ast-grep infers it from file extensions instead of guessing a language that excludes source. Before switching tools after an empty ast-grep result, use `--inspect summary` to distinguish zero scanned files from scanned files with no matches. For zero scanned files, correct path, language, or ignore configuration using tool diagnostics and focused known configuration. For scanned files with no matches, simplify or broaden the AST pattern within the relevant scope. If a valid structural search still yields no matches, report that evidence and explain why a focused source read or literal fallback is needed. Do not use an empty probe to justify doing the initial structural discovery with regex or source enumeration.
 <!-- END s-obvious-dev-plugins -->
-
-## Duplication check
-
-Run `vp run duplication` before completing or committing production, infrastructure, operational, dependency, or shared-tooling changes, alongside the other applicable checks. Documentation-only and agent-policy-only changes may skip it. The check requires a local `main` ref for its baseline.
-
-Fix detector errors and duplication above the 1% limit before completion. Report new clone advisories against `main` to the owner for refactoring or an explanation of intentional repetition; an advisory alone does not fail the check. See `CONTRIBUTING.md` for scope and behavior.
