@@ -59,6 +59,9 @@ export interface ContextOptions {
   related?: number;
 }
 
+export const defaultActivePrefixCodeUnits = 24_000;
+export const defaultActiveSuffixCodeUnits = 8_000;
+
 const newFileExclusionPatterns = [
   ".env",
   ".env.*",
@@ -225,8 +228,16 @@ export async function collectContext(
     return undefined;
   const loc = location(active.uri, roots)!;
   const cursor = boundary(active.text, active.cursor, -1);
-  const start = boundary(active.text, cursor - budget(options.before, 24000), 1);
-  const end = boundary(active.text, cursor + budget(options.after, 8000), -1);
+  const start = boundary(
+    active.text,
+    cursor - budget(options.before, defaultActivePrefixCodeUnits),
+    1,
+  );
+  const end = boundary(
+    active.text,
+    cursor + budget(options.after, defaultActiveSuffixCodeUnits),
+    -1,
+  );
   const documents = host.getOpenDocuments();
   const recent = host.getRecent();
   const ordered = [...recent, ...documents.map((doc) => doc.uri)];

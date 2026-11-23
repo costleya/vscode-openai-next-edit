@@ -1,7 +1,9 @@
-# Luna provider
+# Model provider
 
-The provider sends a single foreground request to the OpenAI Responses API. It
-requests `gpt-6-luna`, reasoning effort `none`, and Fast mode (`service_tier: "fast"`).
+The provider sends a single foreground request to the OpenAI Responses API.
+`createModelProvider` defaults to `gpt-6-luna`. Pass `model` when creating the
+provider to select another model that supports reasoning effort `none` and Fast
+mode (`service_tier: "fast"`).
 The request disables streaming and response storage. The provider reads
 the complete response before returning any text.
 

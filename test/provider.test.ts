@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { createLunaProvider } from "../src/provider/index";
+import { createModelProvider } from "../src/provider/index";
 
 const completed = (text = "hello") => ({
   status: "completed",
@@ -23,7 +23,7 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 
-describe("Luna provider", () => {
+describe("model provider", () => {
   it("sends fixed Responses settings, rotates credentials, and returns repeated results and usage", async () => {
     let key = "first-secret";
     const fetch = vi
@@ -40,7 +40,7 @@ describe("Luna provider", () => {
         }),
       )
       .mockResolvedValueOnce(response(completed("again")));
-    const provider = createLunaProvider({ getApiKey: () => key, fetch });
+    const provider = createModelProvider({ getApiKey: () => key, fetch });
     expect(
       await provider.request({ input: "prompt", instructions: "guide", maxOutputTokens: 20 }),
     ).toMatchObject({
@@ -72,12 +72,23 @@ describe("Luna provider", () => {
     );
   });
 
+  it("sends the model supplied at provider creation", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(response(completed()));
+    const provider = createModelProvider({ getApiKey: () => "key", model: "test-model", fetch });
+
+    await provider.request({ input: "prompt" });
+
+    expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body))).toMatchObject({
+      model: "test-model",
+    });
+  });
+
   it.each([
     [401, "authentication"],
     [429, "rate_limited"],
     [500, "api_error"],
   ] as const)("classifies HTTP %i", async (code, status) => {
-    const provider = createLunaProvider({
+    const provider = createModelProvider({
       getApiKey: () => "secret",
       fetch: vi.fn().mockResolvedValue(response({ error: { message: "secret" } }, code)),
     });
@@ -108,7 +119,7 @@ describe("Luna provider", () => {
     ],
     [{ status: "completed", output: "invalid" }, "malformed"],
   ] as const)("classifies response envelope as %s", async (body, status) => {
-    const provider = createLunaProvider({
+    const provider = createModelProvider({
       getApiKey: () => "key",
       fetch: vi.fn().mockResolvedValue(response(body)),
     });
@@ -120,7 +131,7 @@ describe("Luna provider", () => {
       .fn<typeof globalThis.fetch>()
       .mockRejectedValueOnce(new Error("disconnect"))
       .mockResolvedValueOnce(response(completed()));
-    const provider = createLunaProvider({ getApiKey: () => "key", fetch });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
     expect(await provider.request({ input: "x" })).toMatchObject({ status: "transport_error" });
     expect(await provider.request({ input: "y" })).toMatchObject({ status: "completed" });
     expect(fetch).toHaveBeenCalledTimes(2);
@@ -132,7 +143,7 @@ describe("Luna provider", () => {
       .fn<typeof globalThis.fetch>()
       .mockReturnValueOnce(pending.promise)
       .mockResolvedValue(response(completed("next")));
-    const provider = createLunaProvider({ getApiKey: () => "key", fetch });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
     const activeAbort = new AbortController();
     const queuedAbort = new AbortController();
     const active = provider.request({ input: "active" }, activeAbort.signal);
@@ -157,7 +168,7 @@ describe("Luna provider", () => {
         .fn<typeof globalThis.fetch>()
         .mockReturnValueOnce(new Promise(() => {}))
         .mockResolvedValueOnce(response(completed()));
-      const provider = createLunaProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
+      const provider = createModelProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
       const first = provider.request({ input: "x" });
       await vi.advanceTimersByTimeAsync(10);
       expect(await first).toMatchObject({ status: "timeout" });
@@ -171,7 +182,7 @@ describe("Luna provider", () => {
     const fetch = vi
       .fn<typeof globalThis.fetch>()
       .mockResolvedValue({ ok: true, json: () => body.promise } as Response);
-    const provider = createLunaProvider({ getApiKey: () => "key", fetch });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
     const controller = new AbortController();
     const result = provider.request({ input: "x" }, controller.signal);
     await Promise.resolve();
@@ -182,9 +193,9 @@ describe("Luna provider", () => {
 
   it("reports invalid JSON and missing credentials without exposing credentials", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response("{broken"));
-    const provider = createLunaProvider({ getApiKey: () => "key", fetch });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
     expect(await provider.request({ input: "x" })).toMatchObject({ status: "malformed" });
-    const noKey = createLunaProvider({ getApiKey: () => undefined, fetch });
+    const noKey = createModelProvider({ getApiKey: () => undefined, fetch });
     expect(await noKey.request({ input: "x" })).toMatchObject({ status: "authentication" });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -193,7 +204,7 @@ describe("Luna provider", () => {
     vi.useFakeTimers();
     try {
       const fetch = vi.fn<typeof globalThis.fetch>().mockReturnValue(new Promise(() => {}));
-      const provider = createLunaProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
+      const provider = createModelProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
       const first = provider.request({ input: "first" });
       const second = provider.request({ input: "second" });
       await vi.advanceTimersByTimeAsync(10);
@@ -214,7 +225,7 @@ describe("Luna provider", () => {
         .fn<typeof globalThis.fetch>()
         .mockResolvedValueOnce({ ok: true, json: () => body.promise } as Response)
         .mockResolvedValueOnce(response(completed("queued")));
-      const provider = createLunaProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
+      const provider = createModelProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
       const first = provider.request({ input: "first" });
       await Promise.resolve();
       now = 5;
@@ -237,7 +248,7 @@ describe("Luna provider", () => {
       let now = 0;
       vi.spyOn(performance, "now").mockImplementation(() => now);
       const fetch = vi.fn<typeof globalThis.fetch>().mockReturnValue(new Promise(() => {}));
-      const provider = createLunaProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
+      const provider = createModelProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
       const controller = new AbortController();
       const result = provider.request({ input: "x" }, controller.signal);
       now = 11;
@@ -268,7 +279,7 @@ describe("Luna provider", () => {
       content: [{ type: "output_text", text: "x" }, { type: "unknown" }],
     },
   ])("rejects malformed message envelopes", async (message) => {
-    const provider = createLunaProvider({
+    const provider = createModelProvider({
       getApiKey: () => "key",
       fetch: vi.fn().mockResolvedValue(response({ status: "completed", output: [message] })),
     });
@@ -290,7 +301,7 @@ describe("Luna provider", () => {
       .mockResolvedValueOnce(
         response({ status: "completed", output: [{ type: "reasoning" }, message] }),
       );
-    const provider = createLunaProvider({ getApiKey: () => "key", fetch });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
     expect(await provider.request({ input: "x" })).toMatchObject({ status: "malformed" });
     expect(await provider.request({ input: "x" })).toMatchObject({
       status: "completed",
@@ -320,7 +331,7 @@ describe("Luna provider", () => {
       if (!address || typeof address === "string") throw new Error("No loopback address");
       const fetch: typeof globalThis.fetch = (_url, init) =>
         globalThis.fetch(`http://127.0.0.1:${address.port}/responses`, init);
-      const provider = createLunaProvider({ getApiKey: () => "loopback-only", fetch });
+      const provider = createModelProvider({ getApiKey: () => "loopback-only", fetch });
       expect(await provider.request({ input: "one" })).toMatchObject({ status: "completed" });
       expect(await provider.request({ input: "two" })).toMatchObject({ status: "completed" });
       expect(await provider.request({ input: "three" })).toMatchObject({
@@ -348,7 +359,7 @@ describe("Luna provider", () => {
         body: { cancel: cancelError },
       } as unknown as Response)
       .mockReturnValueOnce(pending.promise);
-    const provider = createLunaProvider({ getApiKey: () => "key", fetch });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
     expect(await provider.request({ input: "error" })).toMatchObject({ status: "api_error" });
     expect(cancelError).toHaveBeenCalledOnce();
     const controller = new AbortController();
@@ -383,7 +394,7 @@ describe("Luna provider", () => {
     },
     { status: "completed", output: [] },
   ])("rejects invalid response structures", async (body) => {
-    const provider = createLunaProvider({
+    const provider = createModelProvider({
       getApiKey: () => "key",
       fetch: vi.fn().mockResolvedValue(response(body)),
     });
@@ -394,7 +405,7 @@ describe("Luna provider", () => {
     const fetch = vi
       .fn<typeof globalThis.fetch>()
       .mockResolvedValue(response({ ...completed(), usage: {} }));
-    const provider = createLunaProvider({ getApiKey: () => "key", fetch });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
     const controller = new AbortController();
     controller.abort();
     expect(await provider.request({ input: "x" }, controller.signal)).toMatchObject({
@@ -412,7 +423,7 @@ describe("Luna provider", () => {
     vi.stubGlobal("fetch", fetchMock);
     try {
       expect(
-        await createLunaProvider({ getApiKey: () => "key" }).request({ input: "x" }),
+        await createModelProvider({ getApiKey: () => "key" }).request({ input: "x" }),
       ).toMatchObject({ status: "completed" });
     } finally {
       vi.unstubAllGlobals();
@@ -431,7 +442,7 @@ describe("Luna provider", () => {
         status: 500,
         body: { cancel: () => Promise.reject(new Error("closed")) },
       } as unknown as Response);
-    const provider = createLunaProvider({ getApiKey: () => "key", fetch });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
     expect(await provider.request({ input: "x" })).toMatchObject({ status: "transport_error" });
     expect(await provider.request({ input: "x" })).toMatchObject({ status: "api_error" });
     await Promise.resolve();

@@ -24,7 +24,18 @@ export type ProviderOutcome = {
 };
 
 type Request = { input: string; instructions?: string; maxOutputTokens?: number };
-type Options = { getApiKey: () => string | undefined; fetch?: typeof fetch; timeoutMs?: number };
+type Options = {
+  getApiKey: () => string | undefined;
+  model?: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+};
+
+export type ModelProvider = {
+  request(input: Request, signal?: AbortSignal): Promise<ProviderOutcome>;
+};
+
+const defaultModel = "gpt-6-luna";
 
 type Job = { run: () => void };
 
@@ -80,7 +91,8 @@ function parse(data: unknown): ProviderOutcome {
   return found ? { status: "completed", text, ...extra } : { status: "malformed", ...extra };
 }
 
-export function createLunaProvider(options: Options) {
+export function createModelProvider(options: Options): ModelProvider {
+  const model = options.model ?? defaultModel;
   let active: Job | undefined;
   let queued: Job | undefined;
   function advance(job: Job) {
@@ -134,7 +146,7 @@ export function createLunaProvider(options: Options) {
                   method: "POST",
                   headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
                   body: JSON.stringify({
-                    model: "gpt-6-luna",
+                    model,
                     input: input.input,
                     instructions: input.instructions,
                     max_output_tokens: input.maxOutputTokens,
