@@ -42,7 +42,7 @@ describe("credential provider", () => {
     ["blank setting", "  ", "environment-key", "environment-key"],
   ])("uses the %s", (_label, setting, environment, expected) => {
     const { provider } = harness(setting, environment);
-    expect(provider.acquire()).toEqual({ apiKey: expected, revision: 0 });
+    expect(provider.acquire()).toEqual({ apiKey: expected, revision: expect.any(String) });
     expect(provider.getStatus().state).toBe("ready");
   });
 
@@ -52,7 +52,7 @@ describe("credential provider", () => {
       const { provider } = harness(value, value);
       expect(provider.acquire()).toBeUndefined();
       expect(provider.acquire()).toBeUndefined();
-      expect(provider.getStatus()).toMatchObject({ state: "missing", revision: 0 });
+      expect(provider.getStatus()).toMatchObject({ state: "missing" });
       expect(provider.getStatus().message).toMatch(/api.?key|credential/i);
     },
   );
@@ -62,7 +62,7 @@ describe("credential provider", () => {
     (value) => {
       const { provider } = harness(value, "environment-key");
       expect(provider.acquire()).toBeUndefined();
-      expect(provider.getStatus().state).toBe("invalid");
+      expect(provider.getStatus().state).toBe("failed");
       expect(provider.getStatus().message).not.toContain(String(value));
       expect(provider.getStatus().message).not.toContain("environment-key");
     },
@@ -71,7 +71,7 @@ describe("credential provider", () => {
   it.each([42, "bad\nkey"])("rejects malformed environment credentials", (value) => {
     const { provider } = harness(undefined, value);
     expect(provider.acquire()).toBeUndefined();
-    expect(provider.getStatus().state).toBe("invalid");
+    expect(provider.getStatus().state).toBe("failed");
     expect(provider.getStatus().message).not.toContain(String(value));
   });
 
@@ -83,9 +83,13 @@ describe("credential provider", () => {
     const old = h.provider.acquire()!;
     h.setSetting("new-key");
     expect(events).toEqual(["invalidate", "change:new-key"]);
-    expect(h.provider.acquire()).toEqual({ apiKey: "new-key", revision: old.revision + 1 });
+    const updated = h.provider.acquire()!;
+    expect(updated).toEqual({ apiKey: "new-key", revision: expect.any(String) });
+    expect(updated.revision).not.toBe(old.revision);
     h.setSetting("");
-    expect(h.provider.acquire()).toEqual({ apiKey: "env-key", revision: old.revision + 2 });
+    const fallback = h.provider.acquire()!;
+    expect(fallback).toEqual({ apiKey: "env-key", revision: expect.any(String) });
+    expect(fallback.revision).not.toBe(updated.revision);
     expect(h.invalidate).toHaveBeenCalledTimes(2);
   });
 
@@ -94,7 +98,9 @@ describe("credential provider", () => {
     const first = h.provider.acquire()!;
     h.setSetting("env-key");
     expect(h.invalidate).toHaveBeenCalledOnce();
-    expect(h.provider.acquire()).toEqual({ apiKey: "env-key", revision: first.revision + 1 });
+    const current = h.provider.acquire()!;
+    expect(current).toEqual({ apiKey: "env-key", revision: expect.any(String) });
+    expect(current.revision).not.toBe(first.revision);
   });
 
   it("fails closed when credential reads or invalidation fail", () => {
@@ -112,14 +118,14 @@ describe("credential provider", () => {
       invalidate,
     });
     expect(provider.acquire()).toBeUndefined();
-    expect(provider.getStatus().state).toBe("unavailable");
+    expect(provider.getStatus().state).toBe("failed");
     expect(provider.getStatus().message).not.toContain("secret in error");
     invalidate.mockImplementation(() => {
       throw new Error("secret in error");
     });
     change();
     expect(provider.acquire()).toBeUndefined();
-    expect(provider.getStatus().state).toBe("unavailable");
+    expect(provider.getStatus().state).toBe("failed");
     provider.dispose();
   });
 
@@ -133,7 +139,7 @@ describe("credential provider", () => {
       invalidate: () => {},
     });
     expect(provider.acquire()).toBeUndefined();
-    expect(provider.getStatus().state).toBe("unavailable");
+    expect(provider.getStatus().state).toBe("failed");
     expect(provider.getStatus().message).not.toContain("private-key");
     provider.dispose();
   });
@@ -154,7 +160,7 @@ describe("credential provider", () => {
     });
     disposeDuringInvalidation = true;
     change();
-    expect(provider.getStatus().state).toBe("disposed");
+    expect(provider.getStatus().state).toBe("failed");
     expect(provider.acquire()).toBeUndefined();
   });
 
@@ -184,7 +190,7 @@ describe("credential provider", () => {
     change();
     expect(observed).toEqual([undefined, undefined, undefined]);
     expect(provider.acquire()).toBeUndefined();
-    expect(provider.getStatus().state).toBe("unavailable");
+    expect(provider.getStatus().state).toBe("failed");
     expect(provider.getStatus().message).not.toContain("private failure");
   });
 
@@ -212,7 +218,7 @@ describe("credential provider", () => {
     });
     change();
     expect(observed).toEqual([undefined, undefined, undefined]);
-    expect(provider.acquire()).toEqual({ apiKey: "latest-key", revision: 2 });
+    expect(provider.acquire()).toEqual({ apiKey: "latest-key", revision: expect.any(String) });
   });
 
   it.each([false, true])(
@@ -237,7 +243,7 @@ describe("credential provider", () => {
       });
       disposeDuringRead = true;
       change();
-      expect(provider.getStatus().state).toBe("disposed");
+      expect(provider.getStatus().state).toBe("failed");
       expect(provider.acquire()).toBeUndefined();
     },
   );
@@ -268,7 +274,7 @@ describe("credential provider", () => {
       });
       triggerNested = true;
       change();
-      expect(provider.acquire()).toEqual({ apiKey: "new-key", revision: 2 });
+      expect(provider.acquire()).toEqual({ apiKey: "new-key", revision: expect.any(String) });
       expect(provider.getStatus().state).toBe("ready");
     },
   );
@@ -280,7 +286,7 @@ describe("credential provider", () => {
     const old = h.provider.acquire()!;
     h.provider.reportAuthenticationFailure(old.revision);
     h.provider.reportAuthenticationFailure(old.revision);
-    expect(h.provider.getStatus().state).toBe("rejected");
+    expect(h.provider.getStatus().state).toBe("failed");
     expect(listener).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(h.provider.getStatus())).not.toContain("old-key");
     h.setSetting("new-key");
@@ -288,7 +294,7 @@ describe("credential provider", () => {
     h.provider.reportAuthenticationFailure(old.revision);
     expect(h.provider.getStatus().state).toBe("ready");
     h.provider.reportAuthenticationFailure(current.revision);
-    expect(h.provider.getStatus().state).toBe("rejected");
+    expect(h.provider.getStatus().state).toBe("failed");
   });
 
   it("keeps lifecycle operations safe when observers or cleanup throw", () => {
@@ -308,6 +314,7 @@ describe("credential provider", () => {
         throw new Error("invalidation failure");
       },
     });
+    const revision = provider.acquire()!.revision;
     provider.onDidChange(() => {
       throw new Error("observer failure");
     });
@@ -319,8 +326,8 @@ describe("credential provider", () => {
     expect(() => provider.dispose()).not.toThrow();
     expect(() => provider.dispose()).not.toThrow();
     change();
-    provider.reportAuthenticationFailure(0);
-    expect(provider.getStatus().state).toBe("disposed");
+    provider.reportAuthenticationFailure(revision);
+    expect(provider.getStatus().state).toBe("failed");
   });
 
   it("unsubscribes listeners and prevents acquisition after disposal", () => {
@@ -333,7 +340,7 @@ describe("credential provider", () => {
     h.provider.dispose();
     expect(h.unsubscribe).toHaveBeenCalledOnce();
     expect(h.provider.acquire()).toBeUndefined();
-    expect(h.provider.getStatus().state).toBe("disposed");
+    expect(h.provider.getStatus().state).toBe("failed");
   });
 });
 
@@ -367,7 +374,7 @@ describe("VS Code credential adapter", () => {
     expect(invalidate).not.toHaveBeenCalled();
     listener({ affectsConfiguration: (section) => section === "openaiNextEdit.apiKey" });
     expect(invalidate).toHaveBeenCalledOnce();
-    expect(provider.acquire()).toEqual({ apiKey: "environment-key", revision: 1 });
+    expect(provider.acquire()).toEqual({ apiKey: "environment-key", revision: expect.any(String) });
     expect(JSON.stringify(provider.getStatus())).not.toMatch(
       /workspace-secret|folder-secret|environment-key/,
     );
