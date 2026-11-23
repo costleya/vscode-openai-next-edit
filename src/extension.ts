@@ -2,7 +2,6 @@ import * as vscode from "vscode";
 
 export interface FixtureSnapshot {
   uri: string;
-  languageId: string;
   version: number;
   text: string;
   /** UTF-16 offset in text. */
@@ -33,7 +32,6 @@ export function createFoundation(
         const version = document.version;
         const result = await request({
           uri: document.uri.toString(),
-          languageId: document.languageId,
           version,
           text: document.getText(),
           cursor: document.offsetAt(position),

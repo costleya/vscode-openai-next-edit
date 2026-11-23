@@ -68,7 +68,6 @@ describe("extension foundation", () => {
     const listener = api.workspace.onDidChangeTextDocument.mock.calls[0][0];
     const document = {
       uri: { toString: () => "file:///example.ts" },
-      languageId: "typescript",
       version: 7,
       getText: () => "a😀b",
       offsetAt: () => 3,
@@ -80,7 +79,6 @@ describe("extension foundation", () => {
     });
     expect(request).toHaveBeenCalledExactlyOnceWith({
       uri: "file:///example.ts",
-      languageId: "typescript",
       version: 7,
       text: "a😀b",
       cursor: 3,
@@ -115,7 +113,6 @@ describe("extension foundation", () => {
     const provider = api.languages.registerInlineCompletionItemProvider.mock.calls[0][1];
     const document = {
       uri: { toString: () => "file:///empty" },
-      languageId: "text",
       version: 1,
       getText: () => "",
       offsetAt: () => 0,
@@ -137,7 +134,6 @@ describe("extension foundation", () => {
     let text = "original";
     const document = {
       uri: { toString: () => "file:///example.ts" },
-      languageId: "typescript",
       version: 1,
       getText: () => text,
       offsetAt: () => 0,
@@ -146,7 +142,6 @@ describe("extension foundation", () => {
     const pending = provider.provideInlineCompletionItems(document, {});
     expect(request).toHaveBeenCalledExactlyOnceWith({
       uri: "file:///example.ts",
-      languageId: "typescript",
       version: 1,
       text: "original",
       cursor: 0,
@@ -164,7 +159,6 @@ describe("extension foundation", () => {
     const provider = api.languages.registerInlineCompletionItemProvider.mock.calls[0][1];
     const document = {
       uri: { toString: () => "file:///example.ts" },
-      languageId: "typescript",
       version: 1,
       getText: () => "example",
       offsetAt: () => 0,
