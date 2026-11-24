@@ -1,0 +1,217 @@
+import type { ForegroundEdit, ForegroundSnapshot } from "../lifecycle";
+
+/** Activation owns the setting contribution and must use this default. */
+export const ANTICIPATION_CONFIGURATION = {
+  "openaiNextEdit.anticipation": {
+    type: "boolean",
+    default: false,
+    description: "Anticipate nearby edits using additional API requests.",
+  },
+} as const;
+
+export interface AnticipationHost<Request> {
+  snapshot(): ForegroundSnapshot | undefined;
+  enabled(): boolean;
+  foregroundBusy(): boolean;
+  /** Include all automatic-request policy, including the post-acceptance guard. */
+  eligible(snapshot: ForegroundSnapshot): boolean;
+  prepare(
+    target: ForegroundSnapshot,
+    signal: AbortSignal,
+  ): Promise<{ key: string; request: Request } | undefined>;
+  request(
+    request: Request,
+    target: ForegroundSnapshot,
+    signal: AbortSignal,
+  ): Promise<ForegroundEdit | undefined>;
+  now?(): number;
+}
+
+function eligible(s: ForegroundSnapshot | undefined): s is ForegroundSnapshot {
+  if (!s) return false;
+  const blockers = [
+    s.snoozed,
+    s.excluded,
+    s.readOnly,
+    s.multilineSelection,
+    s.snippetActive,
+    s.tooLarge,
+    s.recentBulkEdit,
+  ];
+  return (
+    s.enabled &&
+    s.focused &&
+    s.supported &&
+    !blockers.some(Boolean) &&
+    Number.isSafeInteger(s.version) &&
+    Number.isSafeInteger(s.cursor) &&
+    s.cursor >= 0 &&
+    s.cursor <= s.text.length &&
+    s.selection.start === s.cursor &&
+    s.selection.end === s.cursor
+  );
+}
+
+function capture(snapshot: ForegroundSnapshot): ForegroundSnapshot {
+  return Object.freeze({ ...snapshot, selection: Object.freeze({ ...snapshot.selection }) });
+}
+
+function same(a: ForegroundSnapshot, b: ForegroundSnapshot | undefined): boolean {
+  if (!eligible(b)) return false;
+  const { selection: aSelection, ...aFields } = a;
+  const { selection: bSelection, ...bFields } = b;
+  return (
+    aSelection.start === bSelection.start &&
+    aSelection.end === bSelection.end &&
+    (Object.keys(aFields) as (keyof typeof aFields)[]).every((key) => aFields[key] === bFields[key])
+  );
+}
+
+/** One nearby prediction, one request, and a short lifetime per speculation. */
+export function createAnticipationCoordinator<Request>(host: AnticipationHost<Request>) {
+  let disposed = false;
+  let entry:
+    | {
+        base: ForegroundSnapshot;
+        target: ForegroundSnapshot;
+        controller: AbortController;
+        expires: number;
+        key?: string;
+        edit?: ForegroundEdit;
+      }
+    | undefined;
+  const counts = { hits: 0, misses: 0, extraRequests: 0, remainingWaitMs: 0 };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const now = () => host.now?.() ?? performance.now();
+  function invalidate() {
+    const old = entry;
+    entry = undefined;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    old?.controller.abort();
+  }
+  function current(value: NonNullable<typeof entry>, allowForeground = false): boolean {
+    const snapshot = host.snapshot();
+    const live = snapshot && capture(snapshot);
+    return (
+      !disposed &&
+      entry === value &&
+      !value.controller.signal.aborted &&
+      now() < value.expires &&
+      host.enabled() &&
+      (allowForeground || !host.foregroundBusy()) &&
+      eligible(live) &&
+      host.eligible(live) &&
+      host.eligible(value.target) &&
+      (same(value.base, live) || same(value.target, live)) &&
+      same(live, host.snapshot()) &&
+      entry === value &&
+      !disposed &&
+      !value.controller.signal.aborted
+    );
+  }
+  function update() {
+    if (entry && !current(entry, !!entry.edit)) invalidate();
+  }
+  function foregroundStarted() {
+    if (entry && !entry.edit) invalidate();
+  }
+  async function speculate(): Promise<void> {
+    invalidate();
+    const snapshot = host.snapshot();
+    const base = snapshot && capture(snapshot);
+    if (
+      disposed ||
+      !host.enabled() ||
+      host.foregroundBusy() ||
+      !eligible(base) ||
+      !host.eligible(base)
+    )
+      return;
+    const newline = base.text.indexOf("\n", base.cursor);
+    if (newline < 0 || newline + 1 >= base.text.length) return;
+    const target = capture({
+      ...base,
+      cursor: newline + 1,
+      selection: { start: newline + 1, end: newline + 1 },
+    });
+    if (!host.eligible(target)) return;
+    const value = {
+      base,
+      target,
+      controller: new AbortController(),
+      expires: now() + 5000,
+    };
+    entry = value;
+    timer = setTimeout(() => invalidate(), 5000);
+    try {
+      if (!current(value)) return;
+      const prepared = await host.prepare(target, value.controller.signal);
+      if (!current(value) || !prepared) return;
+      counts.extraRequests++;
+      const edit = await host.request(prepared.request, target, value.controller.signal);
+      if (
+        !current(value) ||
+        !edit ||
+        !Number.isSafeInteger(edit.start) ||
+        !Number.isSafeInteger(edit.end) ||
+        edit.start < 0 ||
+        edit.start > edit.end ||
+        edit.end > target.text.length ||
+        typeof edit.text !== "string"
+      )
+        return;
+      entry = {
+        ...value,
+        key: prepared.key,
+        edit: Object.freeze({ start: edit.start, end: edit.end, text: edit.text }),
+      };
+    } catch {
+      // Failed speculative work is never surfaced.
+    } finally {
+      if (entry === value) invalidate();
+    }
+  }
+  function take(actual: ForegroundSnapshot, key: string): ForegroundEdit | undefined {
+    const value = entry;
+    actual = capture(actual);
+    // A foreground request always preempts pending speculative work.
+    const hit =
+      value &&
+      current(value, true) &&
+      same(value.target, actual) &&
+      same(actual, host.snapshot()) &&
+      value.key === key &&
+      entry === value &&
+      !disposed &&
+      !value.controller.signal.aborted &&
+      value.edit;
+    invalidate();
+    if (hit) {
+      counts.hits++;
+      return hit;
+    }
+    counts.misses++;
+    return undefined;
+  }
+  function recordForegroundWait(milliseconds: number) {
+    if (Number.isFinite(milliseconds) && milliseconds >= 0) counts.remainingWaitMs += milliseconds;
+  }
+  function metrics() {
+    return { ...counts };
+  }
+  function dispose() {
+    disposed = true;
+    invalidate();
+  }
+  return {
+    speculate,
+    take,
+    update,
+    foregroundStarted,
+    invalidate,
+    dispose,
+    metrics,
+    recordForegroundWait,
+  };
+}
