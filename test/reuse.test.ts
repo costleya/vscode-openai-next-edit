@@ -41,6 +41,7 @@ function typed(c: CompletedInsertion, text: string): [ForegroundSnapshot, [Foreg
     [{ start: s.cursor, end: s.cursor, text }],
   ];
 }
+
 function apply(s: ForegroundSnapshot, edit: ForegroundEdit): string {
   return s.text.slice(0, edit.start) + edit.text + s.text.slice(edit.end);
 }

@@ -36,6 +36,7 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
 function setup() {
   let snapshot: ForegroundSnapshot | undefined = initial();
   const host: AcceptanceHost = {

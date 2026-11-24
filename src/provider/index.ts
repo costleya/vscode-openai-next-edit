@@ -106,6 +106,7 @@ export function createModelProvider(options: Options): ModelProvider {
       next.run();
     }
   }
+
   function request(input: Request, signal?: AbortSignal): Promise<ProviderOutcome> {
     if (signal?.aborted) return Promise.resolve({ status: "cancelled" });
     if (active && queued) return Promise.resolve({ status: "busy" });

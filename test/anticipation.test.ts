@@ -32,6 +32,7 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
 function setup() {
   let live: ForegroundSnapshot | undefined = base;
   let enabled = true;

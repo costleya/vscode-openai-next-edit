@@ -71,6 +71,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
       document.getText() === value.snapshot.text
     );
   }
+
   function expected(value: Preview): boolean {
     const document = value.editor.document;
     const { snapshot, edit } = value;
@@ -83,10 +84,12 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
         snapshot.text.slice(0, edit.start) + normalizedText(value) + snapshot.text.slice(edit.end)
     );
   }
+
   function normalizedText(value: Preview): string {
     const eol = value.editor.document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
     return value.edit.text.replace(/\r\n|\r|\n/g, eol);
   }
+
   function clear() {
     preview = undefined;
     if (!preservingReceipt) {
@@ -96,9 +99,11 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
     if (preservingReceipt) return;
     changed.fire();
   }
+
   function invalidate() {
     lifecycle.invalidate();
   }
+
   function onChanged() {
     if (pending && (!expected(pending) || pending.editor.document.version !== pendingVersion)) {
       pending = undefined;
@@ -116,6 +121,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
       }
     } else invalidate();
   }
+
   function selectionChanged(event: VSCode.TextEditorSelectionChangeEvent) {
     const value = preview;
     const current = options.snapshot();
@@ -305,6 +311,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
     changed.fire();
     void vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
   }
+
   function reveal(offset: number) {
     const value = preview;
     if (
@@ -319,6 +326,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
     value.editor.selection = new vscode.Selection(position, position);
     value.editor.revealRange(new vscode.Range(position, position));
   }
+
   function navigate(offset?: number): boolean {
     if (disposed) return false;
     navigating = true;
@@ -332,6 +340,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
       onChanged();
     }
   }
+
   function dispose() {
     if (disposed) return;
     disposed = true;

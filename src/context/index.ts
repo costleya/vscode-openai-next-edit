@@ -106,6 +106,7 @@ function location(uri: string, roots: string[]): { root: number; path: string } 
     return undefined;
   }
 }
+
 function patternRegex(pattern: string): RegExp {
   let result = "^";
   for (let i = 0; i < pattern.length; i++) {
@@ -124,6 +125,7 @@ function patternRegex(pattern: string): RegExp {
   }
   return new RegExp(`${result}$`, "is");
 }
+
 function checkPath(
   uri: string,
   roots: string[],
@@ -152,9 +154,11 @@ function checkPath(
     return undefined;
   }
 }
+
 function allowsGitState(sensitive: boolean, state: GitContextState): boolean {
   return state === "existing" || (!sensitive && (state === "new" || state === "unavailable"));
 }
+
 export function isAllowed(
   uri: string,
   roots: string[],
@@ -164,6 +168,7 @@ export function isAllowed(
   const path = checkPath(uri, roots, exclusions);
   return path !== undefined && allowsGitState(path.sensitive, state);
 }
+
 function boundary(text: string, offset: number, direction: -1 | 1): number {
   const n = Math.max(0, Math.min(text.length, Math.floor(offset)));
   if (
@@ -175,6 +180,7 @@ function boundary(text: string, offset: number, direction: -1 | 1): number {
     return n + direction;
   return n;
 }
+
 function budget(value: number | undefined, fallback: number): number {
   return value === undefined || !Number.isFinite(value) ? fallback : Math.max(0, Math.floor(value));
 }

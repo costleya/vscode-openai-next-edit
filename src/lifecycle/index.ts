@@ -65,6 +65,7 @@ function capture(snapshot: ForegroundSnapshot | undefined): ForegroundSnapshot |
     })
   );
 }
+
 function eligible(s: ForegroundSnapshot | undefined): s is ForegroundSnapshot {
   return (
     !!s &&
@@ -103,9 +104,11 @@ export function isSameForegroundSnapshot(
     )
   );
 }
+
 function isSameEligibleSnapshot(a: ForegroundSnapshot, b: ForegroundSnapshot | undefined): boolean {
   return eligible(b) && isSameForegroundSnapshot(a, b);
 }
+
 function validEdit(edit: ForegroundEdit, snapshot: ForegroundSnapshot): boolean {
   return (
     Number.isSafeInteger(edit.start) &&
@@ -134,6 +137,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
   }
+
   function invalidate() {
     generation++;
     cancelTimer();
@@ -145,6 +149,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
       host.clear();
     }
   }
+
   function current(snapshot: ForegroundSnapshot, controller: AbortController): boolean {
     return (
       !disposed &&
@@ -153,6 +158,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
       isSameEligibleSnapshot(snapshot, host.snapshot())
     );
   }
+
   function trigger(kind: TriggerKind): Promise<void> {
     cancelTimer();
     const snapshot = capture(host.snapshot());
@@ -198,6 +204,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
     active = { snapshot, controller, promise };
     return promise;
   }
+
   async function accept(): Promise<boolean> {
     const value = preview;
     if (!value || disposed || !isSameEligibleSnapshot(value.snapshot, host.snapshot())) {
@@ -221,6 +228,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
       return false;
     }
   }
+
   function navigate(offset?: number): boolean {
     const value = preview;
     if (!value || disposed) {
@@ -273,6 +281,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
     }
     return true;
   }
+
   function contextExited() {
     cancelTimer();
     const setting = host.contextExitDelay;
@@ -285,6 +294,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
       if (!disposed && isSameEligibleSnapshot(snapshot, host.snapshot())) void trigger("automatic");
     }, delay);
   }
+
   function dispose() {
     disposed = true;
     invalidate();

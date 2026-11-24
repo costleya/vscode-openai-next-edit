@@ -200,6 +200,7 @@ function setup(
       { isCancellationRequested: cancelled } as VSCode.CancellationToken,
     ) as NativeItem[];
   }
+
   function commit(
     item: NativeItem,
     text = original.text.slice(0, edit.start) +

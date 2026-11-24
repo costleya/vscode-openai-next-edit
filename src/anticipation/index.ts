@@ -84,6 +84,7 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
     timer = undefined;
     old?.controller.abort();
   }
+
   function current(value: NonNullable<typeof entry>, allowForeground = false): boolean {
     const snapshot = host.snapshot();
     const live = snapshot && capture(snapshot);
@@ -104,12 +105,15 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
       !value.controller.signal.aborted
     );
   }
+
   function update() {
     if (entry && !current(entry, !!entry.edit)) invalidate();
   }
+
   function foregroundStarted() {
     if (entry && !entry.edit) invalidate();
   }
+
   async function speculate(): Promise<void> {
     invalidate();
     const snapshot = host.snapshot();
@@ -166,6 +170,7 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
       if (entry === value) invalidate();
     }
   }
+
   function take(actual: ForegroundSnapshot, key: string): ForegroundEdit | undefined {
     const value = entry;
     actual = capture(actual);
@@ -188,12 +193,15 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
     counts.misses++;
     return undefined;
   }
+
   function recordForegroundWait(milliseconds: number) {
     if (Number.isFinite(milliseconds) && milliseconds >= 0) counts.remainingWaitMs += milliseconds;
   }
+
   function metrics() {
     return { ...counts };
   }
+
   function dispose() {
     disposed = true;
     invalidate();
