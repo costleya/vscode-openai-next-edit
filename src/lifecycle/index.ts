@@ -89,15 +89,22 @@ function eligible(s: ForegroundSnapshot | undefined): s is ForegroundSnapshot {
     s.selection.end <= s.text.length
   );
 }
-function same(a: ForegroundSnapshot, b: ForegroundSnapshot | undefined): boolean {
+/** Compare snapshot values independently of each caller's eligibility policy. */
+export function isSameForegroundSnapshot(
+  a: ForegroundSnapshot,
+  b: ForegroundSnapshot | undefined,
+): boolean {
   return (
-    eligible(b) &&
+    !!b &&
     a.selection.start === b.selection.start &&
     a.selection.end === b.selection.end &&
     (Object.keys(a) as (keyof ForegroundSnapshot)[]).every(
       (key) => key === "selection" || a[key] === b[key],
     )
   );
+}
+function isSameEligibleSnapshot(a: ForegroundSnapshot, b: ForegroundSnapshot | undefined): boolean {
+  return eligible(b) && isSameForegroundSnapshot(a, b);
 }
 function validEdit(edit: ForegroundEdit, snapshot: ForegroundSnapshot): boolean {
   return (
@@ -143,7 +150,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
       !disposed &&
       !controller.signal.aborted &&
       active?.controller === controller &&
-      same(snapshot, host.snapshot())
+      isSameEligibleSnapshot(snapshot, host.snapshot())
     );
   }
   function trigger(kind: TriggerKind): Promise<void> {
@@ -153,8 +160,8 @@ export function createForegroundCoordinator<Context, History, Intent>(
       invalidate();
       return Promise.resolve();
     }
-    if (active && same(active.snapshot, snapshot)) return active.promise;
-    if (preview && same(preview.snapshot, snapshot)) return Promise.resolve();
+    if (active && isSameEligibleSnapshot(active.snapshot, snapshot)) return active.promise;
+    if (preview && isSameEligibleSnapshot(preview.snapshot, snapshot)) return Promise.resolve();
     invalidate();
     const controller = new AbortController();
     // Schedule work in a microtask so active is installed before even synchronous failures.
@@ -193,7 +200,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
   }
   async function accept(): Promise<boolean> {
     const value = preview;
-    if (!value || disposed || !same(value.snapshot, host.snapshot())) {
+    if (!value || disposed || !isSameEligibleSnapshot(value.snapshot, host.snapshot())) {
       invalidate();
       return false;
     }
@@ -201,7 +208,12 @@ export function createForegroundCoordinator<Context, History, Intent>(
     const beforeClear = generation;
     host.clear();
     // clear may synchronously change editor state or invalidate the coordinator.
-    if (disposed || generation !== beforeClear || preview || !same(value.snapshot, host.snapshot()))
+    if (
+      disposed ||
+      generation !== beforeClear ||
+      preview ||
+      !isSameEligibleSnapshot(value.snapshot, host.snapshot())
+    )
       return false;
     try {
       return await host.apply(value.edit, value.snapshot);
@@ -209,20 +221,42 @@ export function createForegroundCoordinator<Context, History, Intent>(
       return false;
     }
   }
-  function navigate(): boolean {
+  function navigate(offset?: number): boolean {
     const value = preview;
-    if (!value || disposed || !same(value.snapshot, host.snapshot())) {
+    if (!value || disposed) {
       invalidate();
       return false;
     }
-    host.reveal(value.edit.start);
-    const next = capture(host.snapshot());
+    const target = offset ?? value.edit.start;
+    const previousLineEnd =
+      value.edit.start > 0 && value.snapshot.text[value.edit.start - 1] === "\n"
+        ? value.edit.start - (value.snapshot.text[value.edit.start - 2] === "\r" ? 2 : 1)
+        : -1;
+    if (
+      !Number.isSafeInteger(target) ||
+      target < 0 ||
+      target > value.snapshot.text.length ||
+      !((target >= value.edit.start && target <= value.edit.end) || target === previousLineEnd)
+    ) {
+      invalidate();
+      return false;
+    }
     const expected = {
       ...value.snapshot,
-      cursor: value.edit.start,
-      selection: { start: value.edit.start, end: value.edit.start },
+      cursor: target,
+      selection: { start: target, end: target },
     };
-    if (disposed || preview !== value || !same(expected, next)) {
+    const current = capture(host.snapshot());
+    if (
+      !isSameEligibleSnapshot(value.snapshot, current) &&
+      !isSameEligibleSnapshot(expected, current)
+    ) {
+      invalidate();
+      return false;
+    }
+    if (isSameEligibleSnapshot(value.snapshot, current)) host.reveal(target);
+    const next = capture(host.snapshot());
+    if (disposed || preview !== value || !isSameEligibleSnapshot(expected, next)) {
       invalidate();
       return false;
     }
@@ -233,7 +267,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
       invalidate();
       return false;
     }
-    if (disposed || !preview || !same(next!, host.snapshot())) {
+    if (disposed || !preview || !isSameEligibleSnapshot(next!, host.snapshot())) {
       invalidate();
       return false;
     }
@@ -248,7 +282,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
     if (!eligible(snapshot)) return;
     timer = setTimeout(() => {
       timer = undefined;
-      if (!disposed && same(snapshot, host.snapshot())) void trigger("automatic");
+      if (!disposed && isSameEligibleSnapshot(snapshot, host.snapshot())) void trigger("automatic");
     }, delay);
   }
   function dispose() {

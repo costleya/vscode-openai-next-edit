@@ -36,6 +36,8 @@ console.log(`Editor evidence directory ${root}`);
 run(["--install-extension", path.resolve(vsix), "--force"]);
 run([
   "--new-window",
+  "--enable-proposed-api",
+  "costleya.openai-next-edit",
   "--wait",
   "--skip-welcome",
   "--skip-release-notes",

@@ -62,5 +62,8 @@
     "pnpm": "12.8.1",
     "vscode": "^1.105.0"
   },
-  "packageManager": "pnpm@12.8.1"
+  "packageManager": "pnpm@12.8.1",
+  "enabledApiProposals": [
+    "inlineCompletionsAdditions"
+  ]
 }

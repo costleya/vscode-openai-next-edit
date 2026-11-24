@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { HistoryRecord } from "../history";
+import { isSameForegroundSnapshot } from "../lifecycle";
 import type { ForegroundEdit, ForegroundSnapshot } from "../lifecycle";
 
 declare const generationIdBrand: unique symbol;
@@ -69,17 +70,6 @@ export interface AcceptanceHost {
   outcome(outcome: AcceptanceOutcome): void;
 }
 
-function same(a: ForegroundSnapshot, b: ForegroundSnapshot | undefined): boolean {
-  return (
-    !!b &&
-    a.selection.start === b.selection.start &&
-    a.selection.end === b.selection.end &&
-    (Object.keys(a) as (keyof ForegroundSnapshot)[]).every(
-      (key) => key === "selection" || a[key] === b[key],
-    )
-  );
-}
-
 function valid(edit: ForegroundEdit, snapshot: ForegroundSnapshot): boolean {
   return (
     Number.isSafeInteger(edit.start) &&
@@ -113,7 +103,7 @@ export function createAcceptanceController(host: AcceptanceHost) {
 
   /** Call when the foreground coordinator advertises its exact edit. */
   function observePreview(edit: ForegroundEdit, snapshot: ForegroundSnapshot): void {
-    if (!disposed && valid(edit, snapshot) && same(snapshot, host.snapshot()))
+    if (!disposed && valid(edit, snapshot) && isSameForegroundSnapshot(snapshot, host.snapshot()))
       preview = capture(edit, snapshot);
     else preview = undefined;
   }
@@ -136,9 +126,10 @@ export function createAcceptanceController(host: AcceptanceHost) {
   }
 
   async function accept(): Promise<boolean> {
+    if (disposed || busy) return false;
     const value = preview;
-    if (disposed || busy || !value || !same(value.snapshot, host.snapshot())) {
-      if (!busy && !disposed) invalidate();
+    if (!value || !isSameForegroundSnapshot(value.snapshot, host.snapshot())) {
+      invalidate();
       return false;
     }
     busy = true;
@@ -205,7 +196,7 @@ export function createAcceptanceController(host: AcceptanceHost) {
           const next = queue.shift()!;
           try {
             if (
-              same(next.snapshot, host.snapshot()) &&
+              isSameForegroundSnapshot(next.snapshot, host.snapshot()) &&
               allowsAutomatic(next.edit, next.snapshot) &&
               host.publishQueued(next)
             )
@@ -227,7 +218,7 @@ export function createAcceptanceController(host: AcceptanceHost) {
 
   function dismiss(): boolean {
     if (disposed) return false;
-    const hadPreview = !!preview && same(preview.snapshot, host.snapshot());
+    const hadPreview = !!preview && isSameForegroundSnapshot(preview.snapshot, host.snapshot());
     invalidate();
     if (hadPreview) host.outcome({ kind: "dismissed" });
     return hadPreview;

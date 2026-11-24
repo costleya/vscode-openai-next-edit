@@ -215,6 +215,21 @@ describe("foreground coordinator", () => {
     expect(h.coordinator.navigate()).toBe(false);
     expect(await h.coordinator.accept()).toBe(false);
   });
+  it("rejects navigation when the snapshot changed before the request", async () => {
+    const h = setup();
+    await h.coordinator.trigger("manual");
+    h.set({ ...h.get(), cursor: 4, selection: { start: 4, end: 4 } });
+    expect(h.coordinator.navigate()).toBe(false);
+    expect(h.host.reveal).not.toHaveBeenCalled();
+    expect(await h.coordinator.accept()).toBe(false);
+  });
+  it.each([-1, 0.5, 4, 12])("rejects navigation to unrelated offset %s", async (offset) => {
+    const h = setup();
+    await h.coordinator.trigger("manual");
+    expect(h.coordinator.navigate(offset)).toBe(false);
+    expect(h.host.reveal).not.toHaveBeenCalled();
+    expect(await h.coordinator.accept()).toBe(false);
+  });
   it("rechecks after synchronous present and clear mutations", async () => {
     const h = setup();
     vi.mocked(h.host.present).mockImplementationOnce(() => h.set({ ...h.get(), version: 2 }));
@@ -382,6 +397,21 @@ describe("foreground coordinator", () => {
     const work = h.coordinator.trigger("automatic");
     await entered.promise;
     (h.get().selection as { start: number }).start = 4;
+    pending.resolve("context");
+    await work;
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+  it("discards work when the active snapshot disappears during an await", async () => {
+    const h = setup();
+    const pending = deferred<string>();
+    const entered = deferred<void>();
+    vi.mocked(h.host.context).mockImplementationOnce(() => {
+      entered.resolve();
+      return pending.promise;
+    });
+    const work = h.coordinator.trigger("automatic");
+    await entered.promise;
+    h.set(undefined);
     pending.resolve("context");
     await work;
     expect(h.host.present).not.toHaveBeenCalled();

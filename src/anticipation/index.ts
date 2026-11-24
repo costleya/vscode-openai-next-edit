@@ -1,3 +1,4 @@
+import { isSameForegroundSnapshot } from "../lifecycle";
 import type { ForegroundEdit, ForegroundSnapshot } from "../lifecycle";
 
 /** Activation owns the setting contribution and must use this default. */
@@ -56,15 +57,8 @@ function capture(snapshot: ForegroundSnapshot): ForegroundSnapshot {
   return Object.freeze({ ...snapshot, selection: Object.freeze({ ...snapshot.selection }) });
 }
 
-function same(a: ForegroundSnapshot, b: ForegroundSnapshot | undefined): boolean {
-  if (!eligible(b)) return false;
-  const { selection: aSelection, ...aFields } = a;
-  const { selection: bSelection, ...bFields } = b;
-  return (
-    aSelection.start === bSelection.start &&
-    aSelection.end === bSelection.end &&
-    (Object.keys(aFields) as (keyof typeof aFields)[]).every((key) => aFields[key] === bFields[key])
-  );
+function isSameEligibleSnapshot(a: ForegroundSnapshot, b: ForegroundSnapshot | undefined): boolean {
+  return eligible(b) && isSameForegroundSnapshot(a, b);
 }
 
 /** One nearby prediction, one request, and a short lifetime per speculation. */
@@ -103,8 +97,8 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
       eligible(live) &&
       host.eligible(live) &&
       host.eligible(value.target) &&
-      (same(value.base, live) || same(value.target, live)) &&
-      same(live, host.snapshot()) &&
+      (isSameEligibleSnapshot(value.base, live) || isSameEligibleSnapshot(value.target, live)) &&
+      isSameEligibleSnapshot(live, host.snapshot()) &&
       entry === value &&
       !disposed &&
       !value.controller.signal.aborted
@@ -179,8 +173,8 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
     const hit =
       value &&
       current(value, true) &&
-      same(value.target, actual) &&
-      same(actual, host.snapshot()) &&
+      isSameEligibleSnapshot(value.target, actual) &&
+      isSameEligibleSnapshot(actual, host.snapshot()) &&
       value.key === key &&
       entry === value &&
       !disposed &&

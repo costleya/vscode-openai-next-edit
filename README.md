@@ -2,7 +2,7 @@
 
 This package establishes the extension host foundation. It does not yet generate suggestions or make network requests.
 
-VS Code 1.105 or later is supported using the stable inline completion and editor APIs; no API proposal or launch option is required. The fixture boundary in `src/extension.ts` accepts a controlled result and observes document changes so editor integration can be exercised without inference.
+VS Code 1.105 or later is the API baseline. Native edit previews use the `inlineCompletionsAdditions` proposal. Launch the supported desktop editor with `--enable-proposed-api costleya.openai-next-edit` when testing this adapter. Proposal compatibility must be checked for each supported build. The fixture boundary in `src/extension.ts` accepts a controlled result and observes document changes so editor integration can be exercised without inference.
 
 Use Node 24 and pnpm 12.8.1. Run `vp install --frozen-lockfile`, `vp run typecheck`, `vp test`, `vp run build`, and `vp run package:vsix` to develop and package. `vp lint`, `vp fmt --check`, `vp run check`, and `vp test run --coverage` provide additional automated checks. The package command verifies the VSIX file list.
 
