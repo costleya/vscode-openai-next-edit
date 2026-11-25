@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   createForegroundCoordinator,
+  isForegroundEligible,
   type ForegroundHost,
   type ForegroundSnapshot,
 } from "../src/lifecycle/index";
@@ -60,6 +61,45 @@ function setup() {
   };
 }
 afterEach(() => vi.useRealTimers());
+
+describe("foreground eligibility guard", () => {
+  it("narrows an existing eligible snapshot and rejects a missing snapshot", () => {
+    const missing: ForegroundSnapshot | undefined = undefined;
+    expect(isForegroundEligible(missing)).toBe(false);
+    const current: ForegroundSnapshot | undefined = initial();
+    if (isForegroundEligible(current)) {
+      expect(current.uri).toBe("file:///a.ts");
+    } else {
+      throw new Error("Expected an eligible snapshot");
+    }
+  });
+  it.each([
+    { enabled: false },
+    { focused: false },
+    { snoozed: true },
+    { excluded: true },
+    { readOnly: true },
+    { supported: false },
+    { multilineSelection: true },
+    { snippetActive: true },
+    { tooLarge: true },
+    { recentBulkEdit: true },
+    { version: NaN },
+    { version: Number.MAX_SAFE_INTEGER + 1 },
+    { cursor: -1 },
+    { cursor: 12 },
+    { cursor: 0.5 },
+    { selection: { start: -1, end: 5 } },
+    { selection: { start: 6, end: 5 } },
+    { selection: { start: 0.5, end: 5 } },
+    { selection: { start: 5, end: 12 } },
+    { selection: { start: 5, end: 5.5 } },
+  ])("rejects %o and accepts the restored snapshot", (change) => {
+    const snapshot = { ...initial(), ...change };
+    expect(isForegroundEligible(snapshot)).toBe(false);
+    expect(isForegroundEligible({ ...snapshot, ...initial() })).toBe(true);
+  });
+});
 
 describe("foreground coordinator", () => {
   it.each(["automatic", "manual"] as const)(
@@ -139,22 +179,21 @@ describe("foreground coordinator", () => {
   it("coalesces identical work, aborts superseded work, and discards late results", async () => {
     const h = setup();
     const first = deferred<typeof edit>();
-    const entered = deferred<void>();
-    vi.mocked(h.host.request).mockImplementationOnce(() => {
-      entered.resolve();
+    const entered = deferred<AbortSignal>();
+    vi.mocked(h.host.request).mockImplementationOnce((_intent, _snapshot, signal) => {
+      entered.resolve(signal);
       return first.promise;
     });
     const old = h.coordinator.trigger("automatic");
     expect(h.coordinator.trigger("manual")).toBe(old);
-    await entered.promise;
-    const signal = vi.mocked(h.host.request).mock.calls[0][2];
+    const signal = await entered.promise;
     h.set({ ...h.get(), version: 2, text: "hello there" });
     await h.coordinator.trigger("automatic");
     expect(signal.aborted).toBe(true);
     first.resolve(edit);
     await old;
     expect(h.host.present).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(h.host.present).mock.calls[0][1].version).toBe(2);
+    expect(h.host.present).toHaveBeenCalledWith(edit, expect.objectContaining({ version: 2 }));
   });
   it("aborts queued work before it starts", async () => {
     const h = setup();
@@ -432,5 +471,287 @@ describe("foreground coordinator", () => {
     pending.resolve("context");
     await work;
     expect(h.host.present).toHaveBeenCalledTimes(1);
+  });
+  it("schedules the maximum context-exit delay exactly and rejects a larger delay", async () => {
+    vi.useFakeTimers();
+    const h = setup();
+    h.host.contextExitDelay = 2_147_483_647;
+    h.coordinator.contextExited();
+    await vi.advanceTimersByTimeAsync(2_147_483_646);
+    expect(h.host.context).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.host.context).toHaveBeenCalledTimes(1);
+
+    const invalid = setup();
+    invalid.host.contextExitDelay = 2_147_483_648;
+    invalid.coordinator.contextExited();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_147_483_647);
+    expect(invalid.host.context).not.toHaveBeenCalled();
+  });
+  it("publishes a current edit without fetching and accepts an immutable copy", async () => {
+    const h = setup();
+    const snapshot = { ...h.get() };
+    const published = { ...edit };
+    expect(h.coordinator.publish(snapshot, published)).toBe(true);
+    expect(h.host.context).not.toHaveBeenCalled();
+    expect(h.host.history).not.toHaveBeenCalled();
+    expect(h.host.intent).not.toHaveBeenCalled();
+    expect(h.host.request).not.toHaveBeenCalled();
+    published.text = "changed";
+    snapshot.version = 99;
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(edit, expect.objectContaining({ version: 1 }));
+  });
+  it("rejects stale, ineligible, and invalid publications without replacing a valid preview", async () => {
+    const h = setup();
+    expect(h.coordinator.publish(h.get(), edit)).toBe(true);
+    for (const [snapshot, candidate] of [
+      [{ ...h.get(), version: 2 }, edit],
+      [{ ...h.get(), focused: false }, edit],
+      [h.get(), { ...edit, end: 100 }],
+    ] as const) {
+      expect(h.coordinator.publish(snapshot, candidate)).toBe(false);
+    }
+    expect(h.host.present).toHaveBeenCalledTimes(1);
+    expect(h.host.clear).not.toHaveBeenCalled();
+    expect(await h.coordinator.accept()).toBe(true);
+  });
+  it("cancels queued and in-flight requests when publishing a valid edit", async () => {
+    const queued = setup();
+    const work = queued.coordinator.trigger("automatic");
+    expect(queued.coordinator.publish(queued.get(), edit)).toBe(true);
+    await work;
+    expect(queued.host.context).not.toHaveBeenCalled();
+    expect(queued.host.present).toHaveBeenCalledTimes(1);
+
+    const h = setup();
+    const pending = deferred<typeof edit>();
+    const entered = deferred<AbortSignal>();
+    vi.mocked(h.host.request).mockImplementationOnce((_intent, _snapshot, signal) => {
+      entered.resolve(signal);
+      return pending.promise;
+    });
+    const old = h.coordinator.trigger("automatic");
+    const signal = await entered.promise;
+    expect(h.coordinator.publish(h.get(), edit)).toBe(true);
+    expect(signal.aborted).toBe(true);
+    pending.resolve({ ...edit, text: "late" });
+    await old;
+    expect(h.host.present).toHaveBeenCalledTimes(1);
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(edit, expect.anything());
+  });
+  it("preserves a publication made by an abort listener while superseding a request", async () => {
+    const h = setup();
+    const pending = deferred<typeof edit>();
+    const entered = deferred<AbortSignal>();
+    const newer = { ...edit, text: "newer" };
+    vi.mocked(h.host.request).mockImplementationOnce((_intent, _snapshot, signal) => {
+      entered.resolve(signal);
+      return pending.promise;
+    });
+    const old = h.coordinator.trigger("automatic");
+    const signal = await entered.promise;
+    let published = false;
+    signal.addEventListener("abort", () => {
+      published = h.coordinator.publish(h.get(), newer);
+    });
+    h.set({ ...h.get(), version: 2 });
+    await h.coordinator.trigger("manual");
+    pending.resolve(edit);
+    await old;
+    expect(published).toBe(true);
+    expect(h.host.request).toHaveBeenCalledTimes(1);
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(newer, expect.objectContaining({ version: 2 }));
+  });
+  it("preserves a publication made while clearing a stale preview on trigger", async () => {
+    const h = setup();
+    const newer = { ...edit, text: "newer" };
+    expect(h.coordinator.publish(h.get(), edit)).toBe(true);
+    let published = false;
+    vi.mocked(h.host.clear).mockImplementationOnce(() => {
+      published = h.coordinator.publish(h.get(), newer);
+    });
+    h.set({ ...h.get(), version: 2 });
+    await h.coordinator.trigger("manual");
+    expect(published).toBe(true);
+    expect(h.host.request).not.toHaveBeenCalled();
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(newer, expect.objectContaining({ version: 2 }));
+  });
+  it("navigates a published edit and rejects reentrant or failed presentation", async () => {
+    const h = setup();
+    expect(h.coordinator.publish(h.get(), edit)).toBe(true);
+    expect(h.coordinator.navigate()).toBe(true);
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(
+      edit,
+      expect.objectContaining({ cursor: edit.start }),
+    );
+    for (const action of ["invalidate", "change", "throw"] as const) {
+      const next = setup();
+      vi.mocked(next.host.present).mockImplementationOnce(() => {
+        if (action === "invalidate") next.coordinator.invalidate();
+        if (action === "change") next.set({ ...next.get(), version: 2 });
+        if (action === "throw") throw new Error("failed");
+      });
+      expect(next.coordinator.publish(next.get(), edit)).toBe(false);
+      expect(await next.coordinator.accept()).toBe(false);
+    }
+  });
+  it.each(["publish", "request"] as const)(
+    "discards a %s preview if the post-presentation snapshot throws",
+    async (path) => {
+      const h = setup();
+      vi.mocked(h.host.present).mockImplementationOnce(() => {
+        vi.spyOn(h.host, "snapshot").mockImplementationOnce(() => {
+          throw new Error("snapshot failed");
+        });
+      });
+      if (path === "publish") {
+        expect(h.coordinator.publish(h.get(), edit)).toBe(false);
+      } else {
+        await h.coordinator.trigger("manual");
+      }
+      expect(h.host.present).toHaveBeenCalledTimes(1);
+      expect(await h.coordinator.accept()).toBe(false);
+      expect(h.host.apply).not.toHaveBeenCalled();
+    },
+  );
+  it("leaves in-flight work running when a publication is invalid", async () => {
+    const h = setup();
+    const pending = deferred<typeof edit>();
+    const entered = deferred<AbortSignal>();
+    vi.mocked(h.host.request).mockImplementationOnce((_intent, _snapshot, signal) => {
+      entered.resolve(signal);
+      return pending.promise;
+    });
+    const work = h.coordinator.trigger("automatic");
+    const signal = await entered.promise;
+    expect(h.coordinator.publish({ ...h.get(), credentialRevision: 2 }, edit)).toBe(false);
+    expect(signal.aborted).toBe(false);
+    pending.resolve(edit);
+    await work;
+    expect(h.host.present).toHaveBeenCalledTimes(1);
+    expect(await h.coordinator.accept()).toBe(true);
+  });
+  it("rejects replacement when clearing the old presentation fails", async () => {
+    const h = setup();
+    expect(h.coordinator.publish(h.get(), edit)).toBe(true);
+    vi.mocked(h.host.clear).mockImplementationOnce(() => {
+      throw new Error("clear failed");
+    });
+    expect(h.coordinator.publish(h.get(), { ...edit, text: "replacement" })).toBe(false);
+    expect(h.host.present).toHaveBeenCalledTimes(1);
+    expect(await h.coordinator.accept()).toBe(false);
+  });
+  it("retains a newer publication started while clearing an old preview", async () => {
+    const h = setup();
+    const newer = { ...edit, text: "newer" };
+    expect(h.coordinator.publish(h.get(), edit)).toBe(true);
+    vi.mocked(h.host.clear).mockImplementationOnce(() => {
+      expect(h.coordinator.publish(h.get(), newer)).toBe(true);
+    });
+    expect(h.coordinator.publish(h.get(), { ...edit, text: "older" })).toBe(false);
+    expect(h.host.present).toHaveBeenCalledTimes(2);
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(newer, expect.anything());
+  });
+  it("preserves a newer publication made reentrantly during navigation reveal", async () => {
+    const h = setup();
+    const newer = { ...edit, text: "newer" };
+    expect(h.coordinator.publish(h.get(), edit)).toBe(true);
+    vi.mocked(h.host.reveal).mockImplementationOnce((offset) => {
+      h.set({ ...h.get(), cursor: offset, selection: { start: offset, end: offset } });
+      expect(h.coordinator.publish(h.get(), newer)).toBe(true);
+    });
+    expect(h.coordinator.navigate()).toBe(false);
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(
+      newer,
+      expect.objectContaining({ cursor: edit.start }),
+    );
+  });
+  it("preserves a newer publication if navigation presentation then throws", async () => {
+    const h = setup();
+    const newer = { ...edit, text: "newer" };
+    expect(h.coordinator.publish(h.get(), edit)).toBe(true);
+    vi.mocked(h.host.present).mockImplementationOnce(() => {
+      expect(h.coordinator.publish(h.get(), newer)).toBe(true);
+      throw new Error("old presentation failed");
+    });
+    expect(h.coordinator.navigate()).toBe(false);
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(
+      newer,
+      expect.objectContaining({ cursor: edit.start }),
+    );
+  });
+  it("defaults the post-apply cursor to the end of inserted text", async () => {
+    const h = setup();
+    vi.mocked(h.host.request).mockResolvedValueOnce({ start: 6, end: 11, text: "new" });
+    await h.coordinator.trigger("manual");
+    expect(h.host.present).toHaveBeenCalledWith(
+      { start: 6, end: 11, text: "new" },
+      expect.anything(),
+    );
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(
+      { start: 6, end: 11, text: "new" },
+      expect.anything(),
+    );
+  });
+  it("preserves an explicit resulting-document cursor through publication and navigation", async () => {
+    const h = setup();
+    const candidate = { ...edit, text: "replacement", postApplyCursor: 8 };
+    expect(h.coordinator.publish(h.get(), candidate)).toBe(true);
+    expect(h.coordinator.navigate()).toBe(true);
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledWith(candidate, expect.objectContaining({ cursor: 6 }));
+  });
+  it("rejects invalid post-apply positions and UTF-16 or CRLF splits in the resulting document", async () => {
+    const h = setup();
+    const cases = [
+      { start: 6, end: 11, text: "x", postApplyCursor: -1 },
+      { start: 6, end: 11, text: "x", postApplyCursor: 8 },
+      { start: 6, end: 11, text: "x", postApplyCursor: 6.5 },
+      { start: 6, end: 11, text: "x", postApplyCursor: NaN },
+      { start: 6, end: 11, text: "x", postApplyCursor: Number.MAX_SAFE_INTEGER + 1 },
+      { start: 6, end: 11, text: "😀", postApplyCursor: 7 },
+      { start: 6, end: 11, text: "\r\n", postApplyCursor: 7 },
+    ];
+    for (const candidate of cases) {
+      expect(h.coordinator.publish(h.get(), candidate)).toBe(false);
+    }
+    h.set({ ...h.get(), text: "a😀b\r\nc", cursor: 0, selection: { start: 0, end: 0 } });
+    for (const cursor of [2, 5]) {
+      expect(
+        h.coordinator.publish(h.get(), { start: 7, end: 7, text: "x", postApplyCursor: cursor }),
+      ).toBe(false);
+    }
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+  it("allows valid resulting-document endpoints and propagates explicit request cursor", async () => {
+    for (const cursor of [0, 7]) {
+      const h = setup();
+      const candidate = { start: 6, end: 11, text: "x", postApplyCursor: cursor };
+      vi.mocked(h.host.request).mockResolvedValueOnce(candidate);
+      await h.coordinator.trigger("manual");
+      expect(await h.coordinator.accept()).toBe(true);
+      expect(h.host.apply).toHaveBeenCalledWith(candidate, expect.anything());
+    }
+  });
+  it("rejects the implicit cursor when insertion joins a surrogate pair or CRLF", () => {
+    for (const [text, inserted] of [
+      ["a\nb", "\r"],
+      ["a\ude00b", "\ud83d"],
+    ] as const) {
+      const h = setup();
+      h.set({ ...h.get(), text, cursor: 1, selection: { start: 1, end: 1 } });
+      expect(h.coordinator.publish(h.get(), { start: 1, end: 1, text: inserted })).toBe(false);
+      expect(h.host.present).not.toHaveBeenCalled();
+    }
   });
 });

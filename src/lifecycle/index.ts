@@ -28,10 +28,12 @@ export interface ForegroundSnapshot {
 
 export interface ForegroundEdit extends Readonly<TextRange> {
   readonly text: string;
+  /** UTF-16 offset in the resulting document; defaults to the end of inserted text. */
+  readonly postApplyCursor?: number;
 }
 export type TriggerKind = "automatic" | "manual";
 export interface ForegroundHost<Context, History, Intent> {
-  /** Returns the current active editor, or undefined when no editor is active. */
+  /** Returns the current active editor without side effects, or undefined when none is active. */
   snapshot(): ForegroundSnapshot | undefined;
   context(snapshot: ForegroundSnapshot, signal: AbortSignal): Promise<Context | undefined>;
   history(snapshot: ForegroundSnapshot, signal: AbortSignal): Promise<History>;
@@ -90,6 +92,9 @@ function eligible(s: ForegroundSnapshot | undefined): s is ForegroundSnapshot {
     s.selection.end <= s.text.length
   );
 }
+/** Read-only eligibility guard shared by dispatch and session observers. */
+export { eligible as isForegroundEligible };
+
 /** Compare snapshot values independently of each caller's eligibility policy. */
 export function isSameForegroundSnapshot(
   a: ForegroundSnapshot,
@@ -104,20 +109,47 @@ export function isSameForegroundSnapshot(
     )
   );
 }
-
 function isSameEligibleSnapshot(a: ForegroundSnapshot, b: ForegroundSnapshot | undefined): boolean {
   return eligible(b) && isSameForegroundSnapshot(a, b);
 }
 
-function validEdit(edit: ForegroundEdit, snapshot: ForegroundSnapshot): boolean {
-  return (
-    Number.isSafeInteger(edit.start) &&
-    Number.isSafeInteger(edit.end) &&
-    edit.start >= 0 &&
-    edit.start <= edit.end &&
-    edit.end <= snapshot.text.length &&
-    typeof edit.text === "string"
-  );
+function normalizeEdit(
+  edit: ForegroundEdit,
+  snapshot: ForegroundSnapshot,
+): ForegroundEdit | undefined {
+  const { start, end, text } = edit;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    start > end ||
+    end > snapshot.text.length ||
+    typeof text !== "string"
+  )
+    return undefined;
+  const result = snapshot.text.slice(0, start) + text + snapshot.text.slice(end);
+  const postApplyCursor =
+    edit.postApplyCursor === undefined ? start + text.length : edit.postApplyCursor;
+  if (
+    !Number.isSafeInteger(postApplyCursor) ||
+    postApplyCursor < 0 ||
+    postApplyCursor > result.length
+  )
+    return undefined;
+  const before = result.charCodeAt(postApplyCursor - 1);
+  const after = result.charCodeAt(postApplyCursor);
+  // Reject cursor offsets between the high and low UTF-16 surrogates or between CR and LF.
+  if (
+    (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) ||
+    (before === 13 && after === 10)
+  )
+    return undefined;
+  return Object.freeze({
+    start,
+    end,
+    text,
+    ...(edit.postApplyCursor === undefined ? {} : { postApplyCursor }),
+  });
 }
 
 /** Coordinates foreground work. Hosts call invalidate on editor, eligibility, configuration,
@@ -138,16 +170,24 @@ export function createForegroundCoordinator<Context, History, Intent>(
     timer = undefined;
   }
 
-  function invalidate() {
+  function invalidateWork(): number {
     generation++;
+    const invalidation = generation;
     cancelTimer();
     const previous = active;
+    const oldPreview = preview;
     active = undefined;
-    previous?.controller.abort();
-    if (preview) {
-      preview = undefined;
-      host.clear();
+    preview = undefined;
+    try {
+      if (oldPreview) host.clear();
+    } finally {
+      previous?.controller.abort();
     }
+    return invalidation;
+  }
+
+  function invalidate(): void {
+    invalidateWork();
   }
 
   function current(snapshot: ForegroundSnapshot, controller: AbortController): boolean {
@@ -168,7 +208,13 @@ export function createForegroundCoordinator<Context, History, Intent>(
     }
     if (active && isSameEligibleSnapshot(active.snapshot, snapshot)) return active.promise;
     if (preview && isSameEligibleSnapshot(preview.snapshot, snapshot)) return Promise.resolve();
-    invalidate();
+    const invalidation = invalidateWork();
+    if (
+      generation !== invalidation ||
+      disposed ||
+      !isSameEligibleSnapshot(snapshot, host.snapshot())
+    )
+      return active?.promise ?? Promise.resolve();
     const controller = new AbortController();
     // Schedule work in a microtask so active is installed before even synchronous failures.
     const promise = Promise.resolve().then(async () => {
@@ -181,21 +227,11 @@ export function createForegroundCoordinator<Context, History, Intent>(
         const intent = await host.intent(context, history, snapshot, kind, controller.signal);
         if (!current(snapshot, controller) || intent === undefined) return;
         const result = await host.request(intent, snapshot, controller.signal);
-        if (!current(snapshot, controller) || !result || !validEdit(result, snapshot)) return;
-        const edit = Object.freeze({ start: result.start, end: result.end, text: result.text });
-        preview = { snapshot, edit };
-        host.present(edit, snapshot);
-        if (!current(snapshot, controller)) {
-          if (preview?.edit === edit) {
-            preview = undefined;
-            host.clear();
-          }
-        }
+        if (!current(snapshot, controller) || !result) return;
+        const edit = normalizeEdit(result, snapshot);
+        if (!edit) return;
+        present(snapshot, edit, () => current(snapshot, controller));
       } catch {
-        if (preview?.snapshot === snapshot) {
-          preview = undefined;
-          host.clear();
-        }
         // Failed or cancelled work must never surface a partial result.
       } finally {
         if (active?.controller === controller) active = undefined;
@@ -204,7 +240,79 @@ export function createForegroundCoordinator<Context, History, Intent>(
     active = { snapshot, controller, promise };
     return promise;
   }
+  function present(
+    snapshot: ForegroundSnapshot,
+    edit: ForegroundEdit,
+    current: () => boolean,
+  ): boolean {
+    const value = { snapshot, edit };
+    preview = value;
+    let shown = false;
+    try {
+      host.present(edit, snapshot);
+      shown = true;
+    } catch {
+      // Clear any partially displayed preview below.
+    }
+    try {
+      if (shown && preview === value && current()) return true;
+    } catch {
+      // A failed freshness check cannot leave the preview staged.
+    }
+    if (preview === value) {
+      preview = undefined;
+      try {
+        host.clear();
+      } catch {
+        /* The host could not clear the presentation. */
+      }
+    }
+    return false;
+  }
+  /** Publish an already computed edit only while its complete source snapshot is current. */
+  function publish(source: ForegroundSnapshot, candidate: ForegroundEdit): boolean {
+    const snapshot = capture(source)!;
+    const edit = normalizeEdit(candidate, snapshot);
+    if (
+      disposed ||
+      !eligible(snapshot) ||
+      !edit ||
+      !isSameEligibleSnapshot(snapshot, host.snapshot())
+    )
+      return false;
 
+    // Detach old work before invoking callbacks, which may publish newer work.
+    generation++;
+    const publication = generation;
+    cancelTimer();
+    const previous = active;
+    const oldPreview = preview;
+    active = undefined;
+    preview = undefined;
+    let cleared = true;
+    try {
+      if (oldPreview) host.clear();
+    } catch {
+      cleared = false;
+    } finally {
+      previous?.controller.abort();
+    }
+    if (
+      !cleared ||
+      disposed ||
+      generation !== publication ||
+      !isSameEligibleSnapshot(snapshot, host.snapshot())
+    )
+      return false;
+    return present(
+      snapshot,
+      edit,
+      () =>
+        !disposed &&
+        generation === publication &&
+        isSameEligibleSnapshot(snapshot, host.snapshot()),
+    );
+  }
   async function accept(): Promise<boolean> {
     const value = preview;
     if (!value || disposed || !isSameEligibleSnapshot(value.snapshot, host.snapshot())) {
@@ -264,29 +372,31 @@ export function createForegroundCoordinator<Context, History, Intent>(
     }
     if (isSameEligibleSnapshot(value.snapshot, current)) host.reveal(target);
     const next = capture(host.snapshot());
-    if (disposed || preview !== value || !isSameEligibleSnapshot(expected, next)) {
+    if (preview !== value) return false;
+    if (disposed || !isSameEligibleSnapshot(expected, next)) {
       invalidate();
       return false;
     }
-    preview = { ...value, snapshot: next! };
-    try {
-      host.present(value.edit, next!);
-    } catch {
-      invalidate();
-      return false;
-    }
-    if (disposed || !preview || !isSameEligibleSnapshot(next!, host.snapshot())) {
-      invalidate();
-      return false;
-    }
-    return true;
+    return present(
+      next!,
+      value.edit,
+      () => !disposed && isSameEligibleSnapshot(next!, host.snapshot()),
+    );
   }
 
   function contextExited() {
     cancelTimer();
     const setting = host.contextExitDelay;
     const delay = setting === true ? 1500 : setting;
-    if (disposed || typeof delay !== "number" || !Number.isFinite(delay) || delay < 0) return;
+    // Node treats delays above its timer limit as 1 ms.
+    if (
+      disposed ||
+      typeof delay !== "number" ||
+      !Number.isFinite(delay) ||
+      delay < 0 ||
+      delay > 2_147_483_647
+    )
+      return;
     const snapshot = capture(host.snapshot());
     if (!eligible(snapshot)) return;
     timer = setTimeout(() => {
@@ -299,5 +409,5 @@ export function createForegroundCoordinator<Context, History, Intent>(
     disposed = true;
     invalidate();
   }
-  return { trigger, invalidate, accept, navigate, contextExited, dispose };
+  return { trigger, publish, invalidate, accept, navigate, contextExited, dispose };
 }

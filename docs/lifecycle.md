@@ -41,9 +41,32 @@ repeated trigger. The first trigger's kind is passed to intent routing.
 - When the adapter detects a context exit, invalidate obsolete work first,
   then call `contextExited()`. Retriggering is off by default. Setting
   `contextExitDelay` to `true` uses 1,500 ms, and a nonnegative millisecond
-  value overrides the delay. A later exit replaces the pending timer, and
+  value up to 2,147,483,647 overrides the delay. Invalid or oversized delays
+  suppress retriggering. A later exit replaces the pending timer, and
   any explicit trigger or invalidation cancels it.
 
 Consumers that compute or hold speculative work must use the same document
 and revision identities and revalidate at their own async boundaries before
 publishing through the foreground lifecycle.
+
+## Publishing a precomputed edit
+
+Use `publish(snapshot, edit)` for validated reuse or the next edit from an
+acceptance queue. Pass the exact snapshot the edit was computed against.
+Publication calls none of the context, history, intent, or request callbacks.
+
+Publication is synchronous. It validates the snapshot, eligibility, and edit
+range before superseding any pending foreground work. It revalidates freshness
+after cancellation and presentation callbacks. It returns `true` only if the
+edit remains staged as the current preview. A `false` result means the caller
+must treat the edit as unpublished. Publication does not apply the edit.
+Navigation and acceptance use the same guards as for a foreground result,
+including the adapter's version check at the mutation boundary.
+
+`ForegroundEdit.postApplyCursor` is an optional UTF-16 offset into the
+document after replacement. It defaults to the end of the inserted text.
+The coordinator rejects offsets outside the resulting text, unsafe integers,
+and offsets that split a surrogate pair or CRLF. An explicit offset stays with
+the preview through navigation and is passed to the apply callback. After
+the version-bound edit succeeds, the adapter places the cursor at
+`edit.postApplyCursor ?? (edit.start + edit.text.length)`.
