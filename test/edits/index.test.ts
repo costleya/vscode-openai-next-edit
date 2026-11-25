@@ -41,6 +41,12 @@ function provider(value: unknown) {
   };
 }
 
+function inputAt(service: ReturnType<typeof provider>, index = 0): string | PromptPartition {
+  const call = service.request.mock.calls[index];
+  if (!call) throw new Error(`missing provider call ${index}`);
+  return call[0].input;
+}
+
 describe("generateNextEdit", () => {
   it.each([
     ["const x = 1;", "1", 0, "2", 10, 11],
@@ -234,7 +240,7 @@ describe("history and context", () => {
         fileId: uri,
         changes: [{ offset, length: change.from.length, text: change.to }],
         afterText: text,
-        origin: change.origin,
+        ...(change.origin === undefined ? {} : { origin: change.origin }),
       });
     }
     return { ...fixture(text), history: tracker.getRecords() };
@@ -248,8 +254,8 @@ describe("history and context", () => {
     const service = provider({ kind: "no_edit" });
     await generateNextEdit(withHistory, service);
     await generateNextEdit(withoutHistory, service);
-    const first = promptParts(service.request.mock.calls[0][0].input);
-    const second = promptParts(service.request.mock.calls[1][0].input);
+    const first = promptParts(inputAt(service));
+    const second = promptParts(inputAt(service, 1));
     expect(second.stablePrefix).toBe(first.stablePrefix);
     expect(JSON.parse(first.stablePrefix)).toEqual({
       active: withHistory.context.active,
@@ -290,7 +296,7 @@ describe("history and context", () => {
         result.edit.text +
         req.snapshot.text.slice(result.edit.end),
     ).toBe("private-prefix\nfunction newName() {}\nnewName();\nlet n = 2;\nprivate-suffix");
-    const input = promptData(service.request.mock.calls[0][0].input);
+    const input = promptData(inputAt(service));
     expect(input.history).toMatchObject([
       { kind: "replacement", changes: [{ removedText: "oldName", insertedText: "newName" }] },
       { kind: "replacement", changes: [{ removedText: "n = 1", insertedText: "n = 2" }] },
@@ -310,7 +316,7 @@ describe("history and context", () => {
     req.context.selection = { start, end: start };
     const service = provider({ kind: "no_edit" });
     expect(await generateNextEdit(req, service)).toEqual({ status: "no_edit" });
-    const input = promptData(service.request.mock.calls[0][0].input);
+    const input = promptData(inputAt(service));
     expect(JSON.stringify(input)).not.toContain("SECRET");
     expect(input.history).toEqual([]);
   });
@@ -323,7 +329,7 @@ describe("history and context", () => {
     req.context.active.text = req.snapshot.text.slice(0, req.snapshot.text.indexOf("SECRET"));
     const service = provider({ kind: "no_edit" });
     await generateNextEdit(req, service);
-    const input = promptData(service.request.mock.calls[0][0].input);
+    const input = promptData(inputAt(service));
     expect(input.history).toMatchObject([
       { kind: "replacement", changes: [{ removedText: "oldName", insertedText: "newName" }] },
     ]);
@@ -343,7 +349,7 @@ describe("history and context", () => {
       replacement: "function oldName() {}",
     });
     expect(await generateNextEdit(req, service)).toEqual({ status: "suppressed" });
-    const input = promptData(service.request.mock.calls[0][0].input);
+    const input = promptData(inputAt(service));
     expect(input.history).toMatchObject([
       { kind: "replacement", changes: [{ removedText: "oldName", insertedText: "newName" }] },
     ]);
@@ -425,7 +431,7 @@ describe("history and context", () => {
     const req = chain("SECRETvisible", [{ from: "SECRET", to: "" }]);
     const service = provider({ kind: "no_edit" });
     await generateNextEdit(req, service);
-    expect(JSON.stringify(service.request.mock.calls[0][0].input)).not.toContain("SECRET");
+    expect(JSON.stringify(inputAt(service))).not.toContain("SECRET");
   });
 
   it("suppresses a direct reversal of the user's rename", async () => {
@@ -473,7 +479,7 @@ describe("history and context", () => {
     },
   );
 
-  it("updates a distant multiline call after a signature and unrelated change", async () => {
+  it("updates a distant multiline call after a signature change and unrelated edit", async () => {
     const oldDeclaration =
       "function fetchData(url: string, timeout: number) {\n  return send(url, timeout);\n}";
     const newDeclaration =
@@ -510,7 +516,7 @@ describe("history and context", () => {
     ).toBe(
       'function fetchData(url: string, options: { timeout: number }) {\n  return send(url, options.timeout);\n}\n\nconst label = "after";\n\nconst result = fetchData(\n  endpoint,\n  { timeout: 5000 },\n);\nconsole.log(label, result);',
     );
-    const input = promptData(service.request.mock.calls[0][0].input);
+    const input = promptData(inputAt(service));
     expect(input.active.text).toBe(req.snapshot.text);
     expect(input.history).toMatchObject([
       {
@@ -521,10 +527,347 @@ describe("history and context", () => {
     ]);
   });
 
+  it("maps one replacement spanning related references while preserving another scope", async () => {
+    const before =
+      "function render(size: number) {\n  draw(size);\n  const note = 'keep';\n  log(size);\n}\nfunction other(size: number) {\n  return size;\n}";
+    const req = chain(before, [{ from: "render(size: number)", to: "render(width: number)" }]);
+    const anchor = "draw(size);\n  const note = 'keep';\n  log(size);";
+    const replacement = "draw(width);\n  const note = 'keep';\n  log(width);";
+    const service = provider({ kind: "edit", anchor, occurrence: 0, replacement });
+    const result = await generateNextEdit(req, service);
+    const start = req.snapshot.text.indexOf(anchor);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(result).toEqual({
+      status: "edit",
+      edit: {
+        uri,
+        version: 7,
+        start,
+        end: start + anchor.length,
+        text: replacement,
+        expectedText: anchor,
+      },
+    });
+    if (result.status !== "edit") throw new Error("expected edit");
+    expect(
+      req.snapshot.text.slice(0, result.edit.start) +
+        result.edit.text +
+        req.snapshot.text.slice(result.edit.end),
+    ).toBe(
+      "function render(width: number) {\n  draw(width);\n  const note = 'keep';\n  log(width);\n}\nfunction other(size: number) {\n  return size;\n}",
+    );
+    const input = promptData(inputAt(service));
+    expect(input.active.text).toBe(req.snapshot.text);
+    expect(input.history).toMatchObject([
+      {
+        kind: "replacement",
+        changes: [{ removedText: "render(size: number)", insertedText: "render(width: number)" }],
+      },
+    ]);
+  });
+
+  it("suppresses a broad reference update that also reverses a newer user edit", async () => {
+    const req = chain("draw(size);\nconst note = 'old';\nlog(size);", [
+      { from: "'old'", to: "'new'" },
+    ]);
+    expect(
+      await generateNextEdit(
+        req,
+        provider({
+          kind: "edit",
+          anchor: req.snapshot.text,
+          occurrence: 0,
+          replacement: "draw(width);\nconst note = 'old';\nlog(width);",
+        }),
+      ),
+    ).toEqual({ status: "suppressed" });
+  });
+
+  it("allows a broad reference update that preserves the newer edit and old spelling elsewhere", async () => {
+    const req = chain("draw(size);\nconst note = 'old';\nlog(size);\nconst label = 'old';", [
+      { from: "const note = 'old'", to: "const note = 'new'" },
+    ]);
+    const replacement = "draw(width);\nconst note = 'new';\nlog(width);\nconst label = 'old';";
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toEqual({
+      status: "edit",
+      edit: {
+        uri,
+        version: 7,
+        start: 0,
+        end: req.snapshot.text.length,
+        text: replacement,
+        expectedText: req.snapshot.text,
+      },
+    });
+  });
+
+  it("suppresses a grouped inverse after a later length-changing edit on the same line", async () => {
+    const req = chain("let x = 1; draw(size); note('old'); log(size);", [
+      { from: "'old'", to: "'new'" },
+      { from: "let x = 1;", to: "let longerName = 123;" },
+    ]);
+    const anchor = "draw(size); note('new'); log(size);";
+    expect(
+      await generateNextEdit(
+        req,
+        provider({
+          kind: "edit",
+          anchor,
+          occurrence: 0,
+          replacement: "draw(width); note('old'); log(width);",
+        }),
+      ),
+    ).toEqual({ status: "suppressed" });
+  });
+
+  it("suppresses an inverse within repeated long surrounding context", async () => {
+    const first =
+      "configure(defaultOptions, 1, 2, 3, 4, 5, 6, 'before', 7, 8, 9, 10, 11, 12, 13, otherOptions);";
+    const second = first.replace("'before'", "'second'");
+    const req = chain(
+      `draw(size);\n// first configuration\n${first}\n${second}\n// end configuration\nlog(size);`,
+      [{ from: "'before'", to: "'after'" }],
+    );
+    const replacement = req.snapshot.text
+      .replace("draw(size)", "draw(width)")
+      .replace("'after'", "'before'")
+      .replace("log(size)", "log(width)");
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toEqual({ status: "suppressed" });
+  });
+
+  it.each([
+    ["reverts the first call", '"before"', '"second"', "suppressed"],
+    ["changes only the second call", '"after"', '"before"', "edit"],
+  ])(
+    "classifies a grouped edit that %s with repeated flanks",
+    async (_name, first, second, status) => {
+      const before =
+        'draw(size);\nconfigure(defaultOptions, 1, 2, 3, 4, 5, 6, "before", 7, 8, 9, 10, 11, 12, 13, otherOptions);\nconfigure(defaultOptions, 1, 2, 3, 4, 5, 6, "second", 7, 8, 9, 10, 11, 12, 13, otherOptions);\nlog(size);';
+      const req = chain(before, [{ from: '"before"', to: '"after"' }]);
+      const replacement =
+        `draw(width);\nconfigure(defaultOptions, 1, 2, 3, 4, 5, 6, ${first}, 7, 8, 9, 10, 11, 12, 13, otherOptions);\n` +
+        `configure(defaultOptions, 1, 2, 3, 4, 5, 6, ${second}, 7, 8, 9, 10, 11, 12, 13, otherOptions);\nlog(width);`;
+      const result = await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      );
+      if (status === "suppressed") expect(result).toEqual({ status: "suppressed" });
+      else expect(result).toMatchObject({ status: "edit", edit: { text: replacement } });
+    },
+  );
+
+  it.each([
+    ["swaps calls and changes the other value", ['"before"', '"after"']],
+    ["adds a call", ['"after"', '"second"', '"before"']],
+  ])("allows a grouped edit that %s while preserving the newer value", async (_name, values) => {
+    const line = (value: string) =>
+      `configure(defaultOptions, 1, 2, 3, 4, 5, 6, ${value}, 7, 8, 9, 10, 11, 12, 13, otherOptions);`;
+    const req = chain(`draw(size);\n${line('"before"')}\n${line('"second"')}\nlog(size);`, [
+      { from: '"before"', to: '"after"' },
+    ]);
+    const replacement = `draw(width);\n${values.map(line).join("\n")}\nlog(width);`;
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { text: replacement } });
+  });
+
+  it("suppresses an inverse at the later of two calls with repeated flanks", async () => {
+    const line = (value: string) =>
+      `configure(defaultOptions, 1, 2, 3, 4, 5, 6, ${value}, 7, 8, 9, 10, 11, 12, 13, otherOptions);`;
+    const req = chain(`draw(size);\n${line('"second"')}\n${line('"before"')}\nlog(size);`, [
+      { from: '"before"', to: '"after"' },
+    ]);
+    const replacement = `draw(width);\n${line('"second"')}\n${line('"before"')}\nlog(width);`;
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toEqual({ status: "suppressed" });
+  });
+
+  it.each([
+    [
+      "function render(size) {\n  draw(size);\n  log(size);\n}",
+      "function render(size) {\n  draw(width);\n  log(width);\n}",
+    ],
+    [
+      "function render(size) { draw(size); log(size); }",
+      "function render(size) { draw(width); log(width); }",
+    ],
+  ])(
+    "suppresses a declaration reversal despite retained later references",
+    async (before, replacement) => {
+      const req = chain(before, [{ from: "render(size)", to: "render(width)" }]);
+      expect(
+        await generateNextEdit(
+          req,
+          provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+        ),
+      ).toEqual({ status: "suppressed" });
+    },
+  );
+
+  it.each([
+    ["renamed callee", (line: string) => line.replace("configure(", "configureCurrent(")],
+    ["renamed argument", (line: string) => line.replace("otherOptions", "currentOptions")],
+  ])("allows a grouped edit preserving the newer value with a %s", async (_name, rename) => {
+    const line = (value: string) =>
+      `configure(defaultOptions, 1, 2, 3, 4, 5, 6, ${value}, 7, 8, 9, 10, 11, 12, 13, otherOptions);`;
+    const req = chain(`draw(size);\n${line('"before"')}\n${line('"second"')}\nlog(size);`, [
+      { from: '"before"', to: '"after"' },
+    ]);
+    const replacement = `draw(width);\n${rename(line('"after"'))}\n${line('"before"')}\n${line('"second"')}\nlog(width);`;
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { text: replacement } });
+  });
+
+  it("allows a grouped edit with the old value at the end of another line", async () => {
+    const req = chain("draw(size);\n// mode before\n// mode other\nlog(size);", [
+      { from: "before", to: "after" },
+    ]);
+    const replacement = "draw(width);\n// mode after\n// mode before\nlog(width);";
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { text: replacement } });
+  });
+
+  it("allows an old literal in repeated syntax when the changed primary stays intact", async () => {
+    const req = chain('const primary = palette("red");\nconst secondary = palette("blue");', [
+      { from: '"red"', to: '"green"' },
+    ]);
+    const replacement = 'const primary = palette("green");\nconst secondary = palette("red");';
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { text: replacement } });
+  });
+
+  it.each([
+    ["old\nconst label = 1;", "old\nconst label = 2;"],
+    ["const label = 1;\nold", "const label = 2;\nold"],
+  ])("suppresses a broad inverse at an anchor edge", async (before, replacement) => {
+    const req = chain(before, [{ from: "old", to: "new" }]);
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toEqual({ status: "suppressed" });
+  });
+
+  it.each([
+    [
+      'const primary = palette("red");\ndraw(primary);',
+      'const primary = palettes.standard("green");\nconst fallback = palette("red");\ndraw(primary, fallback);',
+    ],
+    [
+      'const primary = palette("red");\ndraw(primary);',
+      `const primary = palettes.standard('green');\nconst fallback = palette("red");\ndraw(primary, fallback);`,
+    ],
+    [
+      'const primary = palette("red"); draw(primary);',
+      'const primary = palettes.standard("green"), fallback = palette("red"); draw(primary, fallback);',
+    ],
+  ])(
+    "allows old syntax at a new position while preserving the updated value",
+    async (before, replacement) => {
+      const req = chain(before, [{ from: '"red"', to: '"green"' }]);
+      expect(
+        await generateNextEdit(
+          req,
+          provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+        ),
+      ).toMatchObject({ status: "edit", edit: { text: replacement } });
+    },
+  );
+
+  it("allows preserving an adjacent same-batch insertion when restoring deleted text", async () => {
+    const before = "draw(size); note(OLD); log(size);";
+    const offset = before.indexOf("OLD");
+    const current = "draw(size); note(NEW); log(size);";
+    const tracker = new HistoryTracker();
+    tracker.open(uri, before);
+    tracker.record({
+      fileId: uri,
+      changes: [
+        { offset, length: 3, text: "" },
+        { offset: offset + 3, length: 0, text: "NEW" },
+      ],
+      afterText: current,
+    });
+    const replacement = "draw(width); note(OLDNEW); log(width);";
+    expect(
+      await generateNextEdit(
+        { ...fixture(current), history: tracker.getRecords() },
+        provider({ kind: "edit", anchor: current, occurrence: 0, replacement }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { text: replacement } });
+  });
+
+  it("allows a broad edit to restore overwritten historical text without undoing the newest edit", async () => {
+    const req = chain("draw(size); note('old'); log(size);", [
+      { from: "'old'", to: "'new'" },
+      { from: "'new'", to: "'other'" },
+    ]);
+    const replacement = "draw(width); note('other'); log(width); label('old');";
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { text: replacement } });
+  });
+
+  it("allows a broad edit after an insertion overwrites a previous deletion point", async () => {
+    const before = "draw(size); note('old'); log(size);";
+    const offset = before.indexOf("'old'");
+    const deleted = "draw(size); note(); log(size);";
+    const current = "draw(size); note('other'); log(size);";
+    const tracker = new HistoryTracker();
+    tracker.open(uri, before);
+    tracker.record({ fileId: uri, changes: [{ offset, length: 5, text: "" }], afterText: deleted });
+    tracker.record({
+      fileId: uri,
+      changes: [{ offset, length: 0, text: "'other'" }],
+      afterText: current,
+    });
+    const req = { ...fixture(current), history: tracker.getRecords() };
+    const replacement = "draw(width); note('other'); log(width); label('old');";
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: req.snapshot.text, occurrence: 0, replacement }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { text: replacement } });
+  });
+
   it("preserves explicit abstention without history", async () => {
     const service = provider({ kind: "no_edit" });
     expect(await generateNextEdit(fixture("const x = 1;"), service)).toEqual({ status: "no_edit" });
-    expect(promptData(service.request.mock.calls[0][0].input).history).toEqual([]);
+    expect(promptData(inputAt(service)).history).toEqual([]);
   });
 
   it.each([
@@ -551,7 +894,7 @@ describe("history and context", () => {
     const req = chain(before, changes);
     const service = provider({ kind: "no_edit" });
     expect(await generateNextEdit(req, service)).toEqual({ status: "no_edit" });
-    const history = promptData(service.request.mock.calls[0][0].input).history;
+    const history = promptData(inputAt(service)).history;
     expect(history).toHaveLength(changes.length);
     for (const [i, change] of changes.entries()) {
       expect(history[i]).toMatchObject({
@@ -654,7 +997,7 @@ describe("validation and history boundaries", () => {
     req.context.diagnostics.push({ message: "problem", start: 1, end: 2, severity: 2 });
     const service = provider({ kind: "no_edit" });
     await generateNextEdit(req, service);
-    expect(promptData(service.request.mock.calls[0][0].input)).toMatchObject({
+    expect(promptData(inputAt(service))).toMatchObject({
       related: [{ root: 1, path: "other.ts", text: "related", start: 4 }],
       diagnostics: [{ message: "problem", start: 1, end: 2, severity: 2 }],
     });
@@ -673,11 +1016,11 @@ describe("history integrity", () => {
     for (const history of [
       [{ ...valid, fileId: "file:///other.ts" }],
       [{ ...valid, afterText: "different" }],
-      [{ ...valid, changes: [{ ...valid.changes[0], offset: 99 }] }],
+      [{ ...valid, changes: [{ offset: 99, removedText: "old", insertedText: "new" }] }],
     ]) {
       const service = provider({ kind: "no_edit" });
       await generateNextEdit({ ...fixture("new"), history }, service);
-      expect(promptData(service.request.mock.calls[0][0].input).history).toEqual([]);
+      expect(promptData(inputAt(service)).history).toEqual([]);
     }
   });
 
@@ -687,7 +1030,7 @@ describe("history integrity", () => {
     tracker.record({ fileId: uri, changes: [{ offset: 1, length: 6, text: "" }], afterText: "ab" });
     const service = provider({ kind: "no_edit" });
     await generateNextEdit({ ...fixture("ab"), history: tracker.getRecords() }, service);
-    expect(promptData(service.request.mock.calls[0][0].input).history).toMatchObject([
+    expect(promptData(inputAt(service)).history).toMatchObject([
       { changes: [{ offset: 1, removedText: "SECRET", insertedText: "" }] },
     ]);
   });
@@ -730,7 +1073,7 @@ describe("history integrity", () => {
     expect(await generateNextEdit({ ...fixture(text, start, window), history }, service)).toEqual({
       status: "no_edit",
     });
-    expect(promptData(service.request.mock.calls[0][0].input).history).toEqual([]);
+    expect(promptData(inputAt(service)).history).toEqual([]);
   });
 });
 
