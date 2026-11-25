@@ -46,7 +46,7 @@ describe("history snapshots", () => {
       fileId: "a",
       changes: [{ offset, length, text }],
       afterText: after,
-      origin,
+      ...(origin === undefined ? {} : { origin }),
       selection,
     });
     expect(history.getRecords()).toEqual([
@@ -394,4 +394,266 @@ describe("invalid and empty events", () => {
     h.record({ fileId: "a", changes: [{ offset: 1, length: 0, text: "y" }], afterText: "xy" });
     expect(h.getRecords()).toEqual([expect.objectContaining({ beforeText: "x", afterText: "xy" })]);
   });
+});
+
+describe("assistant receipts", () => {
+  it("classifies a delayed provisional edit without disturbing later typing or snapshots", () => {
+    const h = new HistoryTracker();
+    h.open("a", "");
+    h.record({
+      fileId: "a",
+      changes: [{ offset: 0, length: 0, text: "a" }],
+      afterText: "a",
+      timestamp: 1,
+    });
+    const receipt = h.record({
+      fileId: "a",
+      changes: [{ offset: 1, length: 0, text: "b" }],
+      afterText: "ab",
+      timestamp: 2,
+      provisional: true,
+    });
+    h.record({
+      fileId: "a",
+      changes: [{ offset: 2, length: 0, text: "c" }],
+      afterText: "abc",
+      timestamp: 3,
+    });
+    expect(h.getRecords().map((r) => r.kind)).toEqual(["insertion", "insertion", "insertion"]);
+    expect(receipt).toBeDefined();
+    expect(h.classifyAssistant(receipt!)).toBe(true);
+    expect(h.classifyAssistant(receipt!)).toBe(true);
+    h.record({
+      fileId: "a",
+      changes: [{ offset: 3, length: 0, text: "d" }],
+      afterText: "abcd",
+      timestamp: 4,
+    });
+    expect(h.getRecords()).toEqual([
+      expect.objectContaining({ kind: "insertion", beforeText: "", afterText: "a" }),
+      expect.objectContaining({ kind: "assistant", beforeText: "a", afterText: "ab" }),
+      expect.objectContaining({ kind: "insertion", beforeText: "ab", afterText: "abcd" }),
+    ]);
+  });
+
+  it("invalidates coalesced receipts and rejects non-provisional, foreign and missing receipts", () => {
+    const h = new HistoryTracker();
+    const other = new HistoryTracker();
+    h.open("a", "");
+    other.open("a", "");
+    const first = h.record({
+      fileId: "a",
+      changes: [{ offset: 0, length: 0, text: "a" }],
+      afterText: "a",
+      timestamp: 1,
+    });
+    const aggregate = h.record({
+      fileId: "a",
+      changes: [{ offset: 1, length: 0, text: "b" }],
+      afterText: "ab",
+      timestamp: 2,
+    });
+    const foreign = other.record({
+      fileId: "a",
+      changes: [{ offset: 0, length: 0, text: "x" }],
+      afterText: "x",
+      provisional: true,
+    });
+    const missing = h.record({ fileId: "a", changes: [], afterText: "ab" });
+    expect(first).toBeDefined();
+    expect(aggregate).toBeDefined();
+    expect(aggregate).not.toBe(first);
+    expect(h.classifyAssistant(first!)).toBe(false);
+    expect(h.classifyAssistant(aggregate!)).toBe(false);
+    expect(h.classifyAssistant(foreign!)).toBe(false);
+    expect(h.classifyAssistant(missing!)).toBe(false);
+    expect(h.getRecords()).toEqual([
+      expect.objectContaining({ kind: "insertion", beforeText: "", afterText: "ab" }),
+    ]);
+  });
+
+  it("rejects evicted and invalidated receipts, and does not issue one for ignored events", () => {
+    const h = new HistoryTracker({ maxRecords: 1 });
+    h.open("a", "");
+    const evicted = h.record({
+      fileId: "a",
+      changes: [{ offset: 0, length: 0, text: "a" }],
+      afterText: "a",
+      provisional: true,
+    });
+    const stale = h.record({
+      fileId: "a",
+      changes: [{ offset: 1, length: 0, text: "b" }],
+      afterText: "ab",
+      provisional: true,
+    });
+    expect(h.classifyAssistant(evicted!)).toBe(false);
+    h.close("a");
+    h.open("a", "external");
+    expect(h.classifyAssistant(stale!)).toBe(false);
+    expect(
+      h.record({ fileId: "a", changes: [], afterText: "external", provisional: true }),
+    ).toBeUndefined();
+    expect(h.getRecords()).toEqual([]);
+  });
+
+  it.each(["undo", "redo"] as const)("does not reclassify provisional %s", (origin) => {
+    const h = new HistoryTracker();
+    h.open("a", "a");
+    const receipt = h.record({
+      fileId: "a",
+      changes: [{ offset: 0, length: 1, text: "b" }],
+      afterText: "b",
+      origin,
+      provisional: true,
+    });
+    expect(receipt).toBeDefined();
+    expect(h.classifyAssistant(receipt!)).toBe(false);
+    expect(h.getRecords()).toEqual([
+      expect.objectContaining({ kind: origin, beforeText: "a", afterText: "b" }),
+    ]);
+  });
+});
+
+it("invalidates a receipt on close even when identical reopen retains history", () => {
+  const h = new HistoryTracker();
+  h.open("a", "");
+  const receipt = h.record({
+    fileId: "a",
+    changes: [{ offset: 0, length: 0, text: "x" }],
+    afterText: "x",
+    provisional: true,
+  });
+  h.close("a");
+  h.open("a", "x");
+  expect(h.classifyAssistant(receipt!)).toBe(false);
+  expect(h.getRecords()).toEqual([
+    expect.objectContaining({ kind: "insertion", beforeText: "", afterText: "x" }),
+  ]);
+});
+
+describe("purging a file", () => {
+  it("preserves a pending receipt when an allowed file is reopened at its current snapshot", () => {
+    const h = new HistoryTracker();
+    h.open("excluded", "");
+    h.open("allowed", "");
+    const excluded = h.record({
+      fileId: "excluded",
+      changes: [{ offset: 0, length: 0, text: "x" }],
+      afterText: "x",
+      provisional: true,
+    });
+    const allowed = h.record({
+      fileId: "allowed",
+      changes: [{ offset: 0, length: 0, text: "y" }],
+      afterText: "y",
+      provisional: true,
+    });
+    h.purge("excluded");
+    h.open("allowed", "y");
+
+    expect(h.classifyAssistant(excluded!)).toBe(false);
+    expect(h.classifyAssistant(allowed!)).toBe(true);
+    expect(h.getRecords()).toEqual([
+      expect.objectContaining({
+        fileId: "allowed",
+        kind: "assistant",
+        beforeText: "",
+        afterText: "y",
+      }),
+    ]);
+  });
+
+  it("removes its history and receipts, and reopening starts from a fresh baseline", () => {
+    const h = new HistoryTracker();
+    h.open("a", "old");
+    h.open("b", "other");
+    const a = h.record({
+      fileId: "a",
+      changes: [{ offset: 3, length: 0, text: "!" }],
+      afterText: "old!",
+      provisional: true,
+    });
+    const b = h.record({
+      fileId: "b",
+      changes: [{ offset: 5, length: 0, text: "!" }],
+      afterText: "other!",
+      provisional: true,
+    });
+    h.purge("a");
+    h.purge("a");
+    expect(h.classifyAssistant(a!)).toBe(false);
+    expect(h.classifyAssistant(b!)).toBe(true);
+    h.open("a", "fresh");
+    h.record({ fileId: "a", changes: [{ offset: 5, length: 0, text: "!" }], afterText: "fresh!" });
+    expect(h.getRecords()).toEqual([
+      expect.objectContaining({
+        fileId: "b",
+        kind: "assistant",
+        beforeText: "other",
+        afterText: "other!",
+      }),
+      expect.objectContaining({ fileId: "a", beforeText: "fresh", afterText: "fresh!" }),
+    ]);
+  });
+
+  it("discards the baseline so an event before reopening only establishes a new one", () => {
+    const h = new HistoryTracker();
+    h.open("a", "old");
+    h.purge("a");
+    expect(
+      h.record({ fileId: "a", changes: [{ offset: 3, length: 0, text: "!" }], afterText: "old!" }),
+    ).toBeUndefined();
+    h.record({ fileId: "a", changes: [{ offset: 4, length: 0, text: "?" }], afterText: "old!?" });
+    expect(h.getRecords()).toEqual([
+      expect.objectContaining({ beforeText: "old!", afterText: "old!?" }),
+    ]);
+  });
+
+  it("preserves another file's active typing burst while ordinary close retains history", () => {
+    const h = new HistoryTracker();
+    h.open("a", "");
+    h.open("b", "");
+    h.record({ fileId: "a", changes: [{ offset: 0, length: 0, text: "a" }], afterText: "a" });
+    h.close("a");
+    expect(h.getRecords()).toEqual([expect.objectContaining({ fileId: "a", afterText: "a" })]);
+    h.record({
+      fileId: "b",
+      changes: [{ offset: 0, length: 0, text: "b" }],
+      afterText: "b",
+      timestamp: 1,
+    });
+    h.purge("a");
+    h.record({
+      fileId: "b",
+      changes: [{ offset: 1, length: 0, text: "c" }],
+      afterText: "bc",
+      timestamp: 2,
+    });
+    expect(h.getRecords()).toEqual([
+      expect.objectContaining({ fileId: "b", beforeText: "", afterText: "bc" }),
+    ]);
+  });
+});
+
+it("purges a file with a pending typing burst before starting fresh", () => {
+  const h = new HistoryTracker();
+  h.open("a", "");
+  h.record({
+    fileId: "a",
+    changes: [{ offset: 0, length: 0, text: "old" }],
+    afterText: "old",
+    timestamp: 1,
+  });
+  h.purge("a");
+  h.open("a", "new");
+  h.record({
+    fileId: "a",
+    changes: [{ offset: 3, length: 0, text: "!" }],
+    afterText: "new!",
+    timestamp: 2,
+  });
+  expect(h.getRecords()).toEqual([
+    expect.objectContaining({ fileId: "a", beforeText: "new", afterText: "new!" }),
+  ]);
 });

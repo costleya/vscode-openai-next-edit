@@ -48,3 +48,40 @@ file's retained records and uses the observed after text as its new baseline.
 History for other files stays available. A full-document replacement counts
 the full removed and inserted text, including when the editor reports a line
 ending conversion in that form.
+
+## Acknowledging a native assistant edit
+
+For a native edit whose command acknowledgement is pending, pass
+`provisional: true` in the change event and save the receipt returned by
+`record(event)`. The record initially has its inferred user classification.
+A provisional record creates a typing burst boundary on both sides, so its
+receipt always identifies that event alone.
+
+After the native command acknowledges acceptance, call
+`classifyAssistant(receipt)`. A successful call returns `true` and changes
+only that record's kind to `assistant`. Its position, snapshots and change
+details stay intact, including when newer user edits have arrived. Repeating
+the acknowledgement succeeds while the record is retained.
+
+Receipts are opaque and tracker-specific. Disabled history, invalid events
+and omitted changes return no receipt. A receipt expires when its record is
+evicted, its file's history is invalidated, or the file closes. Ordinary
+typing coalescing replaces the prior record and expires its prior receipt,
+returning a fresh receipt for the aggregate. Only provisional records are
+eligible for acknowledgement, and undo and redo remain ineligible.
+
+The editor adapter owns correlation between native acceptance tokens and
+receipts. It must acknowledge the exact receipt associated with the matching
+native change event.
+
+## Purging an excluded file
+
+Call `purge(fileId: string): void` when a file becomes excluded from context.
+It removes that file's retained history, baseline, receipt lifecycle, and
+pending typing burst. Repeated calls are safe. Other files retain their
+history, receipts, and typing bursts.
+
+A later `open(fileId, text)` establishes a fresh baseline. Without an explicit
+open, the first observed change establishes its after text as the baseline
+and produces no history record. Ordinary `close(fileId)` continues to retain
+history for an unchanged reopen.

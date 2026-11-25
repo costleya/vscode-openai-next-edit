@@ -13,6 +13,9 @@ export interface HistoryRecord {
   readonly kind: HistoryKind;
   readonly changes: readonly RecordedChange[];
 }
+interface RetainedHistoryRecord extends HistoryRecord {
+  kind: HistoryKind;
+}
 export interface RecordedChange {
   readonly offset: number;
   readonly removedText: string;
@@ -23,6 +26,11 @@ export interface HistoryChange {
   readonly length: number;
   readonly text: string;
 }
+declare const receiptBrand: unique symbol;
+export interface HistoryReceipt {
+  readonly [receiptBrand]: true;
+}
+
 export interface HistoryEvent {
   readonly fileId: string;
   /** Pass changes in VS Code event order. At the same old offset, edits appear in reverse order in the resulting text. */
@@ -30,6 +38,7 @@ export interface HistoryEvent {
   readonly afterText: string;
   readonly origin?: "undo" | "redo" | "assistant";
   readonly selection?: boolean;
+  readonly provisional?: boolean;
   readonly timestamp?: number;
 }
 export interface HistoryOptions {
@@ -40,7 +49,13 @@ export interface HistoryOptions {
 /** Tracks observed document snapshots; offsets use JavaScript's UTF-16 units. */
 export class HistoryTracker {
   private readonly documents = new Map<string, string>();
-  private records: HistoryRecord[] = [];
+  private records: RetainedHistoryRecord[] = [];
+  // Only retained records own snapshots. A receipt held by a caller cannot keep one alive.
+  private readonly receipts = new WeakMap<
+    RetainedHistoryRecord,
+    { receipt: HistoryReceipt; lifecycle: object }
+  >();
+  private readonly lifecycles = new Map<string, object>();
   private lastInsertion:
     | {
         fileId: string;
@@ -65,12 +80,19 @@ export class HistoryTracker {
   open(fileId: string, text: string): void {
     const latest = this.records.findLast((record) => record.fileId === fileId);
     if (latest && latest.afterText !== text) this.clearFile(fileId);
+    if (!this.lifecycles.has(fileId)) this.lifecycles.set(fileId, {});
     this.documents.set(fileId, text);
     this.lastInsertion = undefined;
   }
   close(fileId: string): void {
     this.documents.delete(fileId);
+    this.lifecycles.delete(fileId);
     this.lastInsertion = undefined;
+  }
+  purge(fileId: string): void {
+    this.documents.delete(fileId);
+    this.lifecycles.delete(fileId);
+    this.clearFile(fileId);
   }
   getRecords(): readonly HistoryRecord[] {
     return this.records.map((record) => ({
@@ -84,12 +106,25 @@ export class HistoryTracker {
 
   private clearFile(fileId: string): void {
     this.records = this.records.filter((record) => record.fileId !== fileId);
-    this.lastInsertion = undefined;
+    if (this.lastInsertion?.fileId === fileId) this.lastInsertion = undefined;
   }
 
-  record(event: HistoryEvent): void {
+  classifyAssistant(receipt: HistoryReceipt): boolean {
+    const record = this.records.find((record) => {
+      const entry = this.receipts.get(record);
+      return (
+        entry && entry.receipt === receipt && entry.lifecycle === this.lifecycles.get(record.fileId)
+      );
+    });
+    if (!record) return false;
+    record.kind = "assistant";
+    return true;
+  }
+
+  record(event: HistoryEvent): HistoryReceipt | undefined {
     const before = this.documents.get(event.fileId);
     this.documents.set(event.fileId, event.afterText);
+    if (!this.lifecycles.has(event.fileId)) this.lifecycles.set(event.fileId, {});
     if (before === undefined) {
       this.clearFile(event.fileId);
       return;
@@ -155,8 +190,9 @@ export class HistoryTracker {
       return;
     }
     const last = this.lastInsertion;
-    let record: HistoryRecord;
+    let record: RetainedHistoryRecord;
     if (
+      !event.provisional &&
       kind === "insertion" &&
       changes.length === 1 &&
       change &&
@@ -187,6 +223,7 @@ export class HistoryTracker {
     }
     const recordedChange = record.changes[0];
     this.lastInsertion =
+      !event.provisional &&
       kind === "insertion" &&
       changes.length === 1 &&
       change &&
@@ -213,5 +250,10 @@ export class HistoryTracker {
       ) > this.maxCharacters
     )
       this.records.shift();
+    const receipt = {} as HistoryReceipt;
+    if (event.provisional === true && kind !== "undo" && kind !== "redo") {
+      this.receipts.set(record, { receipt, lifecycle: this.lifecycles.get(event.fileId)! });
+    }
+    return receipt;
   }
 }
