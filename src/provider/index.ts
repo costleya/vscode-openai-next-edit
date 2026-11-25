@@ -1,3 +1,5 @@
+import type { PromptPartition } from "../provider-cache";
+
 export type ProviderUsage = {
   inputTokens?: number;
   outputTokens?: number;
@@ -23,7 +25,39 @@ export type ProviderOutcome = {
   httpStatus?: number;
 };
 
-type Request = { input: string; instructions?: string; maxOutputTokens?: number };
+export type ProviderObservation = Readonly<{
+  status: ProviderOutcome["status"];
+  dispatchAttempts: number;
+  /** Monotonic performance.now() timestamp in this process. */
+  dispatchedAtMs?: number;
+  usage?: Readonly<ProviderUsage>;
+}>;
+export type ProviderObserver = (observation: ProviderObservation) => void | Promise<void>;
+
+function notify(
+  observer: ProviderObserver | undefined,
+  outcome: ProviderOutcome,
+  dispatchAttempts: number,
+  dispatchedAtMs?: number,
+) {
+  try {
+    const result = observer?.({
+      status: outcome.status,
+      dispatchAttempts,
+      ...(dispatchedAtMs === undefined ? {} : { dispatchedAtMs }),
+      ...(outcome.usage ? { usage: { ...outcome.usage } } : {}),
+    });
+    if (result) void Promise.resolve(result).catch(() => {});
+  } catch {
+    /* Observers cannot affect requests. */
+  }
+}
+
+function validTokens(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+type Request = { input: string | PromptPartition; instructions?: string; maxOutputTokens?: number };
 type Options = {
   getApiKey: () => string | undefined;
   model?: string;
@@ -32,7 +66,11 @@ type Options = {
 };
 
 export type ModelProvider = {
-  request(input: Request, signal?: AbortSignal): Promise<ProviderOutcome>;
+  request(
+    input: Request,
+    signal?: AbortSignal,
+    observer?: ProviderObserver,
+  ): Promise<ProviderOutcome>;
 };
 
 const defaultModel = "gpt-6-luna";
@@ -53,10 +91,10 @@ function parse(data: unknown): ProviderOutcome {
   if (rawUsage) {
     usage = {};
     const details = object(rawUsage.input_tokens_details);
-    if (typeof rawUsage.input_tokens === "number") usage.inputTokens = rawUsage.input_tokens;
-    if (typeof rawUsage.output_tokens === "number") usage.outputTokens = rawUsage.output_tokens;
-    if (typeof rawUsage.total_tokens === "number") usage.totalTokens = rawUsage.total_tokens;
-    if (typeof details?.cached_tokens === "number") usage.cachedInputTokens = details.cached_tokens;
+    if (validTokens(rawUsage.input_tokens)) usage.inputTokens = rawUsage.input_tokens;
+    if (validTokens(rawUsage.output_tokens)) usage.outputTokens = rawUsage.output_tokens;
+    if (validTokens(rawUsage.total_tokens)) usage.totalTokens = rawUsage.total_tokens;
+    if (validTokens(details?.cached_tokens)) usage.cachedInputTokens = details.cached_tokens;
   }
   const extra = usage ? { usage } : {};
   if (envelope.status === "incomplete") return { status: "incomplete", ...extra };
@@ -107,13 +145,23 @@ export function createModelProvider(options: Options): ModelProvider {
     }
   }
 
-  function request(input: Request, signal?: AbortSignal): Promise<ProviderOutcome> {
-    if (signal?.aborted) return Promise.resolve({ status: "cancelled" });
-    if (active && queued) return Promise.resolve({ status: "busy" });
+  function request(
+    input: Request,
+    signal?: AbortSignal,
+    observer?: ProviderObserver,
+  ): Promise<ProviderOutcome> {
+    if (signal?.aborted || (active && queued)) {
+      const outcome: ProviderOutcome = { status: signal?.aborted ? "cancelled" : "busy" };
+      const result = Promise.resolve(outcome);
+      notify(observer, outcome, 0);
+      return result;
+    }
     return new Promise((resolve) => {
       const controller = new AbortController();
       const deadline = performance.now() + (options.timeoutMs ?? 30_000);
       let settled = false;
+      let dispatchAttempts = 0;
+      let dispatchedAtMs: number | undefined;
       const finish = (outcome: ProviderOutcome) => {
         if (settled) return;
         if (outcome.status !== "cancelled" && performance.now() >= deadline) {
@@ -125,6 +173,7 @@ export function createModelProvider(options: Options): ModelProvider {
         if (outcome.status === "cancelled" || outcome.status === "timeout") controller.abort();
         advance(job);
         resolve(outcome);
+        notify(observer, outcome, dispatchAttempts, dispatchedAtMs);
       };
       const cancel = () => finish({ status: "cancelled" });
       const timer = setTimeout(() => finish({ status: "timeout" }), options.timeoutMs ?? 30_000);
@@ -137,28 +186,50 @@ export function createModelProvider(options: Options): ModelProvider {
           void (async () => {
             try {
               const key = options.getApiKey();
+              if (settled) return;
               if (!key) {
                 finish({ status: "authentication" });
                 return;
               }
-              const response = await (options.fetch ?? fetch)(
-                "https://api.openai.com/v1/responses",
-                {
-                  method: "POST",
-                  headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    model,
-                    input: input.input,
-                    instructions: input.instructions,
-                    max_output_tokens: input.maxOutputTokens,
-                    store: false,
-                    stream: false,
-                    reasoning: { effort: "none" },
-                    service_tier: "fast",
-                  }),
-                  signal: controller.signal,
-                },
-              );
+              const partition = typeof input.input === "string" ? undefined : input.input;
+              const cached = partition && partition.stablePrefix.length > 0;
+              const wireInput = cached
+                ? [
+                    {
+                      role: "user",
+                      content: [
+                        {
+                          type: "input_text",
+                          text: partition.stablePrefix,
+                          prompt_cache_breakpoint: { mode: "explicit" },
+                        },
+                        { type: "input_text", text: partition.liveSuffix },
+                      ],
+                    },
+                  ]
+                : (partition?.liveSuffix ?? input.input);
+              const dispatch = options.fetch ?? fetch;
+              const init = {
+                method: "POST",
+                headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  model,
+                  input: wireInput,
+                  ...(cached ? { prompt_cache_options: { mode: "explicit" } } : {}),
+                  instructions: input.instructions,
+                  max_output_tokens: input.maxOutputTokens,
+                  store: false,
+                  stream: false,
+                  reasoning: { effort: "none" },
+                  text: { verbosity: "low" },
+                  service_tier: "fast",
+                }),
+                signal: controller.signal,
+              };
+              if (settled) return;
+              dispatchedAtMs = performance.now();
+              dispatchAttempts++;
+              const response = await dispatch("https://api.openai.com/v1/responses", init);
               if (settled || !response.ok) {
                 void response.body?.cancel().catch(() => {});
               }

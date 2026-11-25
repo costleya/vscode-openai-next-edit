@@ -63,6 +63,7 @@ describe("requestCompletion", () => {
         prefix + text + suffix,
       );
       const [request] = firstCall(mock.request.mock.calls);
+      if (typeof request.input !== "string") throw new Error("Expected string input");
       expect(JSON.parse(request.input)).toEqual({ languageId, prefix, suffix });
       expect(request.instructions).toMatch(/insert/i);
     },
@@ -211,6 +212,7 @@ describe("requestCompletion", () => {
       text: "value",
     });
     const [request] = firstCall(mock.request.mock.calls);
+    if (typeof request.input !== "string") throw new Error("Expected string input");
     expect(JSON.parse(request.input)).toEqual({
       languageId: "typescript",
       prefix: "a".repeat(23999),

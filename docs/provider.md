@@ -32,3 +32,22 @@ authorized API credential.
 
 - [GPT-6 Luna model](https://developers.openai.com/api/docs/models/gpt-6-luna)
 - [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode)
+
+A caller may pass a request-scoped `ProviderObserver` as the third argument
+to `request(input, signal, observer)`. It receives one settlement snapshot
+with `status`, `dispatchAttempts`, optional `dispatchedAtMs`, and optional
+numeric `usage`. A dispatch
+attempt means the transport function was invoked, including a synchronous
+transport failure. Requests rejected before dispatch report zero attempts.
+Cancellation and timeout retain the count of attempts already made.
+
+`dispatchedAtMs` is sampled immediately before transport invocation using
+`performance.now()`. It is absent when no dispatch occurs. Compare it only
+with timestamps from the same process and monotonic clock to measure time
+from scheduling to dispatch.
+
+Usage fields in the observation contain only nonnegative safe integer token
+counts. The snapshot contains no prompt, response text, credentials, paths, or
+upstream error payload. Observer failures are isolated from the request.
+Callers should keep the observer brief because it runs synchronously at
+settlement.

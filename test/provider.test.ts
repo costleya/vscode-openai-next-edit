@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createModelProvider } from "../src/provider/index";
+import { partitionPrompt } from "../src/provider-cache";
 
 const completed = (text = "hello") => ({
   status: "completed",
@@ -66,6 +67,7 @@ describe("model provider", () => {
       stream: false,
       reasoning: { effort: "none" },
       service_tier: "fast",
+      text: { verbosity: "low" },
     });
     expect(new Headers(fetch.mock.calls[1]![1]?.headers).get("authorization")).toBe(
       "Bearer second-secret",
@@ -446,5 +448,289 @@ describe("model provider", () => {
     expect(await provider.request({ input: "x" })).toMatchObject({ status: "transport_error" });
     expect(await provider.request({ input: "x" })).toMatchObject({ status: "api_error" });
     await Promise.resolve();
+  });
+  it("sends explicit cache breakpoints for stable prefixes without prewarming", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () =>
+      response({
+        ...completed(),
+        usage: {
+          input_tokens: 10,
+          output_tokens: 2,
+          total_tokens: 12,
+          input_tokens_details: { cached_tokens: 8 },
+        },
+      }),
+    );
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+    expect(
+      await provider.request({
+        input: partitionPrompt("stable", "live one"),
+        instructions: "guide",
+        maxOutputTokens: 42,
+      }),
+    ).toMatchObject({
+      status: "completed",
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12, cachedInputTokens: 8 },
+    });
+    expect(await provider.request({ input: partitionPrompt("stable", "live two") })).toMatchObject({
+      status: "completed",
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const first = JSON.parse(String(fetch.mock.calls[0]![1]?.body));
+    const second = JSON.parse(String(fetch.mock.calls[1]![1]?.body));
+    expect(first).toEqual({
+      model: "gpt-6-luna",
+      input: [
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "stable", prompt_cache_breakpoint: { mode: "explicit" } },
+            { type: "input_text", text: "live one" },
+          ],
+        },
+      ],
+      instructions: "guide",
+      max_output_tokens: 42,
+      store: false,
+      stream: false,
+      reasoning: { effort: "none" },
+      service_tier: "fast",
+      text: { verbosity: "low" },
+      prompt_cache_options: { mode: "explicit" },
+    });
+    expect(second.input).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text: "stable", prompt_cache_breakpoint: { mode: "explicit" } },
+          { type: "input_text", text: "live two" },
+        ],
+      },
+    ]);
+    expect(second.prompt_cache_options).toEqual({ mode: "explicit" });
+  });
+
+  it("sends empty-prefix partitions as plain strings without cache fields", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async () => response(completed()));
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+    await provider.request({ input: partitionPrompt("", "live") });
+    await provider.request({ input: "live" });
+    const partitioned = JSON.parse(String(fetch.mock.calls[0]![1]?.body));
+    const plain = JSON.parse(String(fetch.mock.calls[1]![1]?.body));
+    expect(partitioned).toEqual(plain);
+    expect(partitioned).toEqual({
+      model: "gpt-6-luna",
+      input: "live",
+      reasoning: { effort: "none" },
+      service_tier: "fast",
+      text: { verbosity: "low" },
+      store: false,
+      stream: false,
+    });
+    expect(partitioned).not.toHaveProperty("prompt_cache_options");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("observes settlement once with a detached, sanitized usage snapshot", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+      response({
+        ...completed("private text"),
+        usage: {
+          input_tokens: 8,
+          output_tokens: -1,
+          total_tokens: 2.5,
+          input_tokens_details: { cached_tokens: 3 },
+        },
+      }),
+    );
+    const observe = vi.fn();
+    const result = await createModelProvider({ getApiKey: () => "secret", fetch }).request(
+      { input: "prompt" },
+      undefined,
+      observe,
+    );
+    expect(observe).toHaveBeenCalledExactlyOnceWith({
+      status: "completed",
+      dispatchAttempts: 1,
+      dispatchedAtMs: expect.any(Number),
+      usage: { inputTokens: 8, cachedInputTokens: 3 },
+    });
+    expect(JSON.stringify(observe.mock.calls)).not.toMatch(/secret|private text|prompt/);
+    if (result.usage) result.usage.inputTokens = 99;
+    expect(observe.mock.calls[0]![0].usage.inputTokens).toBe(8);
+  });
+
+  it("counts fetch invocation even when fetch throws synchronously", async () => {
+    const observe = vi.fn();
+    const fetch = vi.fn<typeof globalThis.fetch>(() => {
+      throw new Error("secret");
+    });
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+    expect(await provider.request({ input: "x" }, undefined, observe)).toMatchObject({
+      status: "transport_error",
+    });
+    expect(observe).toHaveBeenCalledExactlyOnceWith({
+      status: "transport_error",
+      dispatchAttempts: 1,
+      dispatchedAtMs: expect.any(Number),
+    });
+  });
+
+  it("observes no dispatch for pre-abort, missing key, and synchronous credential abort", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const aborted = new AbortController();
+    aborted.abort();
+    const observe = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => undefined, fetch });
+    await provider.request({ input: "x" }, aborted.signal, observe);
+    await provider.request({ input: "x" }, undefined, observe);
+    const duringKey = new AbortController();
+    const other = createModelProvider({
+      getApiKey: () => {
+        duringKey.abort();
+        return "key";
+      },
+      fetch,
+    });
+    await other.request({ input: "x" }, duringKey.signal, observe);
+    expect(observe.mock.calls).toEqual([
+      [{ status: "cancelled", dispatchAttempts: 0 }],
+      [{ status: "authentication", dispatchAttempts: 0 }],
+      [{ status: "cancelled", dispatchAttempts: 0 }],
+    ]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("observes busy and queued cancellation once and ignores late active responses", async () => {
+    const pending = deferred<Response>();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockReturnValue(pending.promise);
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+    const activeController = new AbortController();
+    const queuedController = new AbortController();
+    const activeObserver = vi.fn();
+    const queuedObserver = vi.fn();
+    const busyObserver = vi.fn();
+    const active = provider.request({ input: "active" }, activeController.signal, activeObserver);
+    const queued = provider.request({ input: "queued" }, queuedController.signal, queuedObserver);
+    await provider.request({ input: "busy" }, undefined, busyObserver);
+    queuedController.abort();
+    activeController.abort();
+    await Promise.all([active, queued]);
+    pending.resolve(response(completed()));
+    await Promise.resolve();
+    expect(activeObserver).toHaveBeenCalledExactlyOnceWith({
+      status: "cancelled",
+      dispatchAttempts: 1,
+      dispatchedAtMs: expect.any(Number),
+    });
+    expect(queuedObserver).toHaveBeenCalledExactlyOnceWith({
+      status: "cancelled",
+      dispatchAttempts: 0,
+    });
+    expect(busyObserver).toHaveBeenCalledExactlyOnceWith({ status: "busy", dispatchAttempts: 0 });
+  });
+
+  it("isolates throwing and reentrant observers from queue settlement", async () => {
+    const pending = deferred<Response>();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockReturnValueOnce(pending.promise)
+      .mockImplementation(async () => response(completed()));
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+    const controller = new AbortController();
+    let reentrant: Promise<unknown> | undefined;
+    const first = provider.request({ input: "one" }, controller.signal, () => {
+      controller.abort();
+      reentrant = provider.request({ input: "three" });
+      throw new Error("observer");
+    });
+    const second = provider.request({ input: "two" });
+    pending.resolve(response(completed()));
+    expect(await first).toMatchObject({ status: "completed" });
+    expect(await second).toMatchObject({ status: "completed" });
+    expect(await reentrant).toMatchObject({ status: "completed" });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+  it("records dispatch time after queue wait in the performance clock", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<Response>();
+      const fetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockReturnValueOnce(pending.promise)
+        .mockImplementation(async () => response(completed()));
+      const provider = createModelProvider({ getApiKey: () => "key", fetch });
+      const first = provider.request({ input: "first" });
+      const observed = vi.fn();
+      const submittedAt = performance.now();
+      const second = provider.request({ input: "second" }, undefined, observed);
+      await vi.advanceTimersByTimeAsync(10);
+      const beforeDispatch = performance.now();
+      pending.resolve(response(completed()));
+      await first;
+      await second;
+      const dispatchedAt = observed.mock.calls[0]![0].dispatchedAtMs;
+      expect(dispatchedAt).toBeGreaterThan(submittedAt);
+      expect(dispatchedAt).toBeGreaterThanOrEqual(beforeDispatch);
+      expect(dispatchedAt).toBeLessThanOrEqual(performance.now());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("observes a queued deadline with no dispatch timestamp", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetch = vi.fn<typeof globalThis.fetch>().mockReturnValue(new Promise(() => {}));
+      const provider = createModelProvider({ getApiKey: () => "key", fetch, timeoutMs: 10 });
+      const first = provider.request({ input: "first" });
+      const observed = vi.fn();
+      const second = provider.request({ input: "second" }, undefined, observed);
+      await vi.advanceTimersByTimeAsync(10);
+      await Promise.all([first, second]);
+      expect(observed).toHaveBeenCalledExactlyOnceWith({ status: "timeout", dispatchAttempts: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("absorbs an asynchronously rejected observer while advancing the queue", async () => {
+    const pending = deferred<Response>();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockReturnValueOnce(pending.promise)
+      .mockImplementation(async () => response(completed()));
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+    const observer = vi.fn(async () => {
+      await Promise.resolve();
+      throw new Error("observer failed");
+    });
+    const first = provider.request({ input: "first" }, undefined, observer);
+    const second = provider.request({ input: "second" });
+    pending.resolve(response(completed()));
+    expect(await first).toMatchObject({ status: "completed" });
+    expect(await second).toMatchObject({ status: "completed" });
+    await Promise.resolve();
+    expect(observer).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it("does not dispatch if serialization synchronously aborts the request", async () => {
+    const controller = new AbortController();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const observer = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+    const input = {
+      input: "x",
+      get instructions() {
+        controller.abort();
+        return "guide";
+      },
+    };
+    expect(await provider.request(input, controller.signal, observer)).toMatchObject({
+      status: "cancelled",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(observer).toHaveBeenCalledExactlyOnceWith({ status: "cancelled", dispatchAttempts: 0 });
   });
 });
