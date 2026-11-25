@@ -148,21 +148,27 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
       if (!current(value) || !prepared) return;
       counts.extraRequests++;
       const edit = await host.request(prepared.request, target, value.controller.signal);
+      if (!edit) return;
+      const { start, end, text, postApplyCursor } = edit;
       if (
         !current(value) ||
-        !edit ||
-        !Number.isSafeInteger(edit.start) ||
-        !Number.isSafeInteger(edit.end) ||
-        edit.start < 0 ||
-        edit.start > edit.end ||
-        edit.end > target.text.length ||
-        typeof edit.text !== "string"
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        start > end ||
+        end > target.text.length ||
+        typeof text !== "string"
       )
         return;
       entry = {
         ...value,
         key: prepared.key,
-        edit: Object.freeze({ start: edit.start, end: edit.end, text: edit.text }),
+        edit: Object.freeze({
+          start,
+          end,
+          text,
+          ...(postApplyCursor === undefined ? {} : { postApplyCursor }),
+        }),
       };
     } catch {
       // Failed speculative work is never surfaced.
