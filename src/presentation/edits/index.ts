@@ -90,6 +90,16 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
     return value.edit.text.replace(/\r\n|\r|\n/g, eol);
   }
 
+  function normalizedCursor(value: Preview, text: string): number {
+    const { start, text: original, postApplyCursor } = value.edit;
+    if (postApplyCursor === undefined) return start + text.length;
+    if (postApplyCursor <= start) return postApplyCursor;
+    if (postApplyCursor >= start + original.length)
+      return postApplyCursor + text.length - original.length;
+    const eol = value.editor.document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
+    return start + original.slice(0, postApplyCursor - start).replace(/\r\n|\r|\n/g, eol).length;
+  }
+
   function clear() {
     preview = undefined;
     if (!preservingReceipt) {
@@ -219,14 +229,20 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
       }
       pending = undefined;
     }
-    const cursor = value.editor.document.positionAt(
-      value.edit.start + normalizedText(value).length,
-    );
+    const text = normalizedText(value);
+    const cursorOffset = normalizedCursor(value, text);
+    const cursor = value.editor.document.positionAt(cursorOffset);
     value.editor.selection = new vscode.Selection(cursor, cursor);
     changed.fire();
-    options.onDidAccept({ ...value.edit, text: normalizedText(value) }, value.snapshot, {
-      version: value.editor.document.version,
-    });
+    options.onDidAccept(
+      {
+        ...value.edit,
+        text,
+        ...(value.edit.postApplyCursor === undefined ? {} : { postApplyCursor: cursorOffset }),
+      },
+      value.snapshot,
+      { version: value.editor.document.version },
+    );
   });
   const subscriptions = [
     registration,
@@ -271,6 +287,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
       old.edit.start === edit.start &&
       old.edit.end === edit.end &&
       old.edit.text === edit.text &&
+      old.edit.postApplyCursor === edit.postApplyCursor &&
       isSameForegroundSnapshot(old.snapshot, {
         ...snapshot,
         cursor: old.snapshot.cursor,

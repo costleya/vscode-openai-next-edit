@@ -77,10 +77,11 @@ function setup(
   eol = 1,
   showErrorMessage = vi.fn(),
   registrationError?: unknown,
+  initialText = initial().text,
 ) {
   const original = {
     ...initial(),
-    text: eol === 2 ? initial().text.replaceAll("\n", "\r\n") : initial().text,
+    text: eol === 2 ? initialText.replaceAll("\n", "\r\n") : initialText,
   };
   let snapshot: ForegroundSnapshot | undefined = original;
   const selectionEvent = event<{ textEditor: unknown; kind?: number }>();
@@ -169,13 +170,15 @@ function setup(
   };
   const apply = vi.fn(() => true);
   const onDidAccept = vi.fn();
+  let presentedEdit: ForegroundEdit | undefined;
   const host = {
     snapshot: () => snapshot,
     context: async () => "context",
     history: async () => "history",
     intent: async () => "intent",
     request: async () => edit,
-    present: (value: ForegroundEdit, s: ForegroundSnapshot) => preview.present(value, s),
+    present: (value: ForegroundEdit, s: ForegroundSnapshot) =>
+      preview.present(presentedEdit ?? value, s),
     clear: () => preview.clear(),
     reveal: (offset: number) => preview.reveal(offset),
     apply,
@@ -233,6 +236,9 @@ function setup(
     vscode,
     apply,
     onDidAccept,
+    setPresentedEdit: (value: ForegroundEdit) => {
+      presentedEdit = value;
+    },
     selectionEvent,
     editorEvent,
     documentEvent,
@@ -307,6 +313,60 @@ describe("native edit preview", () => {
       new Range(new Position(1, 0), new Position(1, 0)),
     );
     expect(h.items()).toHaveLength(1);
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it("preserves a distinct post-acceptance cursor through explicit navigation", async () => {
+    const prefix = `first\n${"padding\n".repeat(80)}`;
+    const original = `${prefix}old <tag>\nlast`;
+    const edit = {
+      start: prefix.length,
+      end: prefix.length + "old <tag>".length,
+      text: "new\n  second line",
+      postApplyCursor: 2,
+    };
+    const h = setup(edit, 1, undefined, undefined, original);
+    await h.lifecycle.trigger("manual");
+    expect(h.preview.navigate()).toBe(true);
+    expect(h.editor.selection).toEqual(new Selection(new Position(81, 0), new Position(81, 0)));
+    expect(h.editor.revealRange).toHaveBeenCalledWith(
+      new Range(new Position(81, 0), new Position(81, 0)),
+    );
+    expect(h.document.getText()).toBe(original);
+    expect(h.apply).not.toHaveBeenCalled();
+
+    const item = h.items()[0]!;
+    expect(item.range).toEqual(new Range(new Position(81, 0), new Position(81, 9)));
+    expect(item.insertText).toBe(edit.text);
+    h.commit(item);
+    expect(h.document.getText()).toBe(`${prefix}new\n  second line\nlast`);
+    expect(h.editor.selection).toEqual(new Selection(new Position(0, 2), new Position(0, 2)));
+    expect(h.onDidAccept).toHaveBeenCalledExactlyOnceWith(
+      edit,
+      expect.objectContaining({ cursor: prefix.length }),
+      { version: 2 },
+    );
+    h.command(item.command?.arguments?.[0]);
+    expect(h.onDidAccept).toHaveBeenCalledOnce();
+    expect(await h.lifecycle.accept()).toBe(false);
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it("uses the new cursor when the same replacement is presented during navigation", async () => {
+    const edit = { start: 6, end: 15, text: "new\nline", postApplyCursor: 2 };
+    const h = setup(edit);
+    await h.lifecycle.trigger("manual");
+    const first = h.items()[0]!;
+    const updated = { ...edit, postApplyCursor: 4 };
+    h.setPresentedEdit(updated);
+    expect(h.preview.navigate()).toBe(true);
+    const second = h.items()[0]!;
+    expect(second).not.toBe(first);
+    h.commit(second);
+    expect(h.editor.selection).toEqual(new Selection(new Position(0, 4), new Position(0, 4)));
+    expect(h.onDidAccept).toHaveBeenCalledExactlyOnceWith(updated, expect.anything(), {
+      version: 2,
+    });
     expect(h.apply).not.toHaveBeenCalled();
   });
 
@@ -391,6 +451,35 @@ describe("native edit preview", () => {
       expect(h.onDidAccept).toHaveBeenCalledWith({ ...edit, text: normalized }, expect.anything(), {
         version: 2,
       });
+    },
+  );
+
+  it.each([
+    [2, "A\nB", 1, 1],
+    [2, "A\nB", 2, 3],
+    [2, "A\nB", 3, 4],
+    [2, "A\nB", 5, 6],
+    [1, "A\r\nB", 1, 1],
+    [1, "A\r\nB", 3, 2],
+    [1, "A\r\nB", 4, 3],
+    [1, "A\r\nB", 6, 5],
+  ])(
+    "maps an explicit replacement cursor across normalized EOL %s (offset %s)",
+    async (eol, text, sourceOffset, normalizedOffset) => {
+      const start = eol === 2 ? 7 : 6;
+      const edit = { start, end: start + 9, text, postApplyCursor: start + sourceOffset };
+      const h = setup(edit, eol);
+      await h.lifecycle.trigger("manual");
+      h.commit(h.items()[0]!);
+      const cursor = start + normalizedOffset;
+      const position = h.document.positionAt(cursor);
+      expect(h.editor.selection).toEqual(new Selection(position, position));
+      expect(h.onDidAccept).toHaveBeenCalledExactlyOnceWith(
+        { ...edit, text: eol === 2 ? "A\r\nB" : "A\nB", postApplyCursor: cursor },
+        expect.anything(),
+        { version: 2 },
+      );
+      expect(h.apply).not.toHaveBeenCalled();
     },
   );
 
