@@ -5,6 +5,7 @@ import {
   DIAGNOSTIC_DOCUMENT_SCHEME,
   isDiagnosticDocument,
 } from "../src/diagnostics/index";
+import type { DiagnosticObservation, DiagnosticScope } from "../src/diagnostics/index";
 
 describe("diagnostics", () => {
   it("correlates stages within a request and separates different requests", () => {
@@ -187,10 +188,339 @@ describe("diagnostics", () => {
     expect(diagnostics.snapshot()).toHaveLength(1024);
   });
 
+  it("records delayed observations with exact elapsed time and sanitized metadata", () => {
+    let now = 100;
+    const diagnostics = createDiagnostics({ clock: () => now });
+    const scope = diagnostics.begin();
+    now = 150;
+    scope.record("validation");
+    now = 200;
+    expect(
+      scope.recordAt("first-token", 120, {
+        reason: "success",
+        inputTokens: 3,
+        document: "secret document contents",
+      } as never),
+    ).toBe(true);
+    expect(diagnostics.snapshot()).toEqual([
+      {
+        version: 1,
+        requestId: 1,
+        stage: "first-token",
+        elapsedMs: 20,
+        reason: "success",
+        inputTokens: 3,
+      },
+      { version: 1, requestId: 1, stage: "validation", elapsedMs: 50 },
+    ]);
+    expect(diagnostics.render()).not.toContain("secret document contents");
+    expect(diagnostics.render()).not.toContain("observedAt");
+  });
+
+  it("keeps delayed observations exact and clamps subsequent records when the clock regresses", () => {
+    let now = 100;
+    const diagnostics = createDiagnostics({ clock: () => now });
+    const scope = diagnostics.begin();
+    now = 150;
+    scope.record("validation");
+    now = 200;
+    expect(scope.recordAt("first-token", 120)).toBe(true);
+    now = 130;
+    scope.record("displayed");
+    expect(diagnostics.snapshot().map((event) => [event.stage, event.elapsedMs])).toEqual([
+      ["first-token", 20],
+      ["validation", 50],
+      ["displayed", 50],
+    ]);
+  });
+
+  it("retains the prior observation and elapsed time when the clock becomes nonfinite", () => {
+    let now = 100;
+    const diagnostics = createDiagnostics({ clock: () => now });
+    const scope = diagnostics.begin();
+    now = 150;
+    scope.record("routing");
+    now = Number.NaN;
+    scope.record("validation");
+    now = 140;
+    scope.record("displayed");
+    expect(diagnostics.snapshot().map((event) => [event.stage, event.elapsedMs])).toEqual([
+      ["routing", 50],
+      ["validation", 50],
+      ["displayed", 50],
+    ]);
+  });
+
+  it("orders across scopes by observation, preserves ties, and retains the newest events", () => {
+    let now = 10;
+    const diagnostics = createDiagnostics({ capacity: 3, clock: () => now });
+    const first = diagnostics.begin();
+    now = 20;
+    const second = diagnostics.begin();
+    now = 100;
+    expect(first.recordAt("routing", 70)).toBe(true);
+    expect(second.recordAt("validation", 40)).toBe(true);
+    expect(second.recordAt("displayed", 70)).toBe(true);
+    expect(first.recordAt("first-token", 50)).toBe(true);
+    expect(first.recordAt("eligibility", 20)).toBe(true);
+    expect(diagnostics.snapshot().map((event) => [event.stage, event.elapsedMs])).toEqual([
+      ["first-token", 40],
+      ["routing", 60],
+      ["displayed", 50],
+    ]);
+    expect(
+      diagnostics
+        .render()
+        .split("\n")
+        .map((line) => JSON.parse(line)),
+    ).toEqual(diagnostics.snapshot());
+  });
+
+  it("accepts timestamps at scope start and current time", () => {
+    let now = 10;
+    const diagnostics = createDiagnostics({ clock: () => now });
+    const scope = diagnostics.begin();
+    now = 20;
+    expect(scope.recordAt("eligibility", 10)).toBe(true);
+    expect(scope.recordAt("accepted", 20)).toBe(true);
+    expect(diagnostics.snapshot().map((event) => event.elapsedMs)).toEqual([0, 10]);
+  });
+
+  it("rejects invalid observations and stages without changing stored events", () => {
+    let now = 10;
+    const diagnostics = createDiagnostics({ clock: () => now });
+    const scope = diagnostics.begin();
+    now = 20;
+    expect(scope.recordAt("routing", 15)).toBe(true);
+    const before = diagnostics.render();
+    for (const stamp of [NaN, Infinity, -Infinity, -1, 9, 21, "15"]) {
+      expect(scope.recordAt("validation", stamp as number)).toBe(false);
+    }
+    expect(scope.recordAt("unknown" as never, 15)).toBe(false);
+    expect(diagnostics.render()).toBe(before);
+  });
+
+  it("rejects observations when the start or current clock is invalid", () => {
+    for (const invalid of [NaN, Infinity, -Infinity, -1]) {
+      let now = invalid;
+      const diagnostics = createDiagnostics({ clock: () => now });
+      const invalidStart = diagnostics.begin();
+      now = 10;
+      expect(invalidStart.recordAt("routing", 5)).toBe(false);
+      const validStart = diagnostics.begin();
+      now = invalid;
+      expect(validStart.recordAt("routing", 10)).toBe(false);
+      expect(diagnostics.snapshot()).toEqual([]);
+    }
+  });
+
+  it("delivers sanitized frozen observations with the emitting scope and timestamps", () => {
+    let now = 100;
+    const delivered: { observation: DiagnosticObservation; scope: DiagnosticScope }[] = [];
+    const diagnostics = createDiagnostics({
+      clock: () => now,
+      observe: (observation, scope) => {
+        delivered.push({ observation, scope });
+      },
+    });
+    const scope = diagnostics.begin();
+    const scopes = new WeakMap<DiagnosticScope, string>([[scope, "request"]]);
+    now = 120;
+    scope.record("routing", { reason: "success", document: "secret" } as never);
+    now = 150;
+    expect(scope.recordAt("first-token", 110, { inputTokens: 2, source: "secret" } as never)).toBe(
+      true,
+    );
+    expect(delivered).toHaveLength(2);
+    expect(delivered[0]?.scope).toBe(scope);
+    expect(scopes.get(delivered[1]!.scope)).toBe("request");
+    expect(delivered[0]?.observation).toEqual({
+      version: 1,
+      requestId: scope.requestId,
+      stage: "routing",
+      elapsedMs: 20,
+      reason: "success",
+      scopeStartedAtMs: 100,
+      observedAtMs: 120,
+    });
+    expect(delivered[1]?.observation).toEqual({
+      version: 1,
+      requestId: scope.requestId,
+      stage: "first-token",
+      elapsedMs: 10,
+      inputTokens: 2,
+      scopeStartedAtMs: 100,
+      observedAtMs: 110,
+    });
+    expect(Object.isFrozen(delivered[0]!.observation)).toBe(true);
+    expect(Reflect.set(delivered[0]!.observation, "stage", "accepted")).toBe(false);
+    expect(Reflect.set(scope, "requestId", 999)).toBe(false);
+    expect(scope.requestId).toBe(delivered[0]!.observation.requestId);
+    expect(JSON.stringify(delivered)).not.toContain("secret");
+    expect(diagnostics.snapshot().map((event) => event.stage)).toEqual(["first-token", "routing"]);
+    expect(diagnostics.render()).not.toContain("accepted");
+  });
+
+  it("observes accepted events even when they immediately fall outside capacity", () => {
+    let now = 10;
+    const stages: string[] = [];
+    const diagnostics = createDiagnostics({
+      capacity: 1,
+      clock: () => now,
+      observe: (event) => {
+        stages.push(event.stage);
+      },
+    });
+    const scope = diagnostics.begin();
+    now = 30;
+    scope.record("displayed");
+    expect(scope.recordAt("routing", 20)).toBe(true);
+    expect(stages).toEqual(["displayed", "routing"]);
+    expect(diagnostics.snapshot().map((event) => event.stage)).toEqual(["displayed"]);
+  });
+
+  it("suppresses observation for invalid or backward clock samples while storing legacy records", () => {
+    for (const invalid of [NaN, Infinity, -Infinity, -1, 9]) {
+      let now = 10;
+      const stages: string[] = [];
+      const diagnostics = createDiagnostics({
+        clock: () => now,
+        observe: (event) => {
+          stages.push(event.stage);
+        },
+      });
+      const scope = diagnostics.begin();
+      now = invalid;
+      scope.record("routing");
+      expect(stages).toEqual([]);
+      expect(diagnostics.snapshot().map((event) => event.stage)).toEqual(["routing"]);
+    }
+    {
+      let now = 10;
+      const stages: string[] = [];
+      const diagnostics = createDiagnostics({
+        clock: () => now,
+        observe: (event) => {
+          stages.push(event.stage);
+        },
+      });
+      const scope = diagnostics.begin();
+      now = 20;
+      scope.record("routing");
+      now = 15;
+      scope.record("validation");
+      expect(stages).toEqual(["routing"]);
+      expect(diagnostics.snapshot().map((event) => event.stage)).toEqual(["routing", "validation"]);
+    }
+    for (const invalid of [NaN, Infinity, -1]) {
+      let now = invalid;
+      const observations: DiagnosticObservation[] = [];
+      const diagnostics = createDiagnostics({
+        clock: () => now,
+        observe: (event) => {
+          observations.push(event);
+        },
+      });
+      const scope = diagnostics.begin();
+      now = 20;
+      scope.record("routing");
+      expect(observations).toEqual([]);
+      expect(diagnostics.snapshot()).toHaveLength(1);
+    }
+  });
+
+  it("isolates observer failures and suppresses recursive delivery while retaining nested records", async () => {
+    let now = 10;
+    let calls = 0;
+    const diagnostics = createDiagnostics({
+      clock: () => now,
+      observe: (_event, scope) => {
+        calls++;
+        if (calls === 1) {
+          scope.record("invalidation");
+          throw new Error("observer failed");
+        }
+        return Promise.reject(new Error("observer rejected"));
+      },
+    });
+    const scope = diagnostics.begin();
+    now = 20;
+    expect(() => scope.record("routing")).not.toThrow();
+    expect(calls).toBe(1);
+    expect(scope.recordAt("accepted", 20)).toBe(true);
+    await Promise.resolve();
+    expect(calls).toBe(2);
+    expect(diagnostics.snapshot().map((event) => event.stage)).toEqual([
+      "routing",
+      "invalidation",
+      "accepted",
+    ]);
+  });
+
   it("recognizes diagnostic output documents", () => {
     expect(DIAGNOSTIC_DOCUMENT_SCHEME).toBe("next-edit-diagnostics");
     expect(isDiagnosticDocument(DIAGNOSTIC_DOCUMENT_SCHEME)).toBe(true);
     expect(isDiagnosticDocument("output")).toBe(true);
     expect(isDiagnosticDocument("file")).toBe(false);
+  });
+
+  it("retains only supported route values and the consumed reuse reason", () => {
+    const diagnostics = createDiagnostics();
+    const scope = diagnostics.begin();
+    scope.record("routing", { route: "continuation" });
+    scope.record("routing", { route: "next-edit" });
+    scope.record("routing", { route: "private-source" } as never);
+    scope.record("reuse", { reason: "consumed" });
+    const events = diagnostics.snapshot();
+    expect(events[0]).toMatchObject({ stage: "routing", route: "continuation" });
+    expect(events[1]).toMatchObject({ stage: "routing", route: "next-edit" });
+    expect(events[2]).not.toHaveProperty("route");
+    expect(events[3]).toMatchObject({ stage: "reuse", reason: "consumed" });
+    expect(diagnostics.render()).not.toContain("private-source");
+  });
+
+  it("captures a route accessor once before validation and never leaks later values", () => {
+    const observed: DiagnosticObservation[] = [];
+    const diagnostics = createDiagnostics({
+      observe: (event) => {
+        observed.push(event);
+      },
+    });
+    const scope = diagnostics.begin();
+    let reads = 0;
+    const details = {
+      get route() {
+        reads++;
+        return reads === 1 ? "continuation" : "private-route-secret";
+      },
+    };
+    scope.record("routing", details as never);
+    expect(reads).toBe(1);
+    expect(diagnostics.snapshot()[0]).toMatchObject({ stage: "routing", route: "continuation" });
+    expect(observed[0]).toMatchObject({ stage: "routing", route: "continuation" });
+    expect(diagnostics.render()).not.toContain("private-route-secret");
+    expect(JSON.stringify(observed)).not.toContain("private-route-secret");
+  });
+
+  it("does not admit a route that becomes valid only after its first read", () => {
+    const observed: DiagnosticObservation[] = [];
+    const diagnostics = createDiagnostics({
+      observe: (event) => {
+        observed.push(event);
+      },
+    });
+    let reads = 0;
+    const details = {
+      get route() {
+        reads++;
+        return reads === 1 ? "private-route-secret" : "next-edit";
+      },
+    };
+    diagnostics.begin().record("routing", details as never);
+    expect(reads).toBe(1);
+    expect(diagnostics.snapshot()[0]).not.toHaveProperty("route");
+    expect(observed[0]).not.toHaveProperty("route");
+    expect(diagnostics.render()).not.toContain("private-route-secret");
+    expect(JSON.stringify(observed)).not.toContain("private-route-secret");
   });
 });
