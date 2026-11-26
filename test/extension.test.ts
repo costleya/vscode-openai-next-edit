@@ -3305,6 +3305,69 @@ describe("extension editor boundary", () => {
     session.dispose();
   });
 
+  it("invalidates a presented inline item on a queued selection event", async () => {
+    const h = setup();
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const events: SessionObservation[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => ({ start: 3, end: 3, text: "next" }),
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(
+        h.inlineProvider.provideInlineCompletionItems(h.document, cursor, {}, {}),
+      ).toHaveLength(1);
+      h.selection.fire({ textEditor: h.editor });
+      expect(events.some((event) => event.stage === "invalidation")).toBe(true);
+      expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+        "editor.action.inlineSuggest.hide",
+      );
+      expect(h.inlineProvider.provideInlineCompletionItems(h.document, cursor, {}, {})).toEqual([]);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("cancels a recreated session's request on focus loss and recovers on a new command", async () => {
+    const h = setup();
+    const oldRequest = vi.fn().mockResolvedValue(undefined);
+    const request = vi.fn().mockResolvedValue(undefined);
+    const first = createExtensionSession(h.api, h.context, { request: oldRequest });
+    await first.trigger("manual");
+    expect(oldRequest).toHaveBeenCalledOnce();
+    first.dispose();
+    first.dispose();
+
+    const session = createExtensionSession(h.api, h.context, { request });
+    const original = contextModule.collectContext;
+    const collect = vi.spyOn(contextModule, "collectContext");
+    try {
+      await h.api.commands.executeCommand("openaiNextEdit.requestSuggestion");
+      expect(request).toHaveBeenCalledOnce();
+      collect.mockImplementation((...args) => {
+        h.api.window.state = { ...h.api.window.state, focused: false };
+        h.windowState.fire(h.api.window.state);
+        h.api.window.state = { ...h.api.window.state, focused: true };
+        return original(...args);
+      });
+      await h.api.commands.executeCommand("openaiNextEdit.requestSuggestion");
+      expect(request).toHaveBeenCalledOnce();
+      collect.mockRestore();
+      h.api.window.state = { ...h.api.window.state, focused: true };
+      h.windowState.fire(h.api.window.state);
+      await h.api.commands.executeCommand("openaiNextEdit.requestSuggestion");
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(oldRequest).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      collect.mockRestore();
+    }
+  });
+
   it("invalidates an in-flight request when active-file diagnostics change", async () => {
     const h = setup();
     let entered!: (signal: AbortSignal) => void;

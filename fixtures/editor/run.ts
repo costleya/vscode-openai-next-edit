@@ -4,8 +4,9 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import * as vscode from "vscode";
 import type { createExtensionSession } from "../../src/extension.js";
-import type { EditorSnapshot } from "../../src/shared/contracts.js";
+import type { EditorSnapshot, SessionObservation } from "../../src/shared/contracts.js";
 import type { ForegroundEdit } from "../../src/lifecycle/index.js";
+import { actOnDisplayedInline } from "./inline.js";
 
 async function until(
   predicate: () => boolean | Promise<boolean>,
@@ -18,6 +19,29 @@ async function until(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for ${description}`);
+}
+
+function selectionChanged(
+  editor: vscode.TextEditor,
+  selections: readonly vscode.Selection[],
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      listener.dispose();
+      reject(new Error("Timed out waiting for editor selection change"));
+    }, 10000);
+    const listener = vscode.window.onDidChangeTextEditorSelection((event) => {
+      if (
+        event.textEditor !== editor ||
+        event.selections.length !== selections.length ||
+        !event.selections.every((selection, index) => selection.isEqual(selections[index]!))
+      )
+        return;
+      clearTimeout(timer);
+      listener.dispose();
+      resolve();
+    });
+  });
 }
 
 async function runFixture(workspace: string) {
@@ -45,7 +69,13 @@ async function runFixture(workspace: string) {
   fs.writeFileSync(uri.fsPath, "function value() {\n    \n}\n");
   const document = await vscode.workspace.openTextDocument(uri);
   const editor = await vscode.window.showTextDocument(document);
-  editor.selection = new vscode.Selection(1, 4, 1, 4);
+  const initialSelection = new vscode.Selection(1, 4, 1, 4);
+  if (!editor.selection.isEqual(initialSelection)) {
+    const initialChanged = selectionChanged(editor, [initialSelection]);
+    editor.selection = initialSelection;
+    await initialChanged;
+  }
+  await vscode.commands.executeCommand("workbench.action.focusWindow");
   await vscode.commands.executeCommand("workbench.action.focusActiveEditorGroup");
   await until(() => vscode.window.state.focused, "focused fixture window");
   let requests = 0;
@@ -66,14 +96,21 @@ async function runFixture(workspace: string) {
       },
     };
   };
-  const create = () =>
-    product.createExtensionSession(vscode, makeContext(), {
+  let diagnostics: SessionObservation[] = [];
+  const create = () => {
+    const events: SessionObservation[] = [];
+    diagnostics = events;
+    return product.createExtensionSession(vscode, makeContext(), {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
       request: async (snapshot, signal) => {
         requests++;
         if (pending.length) return pending.shift()!(snapshot, signal);
         return typeof result === "function" ? result(snapshot) : result;
       },
     });
+  };
   let session = create();
   try {
     const snapshot = session.snapshot();
@@ -90,24 +127,58 @@ async function runFixture(workspace: string) {
     assert.equal(document.getText(), snapshot.text);
     observations.push("controlled no-suggestion request through the session");
 
+    session.dispose();
+    // A second dispose must be harmless, and the replacement must handle the command once.
+    session.dispose();
+    session = create();
+    const prior = requests;
+    await vscode.commands.executeCommand("openaiNextEdit.requestSuggestion");
+    assert.equal(requests, prior + 1, "Recreated session must handle the command exactly once");
+    observations.push("dispose and recreate without duplicate command registration");
+
     result = (capture) => ({
       start: capture.cursor,
       end: capture.cursor,
       text: "const doubled = 2;\n    return doubled;",
     });
+    const firstEvent = diagnostics.length;
     await session.trigger("manual");
-    assert.equal(requests, 2);
+    assert.equal(requests, 3);
     assert.equal(document.getText(), snapshot.text, "Preview must preserve document bytes");
-    await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
-    await visualCheckpoint("inline");
-    await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
+    const eligibility = diagnostics
+      .slice(firstEvent)
+      .find((event) => event.scopeKind === "manual" && event.stage === "eligibility");
+    assert.ok(eligibility, "The insertion request must have a diagnostic scope");
+    await actOnDisplayedInline(
+      diagnostics,
+      eligibility.requestId,
+      async () => vscode.commands.executeCommand("editor.action.inlineSuggest.commit"),
+      10000,
+      () => visualCheckpoint("inline"),
+    );
     await until(() => document.getText().includes("return doubled;"), "native inline insertion");
     observations.push("actual native multiline inline acceptance");
 
     const beforeDismissal = document.getText();
+    const dismissalEvents = diagnostics.length;
     await session.trigger("manual");
-    await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
-    await vscode.commands.executeCommand("editor.action.inlineSuggest.hide");
+    const dismissal = diagnostics
+      .slice(dismissalEvents)
+      .find((event) => event.scopeKind === "manual" && event.stage === "eligibility");
+    assert.ok(dismissal, "The dismissal request must have a diagnostic scope");
+    await actOnDisplayedInline(diagnostics, dismissal.requestId, async () =>
+      vscode.commands.executeCommand("editor.action.inlineSuggest.hide"),
+    );
+    await until(
+      () =>
+        diagnostics.some(
+          (event) =>
+            event.requestId === dismissal.requestId &&
+            event.stage === "invalidation" &&
+            event.reason === "stale",
+        ),
+      "native dismissal invalidation",
+    );
     await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
     await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
     assert.equal(
@@ -155,44 +226,60 @@ async function runFixture(workspace: string) {
     assert.equal(session.publish(beforeEdit, { start, end: start + 7, text: "stale" }), false);
     observations.push("stale snapshot publication rejected");
 
+    // The editor properties update before their selection events reach the session.
+    // Drain both events before starting the request they would otherwise cancel.
     const single = editor.selection;
-    editor.selections = [single, new vscode.Selection(0, 0, 0, 0)];
+    const multiple = [single, new vscode.Selection(0, 0, 0, 0)];
+    const multipleChanged = selectionChanged(editor, multiple);
+    editor.selections = multiple;
+    await multipleChanged;
     await until(() => session.snapshot()?.multilineSelection === true, "multiple-cursor guard");
     const beforeMultiple = requests;
     await session.trigger("manual");
     assert.equal(requests, beforeMultiple);
+    const singleChanged = selectionChanged(editor, [single]);
     editor.selection = single;
+    await singleChanged;
     await until(() => session.snapshot()?.multilineSelection === false, "single-cursor recovery");
     observations.push("multiple cursors suppress requests and recover");
 
     let release: ((result: ForegroundEdit | undefined) => void) | undefined;
+    let pendingSignal: AbortSignal | undefined;
     pending.push(
-      () =>
+      (_snapshot, signal) =>
         new Promise((resolve) => {
+          pendingSignal = signal;
           release = resolve;
         }),
     );
     const beforePending = session.snapshot();
+    const pendingEvents = diagnostics.length;
     const inFlight = session.trigger("manual");
     await until(() => typeof release === "function", "controlled pending request");
+    const pendingRequest = diagnostics
+      .slice(pendingEvents)
+      .find((event) => event.scopeKind === "manual" && event.stage === "eligibility");
+    assert.ok(pendingRequest, "The pending request must have a diagnostic scope");
+    result = undefined;
     await editor.edit((builder) => builder.insert(new vscode.Position(0, 0), "// user edit\n"));
+    await until(() => pendingSignal?.aborted === true, "user edit to cancel pending request");
     const afterUserEdit = document.getText();
     assert.ok(beforePending);
     assert.ok(release);
     release({ start: beforePending.cursor, end: beforePending.cursor, text: "STALE" });
     await inFlight;
+    assert.equal(
+      diagnostics.some(
+        (event) =>
+          event.requestId === pendingRequest.requestId && event.stage === "provider-handoff",
+      ),
+      false,
+      "A cancelled request must not hand off its late result",
+    );
     await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
     await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
     assert.equal(document.getText(), afterUserEdit);
     observations.push("actual user edit invalidates a late request result");
-    session.dispose();
-    session.dispose();
-    session = create();
-    const prior = requests;
-    result = undefined;
-    await vscode.commands.executeCommand("openaiNextEdit.requestSuggestion");
-    await until(() => requests === prior + 1, "request after session recreation");
-    observations.push("dispose and recreate without duplicate command registration");
   } finally {
     session.dispose();
   }

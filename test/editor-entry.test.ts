@@ -2,10 +2,124 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { actOnDisplayedInline } from "../fixtures/editor/inline";
+import type { SessionObservation } from "../src/shared/contracts";
 
 const vscodeMock = vi.hoisted(() => ({}));
 vi.mock("vscode", () => vscodeMock);
 import { activate } from "../fixtures/editor/extension";
+
+describe("native inline commit barrier", () => {
+  const event = (requestId: number, stage: SessionObservation["stage"]): SessionObservation => ({
+    version: 1,
+    requestId,
+    stage,
+    elapsedMs: 0,
+    scopeStartedAtMs: 0,
+    observedAtMs: 0,
+    scopeKind: "manual",
+  });
+
+  it("waits for this request to be displayed before committing", async () => {
+    vi.useFakeTimers();
+    try {
+      const events: SessionObservation[] = [];
+      let visible = false;
+      let document = "before";
+      const commit = vi.fn(async () => {
+        if (visible) document = "before insertion";
+      });
+
+      // The former fixture sequence committed as soon as trigger returned.
+      await commit();
+      expect(document).toBe("before");
+      commit.mockClear();
+      const work = actOnDisplayedInline(events, 2, commit, 1000);
+      events.push(event(1, "displayed"), event(2, "provider-handoff"));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(commit).not.toHaveBeenCalled();
+      expect(document).toBe("before");
+      visible = true;
+      events.push(event(2, "displayed"));
+      await vi.advanceTimersByTimeAsync(100);
+      await work;
+      expect(commit).toHaveBeenCalledOnce();
+      expect(document).toBe("before insertion");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails without committing when the request is invalidated", async () => {
+    vi.useFakeTimers();
+    try {
+      const events: SessionObservation[] = [];
+      const commit = vi.fn().mockResolvedValue(undefined);
+      const work = actOnDisplayedInline(events, 2, commit, 1000);
+      const failure = expect(work).rejects.toThrow(/invalidat/i);
+      events.push(event(1, "invalidation"), event(2, "invalidation"));
+      await vi.advanceTimersByTimeAsync(100);
+      await failure;
+      expect(commit).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not commit if the displayed request is invalidated during the checkpoint", async () => {
+    const events = [event(2, "displayed")];
+    const commit = vi.fn().mockResolvedValue(undefined);
+    await expect(
+      actOnDisplayedInline(events, 2, commit, 1000, async () => {
+        events.push(event(2, "invalidation"));
+      }),
+    ).rejects.toThrow(/invalidat/i);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("waits for the current request to be displayed before hiding it", async () => {
+    vi.useFakeTimers();
+    try {
+      const events: SessionObservation[] = [];
+      const hide = vi.fn().mockResolvedValue(undefined);
+      const work = actOnDisplayedInline(events, 2, hide, 1000);
+      events.push(event(1, "displayed"));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(hide).not.toHaveBeenCalled();
+      events.push(event(2, "displayed"));
+      await vi.advanceTimersByTimeAsync(100);
+      await work;
+      expect(hide).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not hide if the displayed request is invalidated during the checkpoint", async () => {
+    const events = [event(2, "displayed")];
+    const hide = vi.fn().mockResolvedValue(undefined);
+    await expect(
+      actOnDisplayedInline(events, 2, hide, 1000, async () => {
+        events.push(event(2, "invalidation"));
+      }),
+    ).rejects.toThrow(/invalidat/i);
+    expect(hide).not.toHaveBeenCalled();
+  });
+
+  it("times out without committing when the host never displays the request", async () => {
+    vi.useFakeTimers();
+    try {
+      const commit = vi.fn().mockResolvedValue(undefined);
+      const work = actOnDisplayedInline([], 2, commit, 100);
+      const failure = expect(work).rejects.toThrow(/timed out/i);
+      await vi.advanceTimersByTimeAsync(150);
+      await failure;
+      expect(commit).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 async function fixture(
   workspace: string | undefined,
