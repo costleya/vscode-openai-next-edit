@@ -25,18 +25,6 @@
           "default": false,
           "scope": "machine",
           "description": "Opt in to the disposable installed matrix fixture."
-        },
-        "nextEditInstalledMatrix.performanceRun": {
-          "type": "object",
-          "default": {},
-          "scope": "machine",
-          "description": "Controlled performance output, recorder path, and freshly externally verified window identity."
-        },
-        "nextEditInstalledMatrix.benchmarkCheckout": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "description": "Absolute checkout path for the controlled calibration fixture."
         }
       }
     },
@@ -100,14 +88,6 @@
       {
         "command": "nextEditMatrix.nativeAction",
         "title": "Matrix: Native Action"
-      },
-      {
-        "command": "nextEditMatrix.performanceSmoke",
-        "title": "Matrix: Run Controlled Performance Smoke"
-      },
-      {
-        "command": "nextEditMatrix.calibration",
-        "title": "Matrix: Run Controlled Calibration"
       },
       {
         "command": "nextEditMatrix.exclusions",

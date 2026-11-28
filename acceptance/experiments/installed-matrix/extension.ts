@@ -4,7 +4,6 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import * as transport from "./transport";
 import * as diagnostics from "./diagnostics";
-import * as calibration from "./calibration";
 import * as widget from "./widget";
 import { createSnippetReadonly, snippetReadonlyScenarios } from "./snippet-readonly";
 import editorScenarios from "./editor-scenarios.json";
@@ -832,89 +831,6 @@ export const activate = (context: vscode.ExtensionContext) => {
       throw Error("Native action command failed");
     }
   });
-  register("performanceSmoke", async () => {
-    const workspace = fs.realpathSync(guard());
-    const settings = vscode.workspace.getConfiguration("nextEditInstalledMatrix");
-    const checkoutValue = settings.inspect("benchmarkCheckout")?.globalValue;
-    if (typeof checkoutValue !== "string" || !path.isAbsolute(checkoutValue))
-      throw Error("Performance checkout user setting required");
-    const root = fs.realpathSync(checkoutValue);
-    const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-    if (manifest.name !== "openai-next-edit" || manifest.publisher !== "costleya")
-      throw Error("Invalid performance checkout");
-    const expected = path.join(root, "acceptance", "performance", "smoke-editor.cjs");
-    if (!fs.existsSync(expected)) throw Error("Performance checkout must contain the #59 runner");
-    const entry = fs.realpathSync(expected);
-    if (entry !== expected) throw Error("Invalid performance entry");
-    type Bounds = { x: number; y: number; width: number; height: number };
-    type WindowProof = {
-      windowId: number;
-      ownerPid: number;
-      originalMainPid: number;
-      frontmostPid: number;
-      title: string;
-      focusedWindowTitle: string;
-      bounds: Bounds;
-      focusedBounds: Bounds;
-      onScreen: boolean;
-      matchingOwnedTitles: number;
-      observedAtUnixMs: number;
-      workspace: string;
-    };
-    const run = settings.inspect<{
-      outputDir: string;
-      recorderPath: string;
-      verifiedWindow: WindowProof;
-    }>("performanceRun")?.globalValue;
-    const proof = run?.verifiedWindow;
-    const positiveId = (n: number) => Number.isSafeInteger(n) && n > 0;
-    const boundsValid = (b: Bounds) =>
-      b && [b.x, b.y, b.width, b.height].every(Number.isFinite) && b.width > 0 && b.height > 0;
-    const sameBounds = (a: Bounds, b: Bounds) =>
-      (["x", "y", "width", "height"] as const).every((k) => a[k] === b[k]);
-    const age = Date.now() - (proof?.observedAtUnixMs ?? NaN);
-    if (
-      !run ||
-      typeof run.outputDir !== "string" ||
-      !path.isAbsolute(run.outputDir) ||
-      typeof run.recorderPath !== "string" ||
-      !path.isAbsolute(run.recorderPath) ||
-      !proof ||
-      !positiveId(proof.windowId) ||
-      !positiveId(proof.ownerPid) ||
-      proof.ownerPid !== proof.originalMainPid ||
-      proof.ownerPid !== proof.frontmostPid ||
-      typeof proof.title !== "string" ||
-      !proof.title.includes(path.basename(workspace)) ||
-      proof.title !== proof.focusedWindowTitle ||
-      !boundsValid(proof.bounds) ||
-      !boundsValid(proof.focusedBounds) ||
-      !sameBounds(proof.bounds, proof.focusedBounds) ||
-      proof.onScreen !== true ||
-      proof.matchingOwnedTitles !== 1 ||
-      !Number.isSafeInteger(proof.observedAtUnixMs) ||
-      proof.observedAtUnixMs < 0 ||
-      !Number.isFinite(age) ||
-      age < 0 ||
-      age > 10000 ||
-      typeof proof.workspace !== "string" ||
-      !path.isAbsolute(proof.workspace) ||
-      fs.realpathSync(proof.workspace) !== workspace ||
-      !vscode.window.state.focused
-    )
-      throw Error("Invalid or stale externally verified window proof");
-    const product = vscode.extensions.getExtension("costleya.openai-next-edit");
-    if (!product?.isActive) throw Error("Active product extension required");
-    const runner = require(entry);
-    if (typeof runner.runSmoke !== "function") throw Error("Performance export unavailable");
-    stop();
-    await runner.runSmoke(vscode, {
-      outputDir: run.outputDir,
-      binary: run.recorderPath,
-      windowId: proof.windowId,
-    });
-  });
-  register("calibration", async () => calibration.run(vscode, guard, stop));
   register("queue", queue);
   register("checkpoint", checkpoint);
   context.subscriptions.push(

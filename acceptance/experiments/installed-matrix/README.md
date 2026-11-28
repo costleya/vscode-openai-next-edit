@@ -107,10 +107,6 @@ For Python E02, multilinePython is the blank-body continuation; multilinePythonE
 
 Matrix: Native Action offers a fixed list of product request, navigate, accept and dismiss commands and native inline hide, commit and IntelliSense commands. It requires an active prepared synthetic editor and records only the action category and success or fixed failure category. It calls the registered command directly, bypassing command-palette enablement; command handler results do not establish that the product command is available in the palette.
 
-Matrix: Run Controlled Calibration stops this fixture session and runs the fixed `benchmarks/editor-calibration.cjs` entry in controlled mode. Set the user-level `nextEditInstalledMatrix.benchmarkCheckout` to the absolute root of a compatible checkout containing the #58 runner; also opt in via user-level `nextEditEditorFixture.disposableProfile`, enable the product, keep anticipation off and leave the user API key blank. The benchmark applies its own zero-fetch gate and trial isolation. The command writes a sanitized `calibration-receipt.json` in the guarded workspace and leaves the product session inactive until reload. A controlled completed report is not a live benchmark or acceptance result.
-
-The performance smoke command requires a compatible checkout containing the #59 entry `acceptance/performance/smoke-editor.cjs` and the verified window and recorder settings for that run.
-
 Fixture events include extension-host performance-clock timestamps and sanitized diagnostic, focus, active-editor and visible-range changes for correlation with observer records. These do not establish native inline item lifetime or screen paint.
 
 Prepare queuedInsertion before Queue to stage a first zero-width `new` insertion followed by a snapshot-bound `old` to `new` replacement. This supports a native inline commit experiment; publication alone does not establish preview visibility or acceptance.
