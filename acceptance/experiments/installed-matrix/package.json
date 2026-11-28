@@ -1,0 +1,124 @@
+{
+  "name": "next-edit-installed-matrix-fixture",
+  "displayName": "Next Edit Installed Matrix Fixture",
+  "version": "0.0.19",
+  "private": true,
+  "description": "Opt-in controlled installed editor acceptance fixture.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/costleya/vscode-openai-next-edit"
+  },
+  "publisher": "costleya",
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "main": "./dist/extension.cjs",
+  "contributes": {
+    "configuration": {
+      "title": "Installed Matrix Fixture",
+      "properties": {
+        "nextEditInstalledMatrix.disposableProfile": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Opt in to the disposable installed matrix fixture."
+        },
+        "nextEditInstalledMatrix.performanceRun": {
+          "type": "object",
+          "default": {},
+          "scope": "machine",
+          "description": "Controlled performance output, recorder path, and freshly externally verified window identity."
+        },
+        "nextEditInstalledMatrix.benchmarkCheckout": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute checkout path for the controlled calibration fixture."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "nextEditMatrix.prepare",
+        "title": "Matrix: Prepare"
+      },
+      {
+        "command": "nextEditMatrix.result",
+        "title": "Matrix: Result"
+      },
+      {
+        "command": "nextEditMatrix.stage",
+        "title": "Matrix: Stage"
+      },
+      {
+        "command": "nextEditMatrix.hold",
+        "title": "Matrix: Hold Next"
+      },
+      {
+        "command": "nextEditMatrix.release",
+        "title": "Matrix: Release"
+      },
+      {
+        "command": "nextEditMatrix.inline",
+        "title": "Matrix: Inline Trigger"
+      },
+      {
+        "command": "nextEditMatrix.queue",
+        "title": "Matrix: Queue"
+      },
+      {
+        "command": "nextEditMatrix.checkpoint",
+        "title": "Matrix: Checkpoint"
+      },
+      {
+        "command": "nextEditMatrix.dispose",
+        "title": "Matrix: Dispose"
+      },
+      {
+        "command": "nextEditMatrix.snippet",
+        "title": "Matrix: Insert Snippet"
+      },
+      {
+        "command": "nextEditMatrix.visibleThenSnippet",
+        "title": "Matrix: Visible Then Snippet"
+      },
+      {
+        "command": "nextEditMatrix.startTransport",
+        "title": "Matrix: Start Transport Mode"
+      },
+      {
+        "command": "nextEditMatrix.transport",
+        "title": "Matrix: Transport Mode and Result"
+      },
+      {
+        "command": "nextEditMatrix.bulk",
+        "title": "Matrix: Bulk Edit and Request"
+      },
+      {
+        "command": "nextEditMatrix.nativeAction",
+        "title": "Matrix: Native Action"
+      },
+      {
+        "command": "nextEditMatrix.performanceSmoke",
+        "title": "Matrix: Run Controlled Performance Smoke"
+      },
+      {
+        "command": "nextEditMatrix.calibration",
+        "title": "Matrix: Run Controlled Calibration"
+      },
+      {
+        "command": "nextEditMatrix.exclusions",
+        "title": "Matrix: Exclusions"
+      }
+    ]
+  },
+  "engines": {
+    "vscode": "^1.144.0"
+  },
+  "enabledApiProposals": [
+    "inlineCompletionsAdditions"
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "providerStatuses": {
+    "continuation": "completed",
+    "cachedContinuation": "completed",
+    "multilineTS": "completed",
+    "multilineTSFull": "completed",
+    "multilinePython": "completed",
+    "widget": "completed",
+    "refusal": "refused",
+    "empty": "completed",
+    "formatting": "completed",
+    "malformed": "malformed",
+    "http401": "authentication",
+    "disconnect": "transport_error"
+  },
+  "nextEdits": [
+    {
+      "variant": "callThenFollowup",
+      "text": "function double(value: number) {\n    calculate()\n}\nconst follow = old;\n",
+      "status": "edit",
+      "expected": "old",
+      "replacement": "new"
+    },
+    {
+      "variant": "callThenRewrite",
+      "text": "const value = calculate();\n",
+      "status": "edit",
+      "expected": "calculate()",
+      "replacement": "calculateAgain()"
+    },
+    {
+      "variant": "expressionEdit",
+      "text": "const value = Math.max(0, 1);\n",
+      "status": "edit",
+      "expected": ");",
+      "replacement": ", 2);"
+    },
+    {
+      "variant": "multilineTSEdit",
+      "text": "function double(value: number) {\n    const \n}\n",
+      "status": "edit",
+      "expected": "    const \n",
+      "replacement": "    const doubled = value * 2;\n    return doubled;\n"
+    },
+    {
+      "variant": "widgetEdit",
+      "text": "const value = Math.ma;\n",
+      "status": "edit",
+      "expected": "Math.ma;",
+      "replacement": "Math.max(0, 1);"
+    },
+    {
+      "variant": "nextEdit",
+      "text": "const netTotal = 12;\nconsole.log(subtotal);\n",
+      "status": "edit",
+      "expected": "subtotal",
+      "replacement": "netTotal"
+    },
+    {
+      "variant": "deletion",
+      "text": "function example(value: number) {\n    console.log(value);\n    console.debug(value);\n    return value;\n}\n",
+      "status": "edit",
+      "expected": "    console.log(value);\n    console.debug(value);\n",
+      "replacement": "",
+      "finalText": "function example(value: number) {\n    return value;\n}\n",
+      "cursorBefore": "    return value;"
+    },
+    {
+      "variant": "multilineReplacement",
+      "text": "function example(value: number) {\n    return value;\n}\n",
+      "status": "edit",
+      "expected": "    return value;\n",
+      "replacement": "    const doubled = value * 2;\n\n    // synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-\n    return doubled;\n",
+      "finalText": "function example(value: number) {\n    const doubled = value * 2;\n\n    // synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-\n    return doubled;\n}\n",
+      "cursorBefore": "}\n"
+    },
+    { "variant": "noEdit", "text": "const value = 1;\n", "status": "no_edit" },
+    { "variant": "outOfRange", "text": "const value = 1;\n", "status": "invalid" }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "texts": {
+    "continuation": ", 2",
+    "cachedContinuation": ", 2",
+    "expressionEdit": {
+      "kind": "edit",
+      "anchor": ");",
+      "occurrence": 0,
+      "replacement": ", 2);"
+    },
+    "scrollableMultiline": "const doubled = value * 2;\n    return doubled;",
+    "multilineTS": "doubled = value * 2;\n    return doubled;",
+    "multilineTSFull": "const doubled = value * 2;\n    return doubled;",
+    "multilineTSEdit": {
+      "kind": "edit",
+      "anchor": "    const \n",
+      "occurrence": 0,
+      "replacement": "    const doubled = value * 2;\n    return doubled;\n"
+    },
+    "multilinePython": "doubled = value * 2\n    return doubled",
+    "multilinePythonEdit": {
+      "kind": "edit",
+      "anchor": "def double(value):\n    \n",
+      "occurrence": 0,
+      "replacement": "def double(value):\n    doubled = value * 2\n    return doubled\n"
+    },
+    "widget": "x(0, 1)",
+    "widgetMultiline": "ch(\"/api\");\n    return true;",
+    "widgetEdit": {
+      "kind": "edit",
+      "anchor": "Math.ma;",
+      "occurrence": 0,
+      "replacement": "Math.max(0, 1);"
+    },
+    "deletion": {
+      "kind": "edit",
+      "anchor": "    console.log(value);\n    console.debug(value);\n",
+      "occurrence": 0,
+      "replacement": ""
+    },
+    "multilineReplacement": {
+      "kind": "edit",
+      "anchor": "    return value;\n",
+      "occurrence": 0,
+      "replacement": "    const doubled = value * 2;\n\n    // synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-\n    return doubled;\n"
+    },
+    "nextEdit": {
+      "kind": "edit",
+      "anchor": "subtotal",
+      "occurrence": 0,
+      "replacement": "netTotal"
+    },
+    "noEdit": { "kind": "no_edit" },
+    "empty": "",
+    "formatting": "   ",
+    "outOfRange": {
+      "kind": "edit",
+      "anchor": "NOT_PRESENT_IN_SYNTHETIC_DOCUMENT",
+      "occurrence": 99,
+      "replacement": "x"
+    }
+  },
+  "nextEditFollowup": {
+    "kind": "edit",
+    "anchor": "old",
+    "occurrence": 0,
+    "replacement": "new"
+  },
+  "noSuggestionContinuation": "<|no_completion|>",
+  "completionStatus": "completed",
+  "messageHeader": {
+    "type": "message",
+    "role": "assistant",
+    "status": "completed"
+  },
+  "usage": {
+    "input_tokens": 10,
+    "output_tokens": 2
+  }
+}

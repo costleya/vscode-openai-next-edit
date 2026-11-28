@@ -1,0 +1,198 @@
+// A deny-by-default in-process transport for a disposable extension host.
+import fixtures from "./transport-fixtures.json";
+
+function outputText(value: string | Record<string, unknown>): string {
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+export function install(
+  record: (name: string, details: Record<string, unknown>) => void,
+  allowed: () => boolean,
+) {
+  const original = globalThis.fetch;
+  let variant = "continuation";
+  let matchRoute = false;
+  let count = 0;
+  let active = true;
+  const held = new Set<{ reject: (reason: Error) => void; release?: () => void }>();
+  const wrapper: typeof fetch = async (url, init = {}) => {
+    if (!active) throw Error("Fixture transport stopped");
+    if (String(url) === "https://api.openai.com/v1/responses")
+      record("responsesEndpointAttempt", {});
+    else {
+      record("transportRejectedOtherEndpoint", {});
+      throw Error("Unexpected fixture endpoint");
+    }
+    if (!allowed()) {
+      record("transportRejectedContext", {});
+      throw Error("Unprepared document");
+    }
+    if (
+      init.method !== "POST" ||
+      new Headers(init.headers).get("Authorization") !== "Bearer fixture-only-no-network"
+    ) {
+      record("transportRejected", {});
+      throw Error("Unexpected fixture transport request");
+    }
+    if (++count > 40) {
+      record("transportCap", {});
+      throw Error("Fixture transport cap exceeded");
+    }
+    let body;
+    try {
+      if (typeof init.body !== "string") throw Error("Invalid request body");
+      body = JSON.parse(init.body);
+    } catch {
+      record("transportInvalidBody", {});
+      throw Error("Invalid request body");
+    }
+    const input = JSON.stringify(body.input);
+    const instructions = typeof body.instructions === "string" ? body.instructions : "";
+    const continuationContract = instructions.includes("<|no_completion|>");
+    const nextEditContract =
+      instructions.includes('"kind":"no_edit"') && instructions.includes('"anchor"');
+    const sequence = count;
+    const selected = variant;
+    const selectedMatchRoute = matchRoute;
+    const requestRoute =
+      continuationContract === nextEditContract
+        ? "unknown"
+        : continuationContract
+          ? "continuation"
+          : "next-edit";
+    record("transportRequest", {
+      sequence,
+      variant: selected,
+      routeContract: requestRoute,
+      containsExcludedRunbookMarker: input.includes("SYNTHETIC_EXCLUDED_MARKER_30_91E6"),
+      methodPost: true,
+      modelExpected: body.model === "gpt-6-luna",
+      streamFalse: body.stream === false,
+      storeFalse: body.store === false,
+      reasoningNone: body.reasoning?.effort === "none",
+      serviceTierFast: body.service_tier === "fast",
+      cachePartition: body.prompt_cache_options?.mode === "explicit",
+      containsSynthetic: /Math\.max|double|subtotal|SYNTHETIC/.test(input),
+      containsForbiddenSentinel: input.includes("MATRIX_FORBIDDEN_SENTINEL"),
+    });
+    const matchDefaultPayload = (payload: string | Record<string, unknown>) => {
+      const isEditPayload = typeof payload !== "string";
+      if (
+        !selectedMatchRoute ||
+        (requestRoute !== "unknown" &&
+          !(
+            (requestRoute === "continuation" && isEditPayload) ||
+            (requestRoute === "next-edit" && !isEditPayload)
+          ))
+      )
+        return payload;
+      record("transportDefaultRouteMismatch", { sequence });
+      return requestRoute === "next-edit"
+        ? fixtures.texts.noEdit
+        : fixtures.noSuggestionContinuation;
+    };
+    if (selected === "timeout")
+      return new Promise((resolve, reject) => {
+        const entry = { reject };
+        held.add(entry);
+        const abort = () => {
+          held.delete(entry);
+          record("transportAborted", { sequence });
+          reject(new Error("Aborted"));
+        };
+        if (init.signal?.aborted) abort();
+        else init.signal?.addEventListener("abort", abort, { once: true });
+      });
+    if (selected === "hold" || (selected === "callThenFollowupHold" && nextEditContract))
+      return new Promise((resolve, reject) => {
+        const heldPayload = matchDefaultPayload(
+          selected === "callThenFollowupHold" ? fixtures.nextEditFollowup : ", 2",
+        );
+        const content = [{ type: "output_text", text: outputText(heldPayload) }];
+        const entry = {
+          reject,
+          release: () => {
+            const response = {
+              status: fixtures.completionStatus,
+              output: [{ ...fixtures.messageHeader, content }],
+            };
+            resolve(new Response(JSON.stringify(response), { status: 200 }));
+          },
+        };
+        held.add(entry);
+        init.signal?.addEventListener("abort", () => record("transportAborted", { sequence }), {
+          once: true,
+        });
+        record("transportHeld", { sequence });
+      });
+    if (selected === "disconnect") {
+      record("transportDisconnect", { sequence });
+      throw Error("Controlled disconnect");
+    }
+    if (selected === "http401") return new Response("", { status: 401 });
+    if (selected === "malformed") return new Response("{", { status: 200 });
+    let payload =
+      selected === "noSuggestion"
+        ? nextEditContract
+          ? fixtures.texts.noEdit
+          : fixtures.noSuggestionContinuation
+        : selected === "callThenFollowup" || selected === "callThenFollowupHold"
+          ? nextEditContract
+            ? fixtures.nextEditFollowup
+            : "calculate()"
+          : selected === "callThenRewrite"
+            ? nextEditContract
+              ? {
+                  kind: "edit",
+                  anchor: "calculate()",
+                  occurrence: 0,
+                  replacement: "calculateAgain()",
+                }
+              : "calculate()"
+            : (Object.entries(fixtures.texts).find(([name]) => name === selected)?.[1] ?? ", 2");
+    const text = outputText(matchDefaultPayload(payload));
+    const content =
+      selected === "refusal"
+        ? [{ type: "refusal", refusal: "Controlled refusal" }]
+        : [{ type: "output_text", text }];
+    record("transportResponse", {
+      sequence,
+      status: 200,
+      usageSynthetic: true,
+      cachedTokensSynthetic: selected === "cachedContinuation" ? 4 : 0,
+    });
+    const response = {
+      status: fixtures.completionStatus,
+      output: [{ ...fixtures.messageHeader, content }],
+      usage: {
+        ...fixtures.usage,
+        input_tokens_details: { cached_tokens: selected === "cachedContinuation" ? 4 : 0 },
+      },
+    };
+    return new Response(JSON.stringify(response), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  globalThis.fetch = wrapper;
+  return {
+    select: (value: string, options?: { matchRoute?: boolean }) => {
+      variant = value;
+      matchRoute = options?.matchRoute === true;
+    },
+    release: () => {
+      const entry = [...held].find((item) => item.release);
+      if (!entry) return false;
+      held.delete(entry);
+      entry.release?.();
+      record("transportReleased", {});
+      return true;
+    },
+    dispose: () => {
+      active = false;
+      for (const entry of held) entry.reject(new Error("Fixture stopped"));
+      held.clear();
+      if (globalThis.fetch === wrapper) globalThis.fetch = original;
+    },
+  };
+}

@@ -3,10 +3,17 @@
     "target": "ES2023",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "resolveJsonModule": true,
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
     "types": ["node", "vscode"]
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "fixtures/editor/**/*.ts", "scripts/**/*.ts"]
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "fixtures/editor/**/*.ts",
+    "scripts/**/*.ts",
+    "acceptance/experiments/installed-matrix/**/*.ts"
+  ]
 }

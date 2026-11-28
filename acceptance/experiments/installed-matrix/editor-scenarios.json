@@ -1,0 +1,201 @@
+{
+  "snippetText": "function example() {\n    \n}\n",
+  "variants": {
+    "baseline": {
+      "defaultEditorResult": "snippetSuggestion",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "readonlyVirtual": {
+      "defaultEditorResult": "snippetSuggestion",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "readonlyFile": {
+      "defaultEditorResult": "snippetSuggestion",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "diffOriginal": {
+      "defaultEditorResult": "snippetSuggestion",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "readonlyDiff": {
+      "defaultEditorResult": "snippetSuggestion",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "scrollableMultiline": {
+      "defaultEditorResult": "scrollableMultiline",
+      "defaultTransportResult": "scrollableMultiline"
+    },
+    "deletion": {
+      "extension": "ts",
+      "text": "function example(value: number) {\n    console.log(value);\n    console.debug(value);\n    return value;\n}\n",
+      "cursorMarker": "    console.log(value);\n    console.debug(value);\n",
+      "defaultEditorResult": "deletion",
+      "defaultTransportResult": "deletion"
+    },
+    "multilineReplacement": {
+      "extension": "ts",
+      "text": "function example(value: number) {\n    return value;\n}\n",
+      "cursorMarker": "    return value;\n",
+      "defaultEditorResult": "multilineReplacement",
+      "defaultTransportResult": "multilineReplacement"
+    },
+    "anticipationFollow": {
+      "extension": "ts",
+      "text": "function double(value: number) {\n    \n}\nconst follow = old;\n",
+      "cursorMarker": "\n}",
+      "defaultEditorResult": "call",
+      "defaultTransportResult": "callThenFollowup"
+    },
+    "queuedInsertion": {
+      "extension": "txt",
+      "text": "first = ;\nsecond = old;\n",
+      "cursorMarker": ";",
+      "defaultEditorResult": "none",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "oversized": { "defaultEditorResult": "none", "defaultTransportResult": "noSuggestion" },
+    "excluded": {
+      "extension": "ts",
+      "text": "export const SYNTHETIC_EXCLUDED_MARKER_30_91E6 = 'MATRIX_FORBIDDEN_SENTINEL';\n",
+      "cursorMarker": ";",
+      "defaultEditorResult": "marker",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "expression": {
+      "extension": "ts",
+      "text": "const value = Math.max(0);\n",
+      "cursorMarker": ");",
+      "defaultEditorResult": "continuation",
+      "defaultTransportResult": "continuation"
+    },
+    "multilineTS": {
+      "extension": "ts",
+      "text": "function double(value: number) {\n    \n}\n",
+      "cursorMarker": "\n}",
+      "defaultEditorResult": "multilineTS",
+      "defaultTransportResult": "multilineTSFull"
+    },
+    "multilinePython": {
+      "extension": "py",
+      "text": "def double(value):\n    \n",
+      "cursorMarker": "\n",
+      "defaultEditorResult": "multilinePython",
+      "defaultTransportResult": "multilinePython"
+    },
+    "distant": {
+      "extension": "ts",
+      "text": "const subtotal = 12;\nconst tax = 2;\nconsole.log(subtotal + tax);\n",
+      "cursorMarker": ";",
+      "defaultEditorResult": "distant",
+      "defaultTransportResult": "nextEdit"
+    },
+    "widget": {
+      "extension": "ts",
+      "text": "const value = Math.ma;\n",
+      "cursorMarker": ";",
+      "defaultEditorResult": "widget",
+      "defaultTransportResult": "widget"
+    },
+    "widgetMultiline": {
+      "extension": "ts",
+      "text": "// MATRIX_WIDGET_CONTROLLED_V1\nfunction example() {\n    fet\n}\n",
+      "cursorMarker": "fet",
+      "defaultEditorResult": "widgetMultiline",
+      "defaultTransportResult": "widgetMultiline"
+    },
+    "unicodeCRLF": {
+      "extension": "ts",
+      "text": "const emoji = \"😀\";\r\nconst value = old;\r\n",
+      "cursorMarker": ";\r\n",
+      "defaultEditorResult": "unicodeExplicit",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "reuseSuffix": {
+      "extension": "ts",
+      "text": "function example() {\n    const value = ();\n}\n",
+      "cursorMarker": ");",
+      "defaultEditorResult": "reuse",
+      "defaultTransportResult": "noSuggestion"
+    },
+    "queued": {
+      "extension": "ts",
+      "text": "const first = old;\nconst second = old;\n",
+      "cursorMarker": ";",
+      "defaultEditorResult": "none",
+      "defaultTransportResult": "noSuggestion"
+    }
+  },
+  "anchoredEdits": {
+    "distant": { "anchor": "subtotal", "text": "netTotal" },
+    "unicode": { "anchor": "old", "text": "new" },
+    "deletion": { "anchor": "    console.log(value);\n    console.debug(value);\n", "text": "" },
+    "multilineReplacement": {
+      "anchor": "    return value;\n",
+      "text": "    const doubled = value * 2;\n\n    // synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-synthetic-preview-\n    return doubled;\n"
+    }
+  },
+  "insertions": {
+    "snippetSuggestion": "SYNTHETIC_SUGGESTION",
+    "continuation": ", 2",
+    "widget": "x(0, 1)",
+    "widgetMultiline": "ch(\"/api\");\n    return true;",
+    "multilineTS": "doubled = value * 2;\n    return doubled;",
+    "scrollableMultiline": "const doubled = value * 2;\n    return doubled;",
+    "multilinePython": "doubled = value * 2\n    return doubled",
+    "call": "calculate()",
+    "reuse": "alpha\n    beta",
+    "marker": "SYNTHETIC_RESULT"
+  },
+  "transportResults": [
+    "continuation",
+    "cachedContinuation",
+    "callThenRewrite",
+    "callThenFollowup",
+    "callThenFollowupHold",
+    "expressionEdit",
+    "multilineTS",
+    "scrollableMultiline",
+    "multilineTSFull",
+    "multilineTSEdit",
+    "multilinePython",
+    "multilinePythonEdit",
+    "widget",
+    "widgetMultiline",
+    "widgetEdit",
+    "nextEdit",
+    "deletion",
+    "multilineReplacement",
+    "noEdit",
+    "noSuggestion",
+    "refusal",
+    "empty",
+    "formatting",
+    "malformed",
+    "outOfRange",
+    "http401",
+    "timeout",
+    "disconnect",
+    "hold"
+  ],
+  "results": [
+    "snippetSuggestion",
+    "continuation",
+    "widget",
+    "widgetMultiline",
+    "multilineTS",
+    "scrollableMultiline",
+    "multilinePython",
+    "distant",
+    "deletion",
+    "multilineReplacement",
+    "unicodeExplicit",
+    "unicodeDefault",
+    "invalidSurrogate",
+    "invalidCRLF",
+    "call",
+    "reuse",
+    "reuseExplicit",
+    "marker",
+    "none"
+  ]
+}

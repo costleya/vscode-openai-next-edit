@@ -7,6 +7,9 @@ node_modules/
 /dist/
 /dist-fixture/
 /fixtures/editor/dist/
+/acceptance/experiments/installed-matrix/dist/
+/acceptance/experiments/installed-matrix/dist-checks/
+/acceptance/experiments/installed-matrix/LICENSE
 
 # BEGIN s-obvious-dev-plugins serena
 /.serena/
