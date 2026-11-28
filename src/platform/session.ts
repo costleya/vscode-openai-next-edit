@@ -505,10 +505,22 @@ export function createSession(
       })
     );
   }
+  let transport: ReturnType<typeof createModelProvider> | undefined;
   const credentials = createVSCodeCredentialProvider(v.workspace, process.env, () => {
+    if (disposed) return;
     credentialRevision++;
     acceptance?.invalidate();
+    if (transport) {
+      transport.dispose();
+      transport = newTransport();
+    }
   });
+  function newTransport() {
+    return createModelProvider({
+      getApiKey: () => credentials.acquire()?.apiKey,
+      timeoutMs: numberSetting("requestTimeoutMs", 30000, 2_147_483_647) || 30000,
+    });
+  }
   const status = v.window.createStatusBarItem(v.StatusBarAlignment.Right);
   const logs = v.window.createOutputChannel("OpenAI Next Edit");
   subscriptions.push(status, logs);
@@ -557,15 +569,14 @@ export function createSession(
       history.open(document.uri.toString(), text);
     }
   }
-  let transport = createModelProvider({
-    getApiKey: () => credentials.acquire()?.apiKey,
-    timeoutMs: numberSetting("requestTimeoutMs", 30000, 2_147_483_647) || 30000,
-  });
-  const providerFor = (diagnostic?: DiagnosticScope): Pick<typeof transport, "request"> => ({
+  transport = newTransport();
+  const providerFor = (
+    diagnostic?: DiagnosticScope,
+  ): Pick<ReturnType<typeof createModelProvider>, "request"> => ({
     request: async (request, signal) => {
       const credential = credentials.acquire();
       if (!credential) return { status: "authentication" };
-      const result = await transport.request(request, signal, (observation) => {
+      const result = await transport!.request(request, signal, (observation) => {
         if (observation.dispatchAttempts > 0) {
           const recorded =
             observation.dispatchedAtMs !== undefined &&
@@ -1882,10 +1893,8 @@ export function createSession(
               history.open(document.uri.toString(), document.getText());
           }
         }
-        transport = createModelProvider({
-          getApiKey: () => credentials.acquire()?.apiKey,
-          timeoutMs: numberSetting("requestTimeoutMs", 30000, 2_147_483_647) || 30000,
-        });
+        transport?.dispose();
+        transport = newTransport();
       }
     }),
   );
@@ -2014,6 +2023,7 @@ export function createSession(
       acceptance.dispose();
       anticipation.dispose();
       coordinator.dispose();
+      transport?.dispose();
       inline.dispose();
       preview.dispose();
       controls.dispose();

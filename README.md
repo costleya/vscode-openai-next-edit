@@ -11,6 +11,9 @@ Configure `openaiNextEdit.apiKey` in User Settings, or inherit `OPENAI_API_KEY`
 when starting VS Code. A nonblank User setting takes precedence. Workspace
 settings cannot supply the credential.
 
+The extension sends suggestions through a persistent OpenAI Responses API
+WebSocket. If it cannot open the socket, it can use HTTPS for the request.
+
 Use **Request Suggestion** from the Command Palette or the status bar menu.
 Use the contributed acceptance, target navigation, and dismissal commands for
 edit suggestions. Native inline suggestions also support the editor's inline

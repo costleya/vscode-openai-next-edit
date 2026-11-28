@@ -145,6 +145,8 @@ Live inference requires `--live` and an inherited `OPENAI_API_KEY`. Load the
 key through your usual local credential source before running the command.
 Set `model_a` and `model_b` to two models available to that credential. The
 prompt comparison uses the production default model, `gpt-6-luna`, on both sides.
+The comparison uses the provider's HTTPS transport override. Its latency
+measurements apply to that transport.
 
 ```sh
 node benchmarks/compare.mjs --live --mode model --a "$model_a" --b "$model_b" \

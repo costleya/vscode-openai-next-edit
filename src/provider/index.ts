@@ -1,4 +1,5 @@
 import type { PromptPartition } from "../provider-cache";
+import { createResponsesSocket } from "./websocket";
 
 export type ProviderUsage = {
   inputTokens?: number;
@@ -57,6 +58,16 @@ function validTokens(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+function apiError(httpStatus?: number): ProviderOutcome {
+  const status =
+    httpStatus === 401 || httpStatus === 403
+      ? "authentication"
+      : httpStatus === 429
+        ? "rate_limited"
+        : "api_error";
+  return { status, ...(httpStatus === undefined ? {} : { httpStatus }) };
+}
+
 type Request = { input: string | PromptPartition; instructions?: string; maxOutputTokens?: number };
 type Options = {
   getApiKey: () => string | undefined;
@@ -75,7 +86,7 @@ export type ModelProvider = {
 
 const defaultModel = "gpt-6-luna";
 
-type Job = { run: () => void };
+type Job = { run: () => void; cancel: () => void };
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -129,10 +140,12 @@ function parse(data: unknown): ProviderOutcome {
   return found ? { status: "completed", text, ...extra } : { status: "malformed", ...extra };
 }
 
-export function createModelProvider(options: Options): ModelProvider {
+export function createModelProvider(options: Options): ModelProvider & { dispose(): void } {
   const model = options.model ?? defaultModel;
   let active: Job | undefined;
   let queued: Job | undefined;
+  let disposed = false;
+  const socket = createResponsesSocket();
   function advance(job: Job) {
     if (queued === job) queued = undefined;
     if (active !== job) return;
@@ -150,8 +163,10 @@ export function createModelProvider(options: Options): ModelProvider {
     signal?: AbortSignal,
     observer?: ProviderObserver,
   ): Promise<ProviderOutcome> {
-    if (signal?.aborted || (active && queued)) {
-      const outcome: ProviderOutcome = { status: signal?.aborted ? "cancelled" : "busy" };
+    if (disposed || signal?.aborted || (active && queued)) {
+      const outcome: ProviderOutcome = {
+        status: disposed || signal?.aborted ? "cancelled" : "busy",
+      };
       const result = Promise.resolve(outcome);
       notify(observer, outcome, 0);
       return result;
@@ -178,6 +193,7 @@ export function createModelProvider(options: Options): ModelProvider {
       const cancel = () => finish({ status: "cancelled" });
       const timer = setTimeout(() => finish({ status: "timeout" }), options.timeoutMs ?? 30_000);
       const job: Job = {
+        cancel,
         run: () => {
           if (performance.now() >= deadline) {
             finish({ status: "timeout" });
@@ -188,6 +204,7 @@ export function createModelProvider(options: Options): ModelProvider {
               const key = options.getApiKey();
               if (settled) return;
               if (!key) {
+                socket.close();
                 finish({ status: "authentication" });
                 return;
               }
@@ -208,40 +225,57 @@ export function createModelProvider(options: Options): ModelProvider {
                     },
                   ]
                 : (partition?.liveSuffix ?? input.input);
+              const payload = {
+                model,
+                input: wireInput,
+                ...(cached ? { prompt_cache_options: { mode: "explicit" } } : {}),
+                instructions: input.instructions,
+                max_output_tokens: input.maxOutputTokens,
+                store: false,
+                reasoning: { effort: "none" },
+                text: { verbosity: "low" },
+                service_tier: "fast",
+              };
+              const markDispatch = () => {
+                dispatchedAtMs = performance.now();
+                dispatchAttempts++;
+              };
+              if (!options.fetch) {
+                const result = await socket.request(key, payload, controller.signal, markDispatch);
+                if (settled) return;
+                if (result.kind === "response") {
+                  finish(parse(result.data));
+                  return;
+                }
+                if (result.kind === "error") {
+                  finish({ status: "transport_error" });
+                  return;
+                }
+                if (result.kind === "malformed") {
+                  finish({ status: "malformed" });
+                  return;
+                }
+                if (result.kind === "api_error") {
+                  finish(apiError(result.status));
+                  return;
+                }
+              }
               const dispatch = options.fetch ?? fetch;
               const init = {
                 method: "POST",
                 headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  model,
-                  input: wireInput,
-                  ...(cached ? { prompt_cache_options: { mode: "explicit" } } : {}),
-                  instructions: input.instructions,
-                  max_output_tokens: input.maxOutputTokens,
-                  store: false,
-                  stream: false,
-                  reasoning: { effort: "none" },
-                  text: { verbosity: "low" },
-                  service_tier: "fast",
-                }),
+                body: JSON.stringify({ ...payload, stream: false }),
                 signal: controller.signal,
               };
               if (settled) return;
-              dispatchedAtMs = performance.now();
-              dispatchAttempts++;
+              markDispatch();
               const response = await dispatch("https://api.openai.com/v1/responses", init);
               if (settled || !response.ok) {
                 void response.body?.cancel().catch(() => {});
               }
               if (settled) return;
               if (!response.ok) {
-                const status =
-                  response.status === 401 || response.status === 403
-                    ? "authentication"
-                    : response.status === 429
-                      ? "rate_limited"
-                      : "api_error";
-                finish({ status, httpStatus: response.status });
+                finish(apiError(response.status));
                 return;
               }
               let data: unknown;
@@ -266,5 +300,14 @@ export function createModelProvider(options: Options): ModelProvider {
       }
     });
   }
-  return { request };
+  return {
+    request,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      queued?.cancel();
+      active?.cancel();
+      socket.close();
+    },
+  };
 }

@@ -10,6 +10,21 @@ export function install(
   allowed: () => boolean,
 ) {
   const original = globalThis.fetch;
+  const originalWebSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+  // The provider falls back to the controlled fetch after this deliberate
+  // connection failure. Never allow a fixture to open a real socket.
+  class DeniedWebSocket {
+    constructor(url: string | URL) {
+      if (String(url) !== "wss://api.openai.com/v1/responses")
+        record("transportRejectedOtherEndpoint", {});
+      throw Error("Fixture WebSocket unavailable");
+    }
+  }
+  Object.defineProperty(globalThis, "WebSocket", {
+    value: DeniedWebSocket,
+    configurable: true,
+    writable: true,
+  });
   let variant = "continuation";
   let matchRoute = false;
   let count = 0;
@@ -189,10 +204,13 @@ export function install(
       return true;
     },
     dispose: () => {
+      if (!active) return;
       active = false;
       for (const entry of held) entry.reject(new Error("Fixture stopped"));
       held.clear();
       if (globalThis.fetch === wrapper) globalThis.fetch = original;
+      if (originalWebSocket) Object.defineProperty(globalThis, "WebSocket", originalWebSocket);
+      else Reflect.deleteProperty(globalThis, "WebSocket");
     },
   };
 }

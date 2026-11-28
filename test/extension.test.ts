@@ -353,6 +353,14 @@ describe("extension editor boundary", () => {
   let unexpectedFetch: ReturnType<typeof vi.fn>;
   beforeEach(() => {
     vi.spyOn(gitContext, "getGitContextState").mockResolvedValue("existing");
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        constructor() {
+          throw new Error("WebSocket disabled in extension tests");
+        }
+      },
+    );
     savedFetch = globalThis.fetch;
     unexpectedFetch = vi
       .fn()
@@ -367,6 +375,24 @@ describe("extension editor boundary", () => {
       globalThis.fetch = savedFetch;
       vi.restoreAllMocks();
     }
+  });
+  it("disposes the provider when settings replace it and when the session ends", () => {
+    const providers: { dispose: ReturnType<typeof vi.fn>; request: ReturnType<typeof vi.fn> }[] =
+      [];
+    const create = vi.spyOn(providerModule, "createModelProvider").mockImplementation(() => {
+      const provider = { dispose: vi.fn(), request: vi.fn() };
+      providers.push(provider);
+      return provider;
+    });
+    const h = setup();
+    const session = createExtensionSession(h.api, h.context);
+    expect(providers).toHaveLength(1);
+    h.configuration.fire({ affectsConfiguration: (name: string) => name === "openaiNextEdit" });
+    expect(providers).toHaveLength(2);
+    expect(providers[0]!.dispose).toHaveBeenCalledOnce();
+    session.dispose();
+    expect(providers[1]!.dispose).toHaveBeenCalledOnce();
+    create.mockRestore();
   });
   it("captures current document and UTF-16 selection and advances configuration revision only for relevant changes", () => {
     const h = setup();
@@ -4072,6 +4098,7 @@ describe("extension editor boundary", () => {
       const cursor = { line: 0, character: h.document.text.length };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
       const create = vi.spyOn(providerModule, "createModelProvider").mockImplementation(() => ({
+        dispose: vi.fn(),
         request: async (_input, _signal, observer) => {
           observer?.({ status, dispatchAttempts: 1 });
           return status === "completed" ? { status, text: "42" } : { status };

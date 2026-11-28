@@ -420,9 +420,17 @@ describe("model provider", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("uses global fetch when no override is supplied", async () => {
+  it("falls back to global fetch when a WebSocket cannot be opened", async () => {
     const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(response(completed()));
     vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        constructor() {
+          throw new Error("unavailable");
+        }
+      },
+    );
     try {
       expect(
         await createModelProvider({ getApiKey: () => "key" }).request({ input: "x" }),

@@ -8,12 +8,38 @@ import { requestCompletionResult } from "../../../src/completion/index";
 import { generateNextEdit } from "../../../src/edits/index";
 (async () => {
   const events: { name: string; [key: string]: unknown }[] = [];
+  const originalWebSocket = globalThis.WebSocket;
+  let nativeSocketAttempts = 0;
+  class SentinelWebSocket {
+    constructor() {
+      nativeSocketAttempts++;
+      throw new Error("Unexpected native WebSocket");
+    }
+  }
+  globalThis.WebSocket = SentinelWebSocket as unknown as typeof WebSocket;
   const transport = install(
     (name, details) => events.push({ name, ...details }),
     () => true,
   );
-  const provider = createModelProvider({ getApiKey: () => "fixture-only-no-network" });
+  const provider = createModelProvider({
+    getApiKey: () => "fixture-only-no-network",
+    fetch: (url, init) => globalThis.fetch(url, init),
+  });
   try {
+    const defaultProvider = createModelProvider({ getApiKey: () => "fixture-only-no-network" });
+    try {
+      transport.select("continuation");
+      const eventStart = events.length;
+      const result = await defaultProvider.request({ input: "synthetic" });
+      assert.equal(result.status, "completed");
+      assert.equal(
+        events.slice(eventStart).filter((event) => event.name === "transportRequest").length,
+        1,
+      );
+      assert.equal(nativeSocketAttempts, 0, "default provider must use the fixture guard");
+    } finally {
+      defaultProvider.dispose();
+    }
     for (const [variant, expectedStatus] of Object.entries(cases.providerStatuses)) {
       transport.select(variant);
       const eventStart = events.length;
@@ -319,7 +345,14 @@ import { generateNextEdit } from "../../../src/edits/index";
       process.stdout.write(`${variant}: ${status}\n`);
     }
   } finally {
+    provider.dispose();
     transport.dispose();
+    try {
+      assert.equal(nativeSocketAttempts, 0, "fixture provider must not reach the native WebSocket");
+      assert.equal(globalThis.WebSocket, SentinelWebSocket, "fixture must restore the WebSocket");
+    } finally {
+      globalThis.WebSocket = originalWebSocket;
+    }
   }
 })().catch((error) => {
   console.error(error);
