@@ -93,24 +93,6 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
   isDirty: false,
 });
 
-const readScenarioReceipt = (root: string, scenario: string): ScenarioReceipt => {
-  let match: ScenarioReceipt | undefined;
-  const visit = (directory: string) => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const file = path.join(directory, entry.name);
-      if (entry.isDirectory()) visit(file);
-      else if (entry.name === "receipt.json") {
-        const receipt = JSON.parse(fs.readFileSync(file, "utf8")) as ScenarioReceipt;
-        if (receipt.scenario === scenario && (!match || receipt.time >= match.time))
-          match = receipt;
-      }
-    }
-  };
-  visit(root);
-  assert.ok(match, `expected checkpoint receipt for ${scenario}`);
-  return match;
-};
-
 (async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "matrix-config-check-"));
   const marker = path.join(root, ".next-edit-fixture");
@@ -347,11 +329,19 @@ const readScenarioReceipt = (root: string, scenario: string): ScenarioReceipt =>
   const localRequire = createRequire(extensionPath);
   const extensionExports = {} as FixtureExports;
   const reads: string[] = [];
+  const receiptPaths: string[] = [];
+  let fixedTime: number | undefined;
   const trackedFs = {
     ...fs,
     readFileSync: (filename: fs.PathOrFileDescriptor, ...args: unknown[]) => {
       reads.push(String(filename));
       return (fs.readFileSync as (...parameters: unknown[]) => unknown)(filename, ...args);
+    },
+    writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
+      fs.writeFileSync(...args);
+      const [filename] = args;
+      if (typeof filename === "string" && path.basename(filename) === "receipt.json")
+        receiptPaths.push(filename);
     },
   };
   const sandbox = {
@@ -395,6 +385,11 @@ const readScenarioReceipt = (root: string, scenario: string): ScenarioReceipt =>
     },
     process,
     performance,
+    Date: class extends Date {
+      static override now() {
+        return fixedTime ?? Date.now();
+      }
+    },
     console,
     Buffer,
     URL,
@@ -553,13 +548,23 @@ const readScenarioReceipt = (root: string, scenario: string): ScenarioReceipt =>
     assert.equal(stored.has("matrix-exclusions-restore"), false);
     assert.ok(reads.every((name) => name === marker));
 
+    const checkpoint = async (scenario: string): Promise<ScenarioReceipt> => {
+      const previousReceiptCount = receiptPaths.length;
+      await commands.get("nextEditMatrix.checkpoint")!();
+      const written = receiptPaths.slice(previousReceiptCount);
+      assert.equal(written.length, 1, `expected one new checkpoint receipt for ${scenario}`);
+      const receipt = JSON.parse(fs.readFileSync(written[0]!, "utf8")) as ScenarioReceipt;
+      assert.equal(receipt.scenario, scenario);
+      return receipt;
+    };
     const checkpointScenario = async (scenario: string): Promise<ScenarioReceipt> => {
       const pickerCallsBefore = quickPickCalls;
       await commands.get("nextEditMatrix.prepare")!(scenario);
       assert.equal(quickPickCalls, pickerCallsBefore);
-      await commands.get("nextEditMatrix.checkpoint")!();
-      return readScenarioReceipt(root, scenario);
+      return checkpoint(scenario);
     };
+    // Exercise two distinct checkpoints within the same wall-clock tick.
+    fixedTime = Date.now();
     const virtualReceipt = await checkpointScenario("readonlyVirtual");
     const virtualDocument = virtualReceipt.documents.find(
       (document) => document.basename === "synthetic.txt",
@@ -582,8 +587,9 @@ const readScenarioReceipt = (root: string, scenario: string): ScenarioReceipt =>
       "checkpoint must not read virtual fsPath with node:fs",
     );
     await assert.rejects(commands.get("nextEditMatrix.snippet")!(), /Snippet insertion rejected/);
-    await commands.get("nextEditMatrix.checkpoint")!();
-    const rejectedSnippetReceipt = readScenarioReceipt(root, "readonlyVirtual");
+    const rejectedSnippetReceipt = await checkpoint("readonlyVirtual");
+    fixedTime = undefined;
+    assert.equal(rejectedSnippetReceipt.time, virtualReceipt.time);
     assert.ok(rejectedSnippetReceipt.events.some((event) => event.type === "snippetRejected"));
     assert.ok(!rejectedSnippetReceipt.events.some((event) => event.type === "snippetInserted"));
 
