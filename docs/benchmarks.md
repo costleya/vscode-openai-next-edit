@@ -93,3 +93,68 @@ The deterministic safety verdict needs explicit `unsafe`, `stale`, and
 require `reuseSucceeded: true` for the expected remainder and an explicit `requests.reuse` count of zero. Keep these fixture verdicts
 with the fixture evidence and run the cases through the installed editor for
 product safety evidence.
+
+## Compare suggestion configurations
+
+Use the comparison command to run the same synthetic cases and repetitions
+through foreground suggestion generation with two model IDs or two prompt
+revisions. Run it from the repository root with Node 24. The default
+transport supplies offline responses after the production provider has
+serialized its request.
+
+```sh
+comparison_root="$(mktemp -d)"
+node benchmarks/compare.mjs --mode model --a offline-model-a --b offline-model-b \
+  --repetitions 2 --output "$comparison_root/models"
+node benchmarks/compare.mjs --mode prompt --a baseline --b concise \
+  --repetitions 2 --output "$comparison_root/prompts"
+```
+
+Each command writes `report.json` under a new private output directory.
+In `cases`, each row pairs A and B for the same case and repetition. The
+`diff` paths are relative to the output directory and show the actual
+edit against that case's starting snapshot. Keep the directory local.
+The report records each attempt's chosen route separately from its workload
+category. The command alternates dispatch order across case/repetition pairs,
+and each row records its order. `status` describes the suggestion outcome and
+`quality` records a separate judgment where the fixture supports one.
+
+In `aggregates`, each side has outcome counts and latency sample counts
+alongside p50 and p95. Response latency runs from transport dispatch until
+the provider returns its processed response or HTTP error. A missing timing
+is recorded as `null`, including for transport rejection and timeout. If a
+timed-out request fails to settle within the runner's cleanup window, the
+command writes a partial report and exits with a failure status.
+
+The comparison checks the model and instructions in the serialized request
+before forwarding it to the transport. Each dispatched request records the
+model and a SHA-256 fingerprint of the exact instructions. `baseline` uses
+the production instructions. `concise` appends an instruction to prefer the
+smallest useful change. The comparison report contains references to diff
+files and excludes their contents, request bodies, and credential values.
+
+The comparison reuses the eight #45 calibration scenarios. Its replay setup
+restores the final typed space for `cal-continuation-02` and the unrelated
+history document for `cal-abstain-02`. The #45 datasets also remain available
+to the existing runner. Use each scenario's `judge` rubric when manually
+reviewing edits the comparison leaves unjudged.
+The second continuation case opens a related file. The production
+continuation request serializes the active document's prefix and suffix.
+
+Live inference requires `--live` and an inherited `OPENAI_API_KEY`. Load the
+key through your usual local credential source before running the command.
+Set `model_a` and `model_b` to two models available to that credential. The
+prompt comparison uses the production default model, `gpt-6-luna`, on both sides.
+
+```sh
+node benchmarks/compare.mjs --live --mode model --a "$model_a" --b "$model_b" \
+  --repetitions 1 --output "$comparison_root/live-models"
+node benchmarks/compare.mjs --live --mode prompt --a baseline --b concise \
+  --repetitions 1 --output "$comparison_root/live-prompts"
+```
+
+Live runs send the synthetic case context and prompt to the configured model
+service and may incur inference charges. Offline runs exercise request
+construction, response handling, and report generation. The offline timings
+reflect local fixture transport. The headless run has no editor display or
+acceptance timing and establishes no release quality or performance threshold.

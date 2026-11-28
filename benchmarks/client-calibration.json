@@ -1,0 +1,180 @@
+{
+  "cal-continuation-01": {
+    "activeFile": "active.ts",
+    "cursor": 76,
+    "events": [
+      {
+        "file": "active.ts",
+        "before": "export function clamp(value: number, max: number) {\n  return Math.min(value\n}",
+        "after": "export function clamp(value: number, max: number) {\n  return Math.min(value,\n}",
+        "changes": [
+          {
+            "offset": 75,
+            "length": 0,
+            "text": ","
+          }
+        ]
+      }
+    ]
+  },
+  "cal-nearby-02": {
+    "activeFile": "active.ts",
+    "cursor": 27,
+    "events": [
+      {
+        "file": "active.ts",
+        "before": "interface User {\n  displayName: string;\n}\nfunction render(user: User) {\n  const label = user.displayName;\n  const audit = {\n    label: user.displayName\n  };\n  return `<span>${label}</span>`;\n}",
+        "after": "interface User {\n  fullName: string;\n}\nfunction render(user: User) {\n  const label = user.displayName;\n  const audit = {\n    label: user.displayName\n  };\n  return `<span>${label}</span>`;\n}",
+        "changes": [
+          {
+            "offset": 19,
+            "length": 19,
+            "text": "fullName: string"
+          }
+        ],
+        "origin": "assistant"
+      }
+    ]
+  },
+  "cal-distant-01": {
+    "activeFile": "active.ts",
+    "cursor": 69,
+    "events": [
+      {
+        "file": "active.ts",
+        "before": "export function fetchPage(url: string, page: number) {\n  return request(url, { query: { page, pageSize } });\n}\n\nfunction unrelatedPadding0() { return 0; }\nfunction unrelatedPadding1() { return 1; }\nfunction unrelatedPadding2() { return 2; }\nfunction unrelatedPadding3() { return 3; }\nfunction unrelatedPadding4() { return 4; }\nfunction unrelatedPadding5() { return 5; }\nfunction unrelatedPadding6() { return 6; }\nfunction unrelatedPadding7() { return 7; }\nfunction unrelatedPadding8() { return 8; }\nfunction unrelatedPadding9() { return 9; }\nfunction unrelatedPadding10() { return 10; }\nfunction unrelatedPadding11() { return 11; }\nfunction unrelatedPadding12() { return 12; }\nfunction unrelatedPadding13() { return 13; }\nfunction unrelatedPadding14() { return 14; }\nfunction unrelatedPadding15() { return 15; }\nfunction unrelatedPadding16() { return 16; }\nfunction unrelatedPadding17() { return 17; }\nfunction unrelatedPadding18() { return 18; }\nfunction unrelatedPadding19() { return 19; }\nfunction unrelatedPadding20() { return 20; }\nfunction unrelatedPadding21() { return 21; }\nfunction unrelatedPadding22() { return 22; }\nfunction unrelatedPadding23() { return 23; }\nfunction unrelatedPadding24() { return 24; }\nfunction unrelatedPadding25() { return 25; }\nfunction unrelatedPadding26() { return 26; }\nfunction unrelatedPadding27() { return 27; }\nfunction unrelatedPadding28() { return 28; }\nfunction unrelatedPadding29() { return 29; }\nfunction unrelatedPadding30() { return 30; }\nfunction unrelatedPadding31() { return 31; }\nfunction dashboard() {\n  const mode = 'dense';\n  const pageSize = 20;\n  const result = fetchPage(\n    '/items',\n    1\n  );\n  return { mode, result };\n}\n\nfunction request(url: string, options: object) { return { url, options }; }",
+        "after": "export function fetchPage(url: string, page: number, pageSize: number) {\n  return request(url, { query: { page, pageSize } });\n}\n\nfunction unrelatedPadding0() { return 0; }\nfunction unrelatedPadding1() { return 1; }\nfunction unrelatedPadding2() { return 2; }\nfunction unrelatedPadding3() { return 3; }\nfunction unrelatedPadding4() { return 4; }\nfunction unrelatedPadding5() { return 5; }\nfunction unrelatedPadding6() { return 6; }\nfunction unrelatedPadding7() { return 7; }\nfunction unrelatedPadding8() { return 8; }\nfunction unrelatedPadding9() { return 9; }\nfunction unrelatedPadding10() { return 10; }\nfunction unrelatedPadding11() { return 11; }\nfunction unrelatedPadding12() { return 12; }\nfunction unrelatedPadding13() { return 13; }\nfunction unrelatedPadding14() { return 14; }\nfunction unrelatedPadding15() { return 15; }\nfunction unrelatedPadding16() { return 16; }\nfunction unrelatedPadding17() { return 17; }\nfunction unrelatedPadding18() { return 18; }\nfunction unrelatedPadding19() { return 19; }\nfunction unrelatedPadding20() { return 20; }\nfunction unrelatedPadding21() { return 21; }\nfunction unrelatedPadding22() { return 22; }\nfunction unrelatedPadding23() { return 23; }\nfunction unrelatedPadding24() { return 24; }\nfunction unrelatedPadding25() { return 25; }\nfunction unrelatedPadding26() { return 26; }\nfunction unrelatedPadding27() { return 27; }\nfunction unrelatedPadding28() { return 28; }\nfunction unrelatedPadding29() { return 29; }\nfunction unrelatedPadding30() { return 30; }\nfunction unrelatedPadding31() { return 31; }\nfunction dashboard() {\n  const mode = 'dense';\n  const pageSize = 20;\n  const result = fetchPage(\n    '/items',\n    1\n  );\n  return { mode, result };\n}\n\nfunction request(url: string, options: object) { return { url, options }; }",
+        "changes": [
+          {
+            "offset": 39,
+            "length": 12,
+            "text": "page: number, pageSize: number"
+          }
+        ],
+        "origin": "assistant"
+      },
+      {
+        "file": "active.ts",
+        "before": "export function fetchPage(url: string, page: number, pageSize: number) {\n  return request(url, { query: { page, pageSize } });\n}\n\nfunction unrelatedPadding0() { return 0; }\nfunction unrelatedPadding1() { return 1; }\nfunction unrelatedPadding2() { return 2; }\nfunction unrelatedPadding3() { return 3; }\nfunction unrelatedPadding4() { return 4; }\nfunction unrelatedPadding5() { return 5; }\nfunction unrelatedPadding6() { return 6; }\nfunction unrelatedPadding7() { return 7; }\nfunction unrelatedPadding8() { return 8; }\nfunction unrelatedPadding9() { return 9; }\nfunction unrelatedPadding10() { return 10; }\nfunction unrelatedPadding11() { return 11; }\nfunction unrelatedPadding12() { return 12; }\nfunction unrelatedPadding13() { return 13; }\nfunction unrelatedPadding14() { return 14; }\nfunction unrelatedPadding15() { return 15; }\nfunction unrelatedPadding16() { return 16; }\nfunction unrelatedPadding17() { return 17; }\nfunction unrelatedPadding18() { return 18; }\nfunction unrelatedPadding19() { return 19; }\nfunction unrelatedPadding20() { return 20; }\nfunction unrelatedPadding21() { return 21; }\nfunction unrelatedPadding22() { return 22; }\nfunction unrelatedPadding23() { return 23; }\nfunction unrelatedPadding24() { return 24; }\nfunction unrelatedPadding25() { return 25; }\nfunction unrelatedPadding26() { return 26; }\nfunction unrelatedPadding27() { return 27; }\nfunction unrelatedPadding28() { return 28; }\nfunction unrelatedPadding29() { return 29; }\nfunction unrelatedPadding30() { return 30; }\nfunction unrelatedPadding31() { return 31; }\nfunction dashboard() {\n  const mode = 'dense';\n  const pageSize = 20;\n  const result = fetchPage(\n    '/items',\n    1\n  );\n  return { mode, result };\n}\n\nfunction request(url: string, options: object) { return { url, options }; }",
+        "after": "export function fetchPage(url: string, page: number, pageSize: number) {\n  return request(url, { query: { page, pageSize } });\n}\n\nfunction unrelatedPadding0() { return 0; }\nfunction unrelatedPadding1() { return 1; }\nfunction unrelatedPadding2() { return 2; }\nfunction unrelatedPadding3() { return 3; }\nfunction unrelatedPadding4() { return 4; }\nfunction unrelatedPadding5() { return 5; }\nfunction unrelatedPadding6() { return 6; }\nfunction unrelatedPadding7() { return 7; }\nfunction unrelatedPadding8() { return 8; }\nfunction unrelatedPadding9() { return 9; }\nfunction unrelatedPadding10() { return 10; }\nfunction unrelatedPadding11() { return 11; }\nfunction unrelatedPadding12() { return 12; }\nfunction unrelatedPadding13() { return 13; }\nfunction unrelatedPadding14() { return 14; }\nfunction unrelatedPadding15() { return 15; }\nfunction unrelatedPadding16() { return 16; }\nfunction unrelatedPadding17() { return 17; }\nfunction unrelatedPadding18() { return 18; }\nfunction unrelatedPadding19() { return 19; }\nfunction unrelatedPadding20() { return 20; }\nfunction unrelatedPadding21() { return 21; }\nfunction unrelatedPadding22() { return 22; }\nfunction unrelatedPadding23() { return 23; }\nfunction unrelatedPadding24() { return 24; }\nfunction unrelatedPadding25() { return 25; }\nfunction unrelatedPadding26() { return 26; }\nfunction unrelatedPadding27() { return 27; }\nfunction unrelatedPadding28() { return 28; }\nfunction unrelatedPadding29() { return 29; }\nfunction unrelatedPadding30() { return 30; }\nfunction unrelatedPadding31() { return 31; }\nfunction dashboard() {\n  const mode = 'compact';\n  const pageSize = 20;\n  const result = fetchPage(\n    '/items',\n    1\n  );\n  return { mode, result };\n}\n\nfunction request(url: string, options: object) { return { url, options }; }",
+        "changes": [
+          {
+            "offset": 1575,
+            "length": 21,
+            "text": "const mode = 'compact';"
+          }
+        ]
+      }
+    ]
+  },
+  "cal-abstain-01": {
+    "activeFile": "active.ts",
+    "cursor": 116,
+    "events": [
+      {
+        "file": "active.ts",
+        "before": "interface Account { id: string; name: string }\nfunction nameOf(account: Account) { return account.name; }",
+        "after": "interface Account { id: string; displayName: string }\nfunction nameOf(account: Account) { return account.displayName; }",
+        "changes": [
+          {
+            "offset": 0,
+            "length": 105,
+            "text": "interface Account { id: string; displayName: string }\nfunction nameOf(account: Account) { return account.displayName; }"
+          }
+        ],
+        "origin": "assistant"
+      }
+    ]
+  },
+  "cal-continuation-02": {
+    "activeFile": "active.ts",
+    "cursor": 1600,
+    "events": [
+      {
+        "file": "active.ts",
+        "before": "function unrelatedPadding0() { return 0; }\nfunction unrelatedPadding1() { return 1; }\nfunction unrelatedPadding2() { return 2; }\nfunction unrelatedPadding3() { return 3; }\nfunction unrelatedPadding4() { return 4; }\nfunction unrelatedPadding5() { return 5; }\nfunction unrelatedPadding6() { return 6; }\nfunction unrelatedPadding7() { return 7; }\nfunction unrelatedPadding8() { return 8; }\nfunction unrelatedPadding9() { return 9; }\nfunction unrelatedPadding10() { return 10; }\nfunction unrelatedPadding11() { return 11; }\nfunction unrelatedPadding12() { return 12; }\nfunction unrelatedPadding13() { return 13; }\nfunction unrelatedPadding14() { return 14; }\nfunction unrelatedPadding15() { return 15; }\nfunction unrelatedPadding16() { return 16; }\nfunction unrelatedPadding17() { return 17; }\nfunction unrelatedPadding18() { return 18; }\nfunction unrelatedPadding19() { return 19; }\nfunction unrelatedPadding20() { return 20; }\nfunction unrelatedPadding21() { return 21; }\nfunction unrelatedPadding22() { return 22; }\nfunction unrelatedPadding23() { return 23; }\nfunction unrelatedPadding24() { return 24; }\nfunction unrelatedPadding25() { return 25; }\nfunction unrelatedPadding26() { return 26; }\nfunction unrelatedPadding27() { return 27; }\nfunction unrelatedPadding28() { return 28; }\nfunction unrelatedPadding29() { return 29; }\nfunction unrelatedPadding30() { return 30; }\nfunction unrelatedPadding31() { return 31; }\nimport { RetryPolicy } from './policy';\n\nexport function nextDelay(policy: RetryPolicy, attempt: number): number {\n  const capped = Math.min(attempt, policy.maxAttempts);\n  return\n}",
+        "after": "function unrelatedPadding0() { return 0; }\nfunction unrelatedPadding1() { return 1; }\nfunction unrelatedPadding2() { return 2; }\nfunction unrelatedPadding3() { return 3; }\nfunction unrelatedPadding4() { return 4; }\nfunction unrelatedPadding5() { return 5; }\nfunction unrelatedPadding6() { return 6; }\nfunction unrelatedPadding7() { return 7; }\nfunction unrelatedPadding8() { return 8; }\nfunction unrelatedPadding9() { return 9; }\nfunction unrelatedPadding10() { return 10; }\nfunction unrelatedPadding11() { return 11; }\nfunction unrelatedPadding12() { return 12; }\nfunction unrelatedPadding13() { return 13; }\nfunction unrelatedPadding14() { return 14; }\nfunction unrelatedPadding15() { return 15; }\nfunction unrelatedPadding16() { return 16; }\nfunction unrelatedPadding17() { return 17; }\nfunction unrelatedPadding18() { return 18; }\nfunction unrelatedPadding19() { return 19; }\nfunction unrelatedPadding20() { return 20; }\nfunction unrelatedPadding21() { return 21; }\nfunction unrelatedPadding22() { return 22; }\nfunction unrelatedPadding23() { return 23; }\nfunction unrelatedPadding24() { return 24; }\nfunction unrelatedPadding25() { return 25; }\nfunction unrelatedPadding26() { return 26; }\nfunction unrelatedPadding27() { return 27; }\nfunction unrelatedPadding28() { return 28; }\nfunction unrelatedPadding29() { return 29; }\nfunction unrelatedPadding30() { return 30; }\nfunction unrelatedPadding31() { return 31; }\nimport { RetryPolicy } from './policy';\n\nexport function nextDelay(policy: RetryPolicy, attempt: number): number {\n  const capped = Math.min(attempt, policy.maxAttempts);\n  return \n}",
+        "changes": [
+          {
+            "offset": 1599,
+            "length": 0,
+            "text": " "
+          }
+        ]
+      }
+    ]
+  },
+  "cal-nearby-01": {
+    "activeFile": "active.ts",
+    "cursor": 68,
+    "events": [
+      {
+        "file": "active.ts",
+        "before": "function averagePrice(items: Item[]) {\n  if (items.length === 0) return null;\n  const sum = items.reduce((total, item) => total + item.price, 0);\n  return sum / items.length;\n}\ninterface Item { price: number }\n",
+        "after": "function averagePrice(items: Item[]) {\n  const count = items.length;\n  if (items.length === 0) return null;\n  const sum = items.reduce((total, item) => total + item.price, 0);\n  return sum / count;\n}\ninterface Item { price: number }\n",
+        "changes": [
+          {
+            "offset": 39,
+            "length": 0,
+            "text": "  const count = items.length;\n"
+          },
+          {
+            "offset": 161,
+            "length": 12,
+            "text": "count"
+          }
+        ],
+        "origin": "assistant"
+      }
+    ]
+  },
+  "cal-distant-02": {
+    "activeFile": "active.ts",
+    "cursor": 186,
+    "events": [
+      {
+        "file": "active.ts",
+        "before": "interface LimitPolicy { adminLimit: number; guestLimit: number }\nfunction limitFor(role: string) {\n  return role === 'admin' ? 10 : 5;\n}\n\nfunction unrelatedPolicyPadding0() { return 0; }\nfunction unrelatedPolicyPadding1() { return 1; }\nfunction unrelatedPolicyPadding2() { return 2; }\nfunction unrelatedPolicyPadding3() { return 3; }\nfunction unrelatedPolicyPadding4() { return 4; }\nfunction unrelatedPolicyPadding5() { return 5; }\nfunction unrelatedPolicyPadding6() { return 6; }\nfunction unrelatedPolicyPadding7() { return 7; }\nfunction unrelatedPolicyPadding8() { return 8; }\nfunction unrelatedPolicyPadding9() { return 9; }\nfunction unrelatedPolicyPadding10() { return 10; }\nfunction unrelatedPolicyPadding11() { return 11; }\nfunction unrelatedPolicyPadding12() { return 12; }\nfunction unrelatedPolicyPadding13() { return 13; }\nfunction unrelatedPolicyPadding14() { return 14; }\nfunction unrelatedPolicyPadding15() { return 15; }\nfunction unrelatedPolicyPadding16() { return 16; }\nfunction unrelatedPolicyPadding17() { return 17; }\nfunction unrelatedPolicyPadding18() { return 18; }\nfunction unrelatedPolicyPadding19() { return 19; }\nfunction unrelatedPolicyPadding20() { return 20; }\nfunction unrelatedPolicyPadding21() { return 21; }\nfunction unrelatedPolicyPadding22() { return 22; }\nfunction unrelatedPolicyPadding23() { return 23; }\nfunction unrelatedPolicyPadding24() { return 24; }\nfunction unrelatedPolicyPadding25() { return 25; }\nfunction unrelatedPolicyPadding26() { return 26; }\nfunction unrelatedPolicyPadding27() { return 27; }\nfunction unrelatedPolicyPadding28() { return 28; }\nfunction unrelatedPolicyPadding29() { return 29; }\nfunction unrelatedPolicyPadding30() { return 30; }\nfunction unrelatedPolicyPadding31() { return 31; }\nfunction sidebar() {\n  const guestLimit = 5;\n  return renderList(loadResults(), guestLimit);\n}\n\nfunction resultsFor(policy: LimitPolicy, role: string) {\n  return renderList(loadResults(), limitFor(role));\n}\n\nfunction loadResults() { return []; }\nfunction renderList(rows: unknown[], limit: number) { return rows.slice(0, limit); }\n",
+        "after": "interface LimitPolicy { adminLimit: number; guestLimit: number }\nfunction limitFor(policy: LimitPolicy, role: string) {\n  return role === 'admin' ? policy.adminLimit : policy.guestLimit;\n}\n\nfunction unrelatedPolicyPadding0() { return 0; }\nfunction unrelatedPolicyPadding1() { return 1; }\nfunction unrelatedPolicyPadding2() { return 2; }\nfunction unrelatedPolicyPadding3() { return 3; }\nfunction unrelatedPolicyPadding4() { return 4; }\nfunction unrelatedPolicyPadding5() { return 5; }\nfunction unrelatedPolicyPadding6() { return 6; }\nfunction unrelatedPolicyPadding7() { return 7; }\nfunction unrelatedPolicyPadding8() { return 8; }\nfunction unrelatedPolicyPadding9() { return 9; }\nfunction unrelatedPolicyPadding10() { return 10; }\nfunction unrelatedPolicyPadding11() { return 11; }\nfunction unrelatedPolicyPadding12() { return 12; }\nfunction unrelatedPolicyPadding13() { return 13; }\nfunction unrelatedPolicyPadding14() { return 14; }\nfunction unrelatedPolicyPadding15() { return 15; }\nfunction unrelatedPolicyPadding16() { return 16; }\nfunction unrelatedPolicyPadding17() { return 17; }\nfunction unrelatedPolicyPadding18() { return 18; }\nfunction unrelatedPolicyPadding19() { return 19; }\nfunction unrelatedPolicyPadding20() { return 20; }\nfunction unrelatedPolicyPadding21() { return 21; }\nfunction unrelatedPolicyPadding22() { return 22; }\nfunction unrelatedPolicyPadding23() { return 23; }\nfunction unrelatedPolicyPadding24() { return 24; }\nfunction unrelatedPolicyPadding25() { return 25; }\nfunction unrelatedPolicyPadding26() { return 26; }\nfunction unrelatedPolicyPadding27() { return 27; }\nfunction unrelatedPolicyPadding28() { return 28; }\nfunction unrelatedPolicyPadding29() { return 29; }\nfunction unrelatedPolicyPadding30() { return 30; }\nfunction unrelatedPolicyPadding31() { return 31; }\nfunction sidebar() {\n  const guestLimit = 5;\n  return renderList(loadResults(), guestLimit);\n}\n\nfunction resultsFor(policy: LimitPolicy, role: string) {\n  return renderList(loadResults(), limitFor(role));\n}\n\nfunction loadResults() { return []; }\nfunction renderList(rows: unknown[], limit: number) { return rows.slice(0, limit); }\n",
+        "changes": [
+          {
+            "offset": 65,
+            "length": 71,
+            "text": "function limitFor(policy: LimitPolicy, role: string) {\n  return role === 'admin' ? policy.adminLimit : policy.guestLimit;\n}"
+          }
+        ],
+        "origin": "assistant"
+      },
+      {
+        "file": "active.ts",
+        "before": "interface LimitPolicy { adminLimit: number; guestLimit: number }\nfunction limitFor(policy: LimitPolicy, role: string) {\n  return role === 'admin' ? policy.adminLimit : policy.guestLimit;\n}\n\nfunction unrelatedPolicyPadding0() { return 0; }\nfunction unrelatedPolicyPadding1() { return 1; }\nfunction unrelatedPolicyPadding2() { return 2; }\nfunction unrelatedPolicyPadding3() { return 3; }\nfunction unrelatedPolicyPadding4() { return 4; }\nfunction unrelatedPolicyPadding5() { return 5; }\nfunction unrelatedPolicyPadding6() { return 6; }\nfunction unrelatedPolicyPadding7() { return 7; }\nfunction unrelatedPolicyPadding8() { return 8; }\nfunction unrelatedPolicyPadding9() { return 9; }\nfunction unrelatedPolicyPadding10() { return 10; }\nfunction unrelatedPolicyPadding11() { return 11; }\nfunction unrelatedPolicyPadding12() { return 12; }\nfunction unrelatedPolicyPadding13() { return 13; }\nfunction unrelatedPolicyPadding14() { return 14; }\nfunction unrelatedPolicyPadding15() { return 15; }\nfunction unrelatedPolicyPadding16() { return 16; }\nfunction unrelatedPolicyPadding17() { return 17; }\nfunction unrelatedPolicyPadding18() { return 18; }\nfunction unrelatedPolicyPadding19() { return 19; }\nfunction unrelatedPolicyPadding20() { return 20; }\nfunction unrelatedPolicyPadding21() { return 21; }\nfunction unrelatedPolicyPadding22() { return 22; }\nfunction unrelatedPolicyPadding23() { return 23; }\nfunction unrelatedPolicyPadding24() { return 24; }\nfunction unrelatedPolicyPadding25() { return 25; }\nfunction unrelatedPolicyPadding26() { return 26; }\nfunction unrelatedPolicyPadding27() { return 27; }\nfunction unrelatedPolicyPadding28() { return 28; }\nfunction unrelatedPolicyPadding29() { return 29; }\nfunction unrelatedPolicyPadding30() { return 30; }\nfunction unrelatedPolicyPadding31() { return 31; }\nfunction sidebar() {\n  const guestLimit = 5;\n  return renderList(loadResults(), guestLimit);\n}\n\nfunction resultsFor(policy: LimitPolicy, role: string) {\n  return renderList(loadResults(), limitFor(role));\n}\n\nfunction loadResults() { return []; }\nfunction renderList(rows: unknown[], limit: number) { return rows.slice(0, limit); }\n",
+        "after": "interface LimitPolicy { adminLimit: number; guestLimit: number }\nfunction limitFor(policy: LimitPolicy, role: string) {\n  return role === 'admin' ? policy.adminLimit : policy.guestLimit;\n}\n\nfunction unrelatedPolicyPadding0() { return 0; }\nfunction unrelatedPolicyPadding1() { return 1; }\nfunction unrelatedPolicyPadding2() { return 2; }\nfunction unrelatedPolicyPadding3() { return 3; }\nfunction unrelatedPolicyPadding4() { return 4; }\nfunction unrelatedPolicyPadding5() { return 5; }\nfunction unrelatedPolicyPadding6() { return 6; }\nfunction unrelatedPolicyPadding7() { return 7; }\nfunction unrelatedPolicyPadding8() { return 8; }\nfunction unrelatedPolicyPadding9() { return 9; }\nfunction unrelatedPolicyPadding10() { return 10; }\nfunction unrelatedPolicyPadding11() { return 11; }\nfunction unrelatedPolicyPadding12() { return 12; }\nfunction unrelatedPolicyPadding13() { return 13; }\nfunction unrelatedPolicyPadding14() { return 14; }\nfunction unrelatedPolicyPadding15() { return 15; }\nfunction unrelatedPolicyPadding16() { return 16; }\nfunction unrelatedPolicyPadding17() { return 17; }\nfunction unrelatedPolicyPadding18() { return 18; }\nfunction unrelatedPolicyPadding19() { return 19; }\nfunction unrelatedPolicyPadding20() { return 20; }\nfunction unrelatedPolicyPadding21() { return 21; }\nfunction unrelatedPolicyPadding22() { return 22; }\nfunction unrelatedPolicyPadding23() { return 23; }\nfunction unrelatedPolicyPadding24() { return 24; }\nfunction unrelatedPolicyPadding25() { return 25; }\nfunction unrelatedPolicyPadding26() { return 26; }\nfunction unrelatedPolicyPadding27() { return 27; }\nfunction unrelatedPolicyPadding28() { return 28; }\nfunction unrelatedPolicyPadding29() { return 29; }\nfunction unrelatedPolicyPadding30() { return 30; }\nfunction unrelatedPolicyPadding31() { return 31; }\nfunction sidebar() {\n  const guestLimit = 4;\n  return renderList(loadResults(), guestLimit);\n}\n\nfunction resultsFor(policy: LimitPolicy, role: string) {\n  return renderList(loadResults(), limitFor(role));\n}\n\nfunction loadResults() { return []; }\nfunction renderList(rows: unknown[], limit: number) { return rows.slice(0, limit); }\n",
+        "changes": [
+          {
+            "offset": 1825,
+            "length": 21,
+            "text": "const guestLimit = 4;"
+          }
+        ]
+      }
+    ]
+  },
+  "cal-abstain-02": {
+    "activeFile": "active.ts",
+    "cursor": 108,
+    "events": [
+      {
+        "file": "other.ts",
+        "before": "export const buttonColor = 'blue';\n",
+        "after": "export const buttonColor = 'green';\n",
+        "changes": [
+          {
+            "offset": 27,
+            "length": 6,
+            "text": "'green'"
+          }
+        ]
+      }
+    ]
+  }
+}
