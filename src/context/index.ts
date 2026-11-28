@@ -49,6 +49,9 @@ export interface ContextFile {
   text: string;
   start: number;
 }
+export function contextFileExcerpt({ root, path, text, start }: ContextFile): ContextFile {
+  return { root, path, text, start };
+}
 export interface OutboundContext {
   active: ContextFile;
   cursor: number;

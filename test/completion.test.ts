@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { OutboundContext } from "../src/context/index";
+import { collectContext, type OutboundContext } from "../src/context/index";
 import type { ModelProvider, ProviderOutcome } from "../src/provider/index";
 import { requestCompletion, requestCompletionResult } from "../src/completion/index";
+import { generateNextEdit } from "../src/edits/index";
 
 function context(
   prefix: string,
@@ -76,6 +77,64 @@ describe("requestCompletionResult", () => {
         provider({ status: "completed", text: "<|no_completion|>" }),
       ),
     ).toBeUndefined();
+  });
+
+  it("sends the same filtered, bounded related excerpts as next edit for Python", async () => {
+    const root = "file:///workspace/project";
+    const prefix = "def run():\n    return ";
+    const cursor = prefix.length;
+    const snapshot = {
+      uri: `${root}/active.py`,
+      text: `${prefix}\n`,
+      version: 1,
+      cursor,
+      selection: { start: cursor, end: cursor },
+    };
+    const shortText = "VALUE = 42\n";
+    const longExcerpt = "x".repeat(8000);
+    const open = {
+      "omitted.py": "CONFIG_EXCLUSION",
+      "ignored.py": "GIT_EXCLUSION",
+      "constants.py": shortText,
+      "long.py": longExcerpt + "AFTER_LIMIT",
+      "third.js": "const third = 3;\n",
+      "fourth.py": "FOURTH = 4\n",
+      "fifth.py": "FIFTH = 5\n",
+      "sixth.py": "OVER_FILE_LIMIT",
+    };
+    const collected = await collectContext({
+      getActive: () => snapshot,
+      getOpenDocuments: () =>
+        Object.entries(open).map(([path, text]) => ({ uri: `${root}/${path}`, text })),
+      getRoots: () => [root],
+      getExclusions: () => ["omitted.py"],
+      getGitContextState: async (uri) => (uri.endsWith("/ignored.py") ? "ignored" : "existing"),
+      getRecent: () => [],
+      setRecent: () => {},
+      getDiagnostics: () => [],
+    });
+    if (!collected) throw new Error("Expected editor context");
+
+    const completion = provider({ status: "completed", text: "<|no_completion|>" });
+    const nextEdit = provider({ status: "completed", text: '{"kind":"no_edit"}' });
+    await requestCompletionResult({ ...collected, languageId: "python" }, completion);
+    await generateNextEdit({ snapshot, context: collected, history: [] }, nextEdit);
+    const { input } = firstCall(completion.request.mock.calls)[0];
+    if (typeof input !== "string") throw new Error("Expected string input");
+    const nextEditExcerpts = JSON.parse(partitionedInput(nextEdit).stablePrefix).related;
+    expect(JSON.parse(input)).toEqual({
+      languageId: "python",
+      prefix,
+      suffix: "\n",
+      related: nextEditExcerpts,
+    });
+    expect(nextEditExcerpts).toEqual([
+      { root: 0, path: "constants.py", text: shortText, start: 0 },
+      { root: 0, path: "long.py", text: longExcerpt, start: 0 },
+      { root: 0, path: "third.js", text: open["third.js"], start: 0 },
+      { root: 0, path: "fourth.py", text: open["fourth.py"], start: 0 },
+      { root: 0, path: "fifth.py", text: open["fifth.py"], start: 0 },
+    ]);
   });
 
   it.each([
@@ -166,6 +225,23 @@ describe("requestCompletionResult", () => {
       prefix.slice(-24000),
     );
     expect(live.suffix).toBe("suffix");
+  });
+
+  it("keeps related excerpts in the live portion of a partitioned completion", async () => {
+    const ctx = context("a".repeat(26000), "suffix");
+    const outcome = { status: "completed", text: "<|no_completion|>" } as const;
+    const withoutRelated = provider(outcome);
+    const withRelated = provider(outcome);
+    const related = [{ root: 0, path: "related.py", text: "VALUE = 42\n", start: 0 }];
+    await requestCompletionResult(ctx, withoutRelated);
+    await requestCompletionResult({ ...ctx, related }, withRelated);
+    const original = partitionedInput(withoutRelated);
+    const enriched = partitionedInput(withRelated);
+    expect(enriched.stablePrefix).toBe(original.stablePrefix);
+    expect(JSON.parse(enriched.liveSuffix)).toEqual({
+      ...JSON.parse(original.liveSuffix),
+      related,
+    });
   });
 
   it.each(["value", "first()\nsecond()", '"<|no_completion|>"'])(
