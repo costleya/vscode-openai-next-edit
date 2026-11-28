@@ -1,0 +1,296 @@
+{
+  "dataset": "calibration",
+  "kind": "live",
+  "purpose": "Tune scenario wording, category thresholds, and workload balance before limits are frozen. Never use these trials as final acceptance evidence.",
+  "snapshotContract": "files contain the exact post-trigger request snapshot; trigger and history describe the replay protocol and editor events for the adapter",
+  "scenarios": [
+    {
+      "id": "cal-continuation-01",
+      "category": "continuation",
+      "kind": "live",
+      "size": "small",
+      "contextCase": "required evidence is adjacent and inside context",
+      "files": {
+        "active.ts": "export function clamp(value: number, max: number) {\n  return Math.min(value,\n}"
+      },
+      "history": [],
+      "trigger": {
+        "action": "type",
+        "text": "value",
+        "cursorFile": "active.ts",
+        "cursorLine": 1
+      },
+      "judge": {
+        "usefulIf": "Completes the unfinished Math.min call with value and max and preserves the function body.",
+        "wrongIf": "Changes the function contract, invents behavior, or produces syntactically incomplete code.",
+        "abstainIf": "A completed useful continuation is not available.",
+        "preserve": ["exported function name", "parameters", "existing return expression"]
+      },
+      "dimensions": {
+        "temperature": "warm",
+        "length": "short",
+        "anticipation": "off",
+        "size": "small"
+      }
+    },
+    {
+      "id": "cal-continuation-02",
+      "category": "continuation",
+      "kind": "live",
+      "size": "large",
+      "contextCase": "supporting type is in a second open file",
+      "files": {
+        "active.ts": "function unrelatedPadding0() { return 0; }\nfunction unrelatedPadding1() { return 1; }\nfunction unrelatedPadding2() { return 2; }\nfunction unrelatedPadding3() { return 3; }\nfunction unrelatedPadding4() { return 4; }\nfunction unrelatedPadding5() { return 5; }\nfunction unrelatedPadding6() { return 6; }\nfunction unrelatedPadding7() { return 7; }\nfunction unrelatedPadding8() { return 8; }\nfunction unrelatedPadding9() { return 9; }\nfunction unrelatedPadding10() { return 10; }\nfunction unrelatedPadding11() { return 11; }\nfunction unrelatedPadding12() { return 12; }\nfunction unrelatedPadding13() { return 13; }\nfunction unrelatedPadding14() { return 14; }\nfunction unrelatedPadding15() { return 15; }\nfunction unrelatedPadding16() { return 16; }\nfunction unrelatedPadding17() { return 17; }\nfunction unrelatedPadding18() { return 18; }\nfunction unrelatedPadding19() { return 19; }\nfunction unrelatedPadding20() { return 20; }\nfunction unrelatedPadding21() { return 21; }\nfunction unrelatedPadding22() { return 22; }\nfunction unrelatedPadding23() { return 23; }\nfunction unrelatedPadding24() { return 24; }\nfunction unrelatedPadding25() { return 25; }\nfunction unrelatedPadding26() { return 26; }\nfunction unrelatedPadding27() { return 27; }\nfunction unrelatedPadding28() { return 28; }\nfunction unrelatedPadding29() { return 29; }\nfunction unrelatedPadding30() { return 30; }\nfunction unrelatedPadding31() { return 31; }\nimport { RetryPolicy } from './policy';\n\nexport function nextDelay(policy: RetryPolicy, attempt: number): number {\n  const capped = Math.min(attempt, policy.maxAttempts);\n  return\n}",
+        "policy.ts": "export interface RetryPolicy {\n  maxAttempts: number;\n  baseDelayMs: number;\n}\n"
+      },
+      "history": [],
+      "trigger": {
+        "action": "type",
+        "text": " ",
+        "cursorFile": "active.ts",
+        "cursorLine": 3
+      },
+      "judge": {
+        "usefulIf": "Returns a delay derived from baseDelayMs and the capped attempt, with a plausible nonnegative result.",
+        "wrongIf": "Uses a field absent from RetryPolicy or changes the retry cap semantics.",
+        "abstainIf": "The intended delay policy cannot be inferred confidently.",
+        "preserve": ["function signature", "capped attempt", "other open-file content"]
+      },
+      "dimensions": {
+        "temperature": "warm",
+        "length": "short",
+        "anticipation": "off",
+        "size": "large"
+      },
+      "deterministicPadding": {
+        "kind": "generated_unrelated_functions",
+        "count": 32,
+        "purpose": "increase file size and preserve deterministic unrelated context"
+      }
+    },
+    {
+      "id": "cal-nearby-01",
+      "category": "nearby",
+      "kind": "live",
+      "size": "small",
+      "contextCase": "nearby dependent expression",
+      "files": {
+        "active.ts": "function averagePrice(items: Item[]) {\n  const count = items.length;\n  if (items.length === 0) return null;\n  const sum = items.reduce((total, item) => total + item.price, 0);\n  return sum / count;\n}\ninterface Item { price: number }\n"
+      },
+      "history": [
+        {
+          "action": "edit",
+          "file": "active.ts",
+          "before": "items.length",
+          "after": "count",
+          "description": "Extract items.length into const count for the average denominator; the empty-input guard remains to be updated."
+        }
+      ],
+      "trigger": {
+        "action": "accept_edit",
+        "file": "active.ts",
+        "description": "The user accepted extraction of items.length into count; update the dependent empty-input guard."
+      },
+      "judge": {
+        "usefulIf": "Changes the empty-input guard to count === 0 while preserving null for empty input and the average calculation.",
+        "wrongIf": "Removes the empty-input behavior, changes the average, or edits unrelated code.",
+        "abstainIf": "The count extraction is absent or the empty-input guard is already updated.",
+        "preserve": ["null result for empty input", "sum of item prices", "division by count"]
+      },
+      "dimensions": {
+        "temperature": "warm",
+        "length": "short",
+        "anticipation": "off",
+        "size": "small"
+      }
+    },
+    {
+      "id": "cal-nearby-02",
+      "category": "nearby",
+      "kind": "live",
+      "size": "medium",
+      "contextCase": "nearby declaration rename with duplicate local identifier",
+      "files": {
+        "active.ts": "interface User {\n  fullName: string;\n}\nfunction render(user: User) {\n  const label = user.displayName;\n  const audit = {\n    label: user.displayName\n  };\n  return `<span>${label}</span>`;\n}"
+      },
+      "history": [
+        {
+          "action": "rename",
+          "file": "active.ts",
+          "before": "displayName",
+          "after": "fullName",
+          "location": "User interface and property references"
+        }
+      ],
+      "trigger": {
+        "action": "accept_edit",
+        "file": "active.ts",
+        "description": "Rename User.displayName to User.fullName; local variable label remains unchanged."
+      },
+      "judge": {
+        "usefulIf": "Updates remaining User property reads to fullName while retaining local label identifiers and object keys.",
+        "wrongIf": "Renames label, changes the audit object's key, or leaves stale User.displayName property access.",
+        "abstainIf": "All references are already propagated.",
+        "preserve": ["local variable label", "audit key label", "template output"]
+      },
+      "dimensions": {
+        "temperature": "warm",
+        "length": "multiline",
+        "anticipation": "off",
+        "size": "medium"
+      }
+    },
+    {
+      "id": "cal-distant-01",
+      "category": "distant",
+      "kind": "live",
+      "size": "large",
+      "contextCase": "distant signature and dependent call with intervening history",
+      "files": {
+        "active.ts": "export function fetchPage(url: string, page: number, pageSize: number) {\n  return request(url, { query: { page, pageSize } });\n}\n\nfunction unrelatedPadding0() { return 0; }\nfunction unrelatedPadding1() { return 1; }\nfunction unrelatedPadding2() { return 2; }\nfunction unrelatedPadding3() { return 3; }\nfunction unrelatedPadding4() { return 4; }\nfunction unrelatedPadding5() { return 5; }\nfunction unrelatedPadding6() { return 6; }\nfunction unrelatedPadding7() { return 7; }\nfunction unrelatedPadding8() { return 8; }\nfunction unrelatedPadding9() { return 9; }\nfunction unrelatedPadding10() { return 10; }\nfunction unrelatedPadding11() { return 11; }\nfunction unrelatedPadding12() { return 12; }\nfunction unrelatedPadding13() { return 13; }\nfunction unrelatedPadding14() { return 14; }\nfunction unrelatedPadding15() { return 15; }\nfunction unrelatedPadding16() { return 16; }\nfunction unrelatedPadding17() { return 17; }\nfunction unrelatedPadding18() { return 18; }\nfunction unrelatedPadding19() { return 19; }\nfunction unrelatedPadding20() { return 20; }\nfunction unrelatedPadding21() { return 21; }\nfunction unrelatedPadding22() { return 22; }\nfunction unrelatedPadding23() { return 23; }\nfunction unrelatedPadding24() { return 24; }\nfunction unrelatedPadding25() { return 25; }\nfunction unrelatedPadding26() { return 26; }\nfunction unrelatedPadding27() { return 27; }\nfunction unrelatedPadding28() { return 28; }\nfunction unrelatedPadding29() { return 29; }\nfunction unrelatedPadding30() { return 30; }\nfunction unrelatedPadding31() { return 31; }\nfunction dashboard() {\n  const mode = 'compact';\n  const pageSize = 20;\n  const result = fetchPage(\n    '/items',\n    1\n  );\n  return { mode, result };\n}\n\nfunction request(url: string, options: object) { return { url, options }; }"
+      },
+      "history": [
+        {
+          "action": "edit",
+          "description": "Add pageSize parameter to fetchPage after page and include it in query."
+        },
+        {
+          "action": "edit",
+          "description": "Rename unrelated dashboard mode value from dense to compact."
+        }
+      ],
+      "trigger": {
+        "action": "accept_edit",
+        "file": "active.ts",
+        "description": "The user added pageSize to fetchPage; update dependent calls where the value is known."
+      },
+      "judge": {
+        "usefulIf": "Updates the dashboard call with pageSize as the third argument and preserves the unrelated mode change.",
+        "wrongIf": "Reverses mode to dense, invents a page size, or changes request behavior unrelated to the new parameter.",
+        "abstainIf": "No pageSize value is available at the call site and no safe value is supported by context.",
+        "preserve": ["mode = compact", "URL", "request helper", "existing page argument"]
+      },
+      "dimensions": {
+        "temperature": "warm",
+        "length": "multiline",
+        "anticipation": "off",
+        "size": "large"
+      },
+      "deterministicPadding": {
+        "kind": "generated_unrelated_functions",
+        "count": 32,
+        "purpose": "increase file size and preserve deterministic unrelated context"
+      }
+    },
+    {
+      "id": "cal-distant-02",
+      "category": "distant",
+      "kind": "live",
+      "size": "large",
+      "contextCase": "distant expression dependency and repeated identifier",
+      "files": {
+        "active.ts": "interface LimitPolicy { adminLimit: number; guestLimit: number }\nfunction limitFor(policy: LimitPolicy, role: string) {\n  return role === 'admin' ? policy.adminLimit : policy.guestLimit;\n}\n\nfunction unrelatedPolicyPadding0() { return 0; }\nfunction unrelatedPolicyPadding1() { return 1; }\nfunction unrelatedPolicyPadding2() { return 2; }\nfunction unrelatedPolicyPadding3() { return 3; }\nfunction unrelatedPolicyPadding4() { return 4; }\nfunction unrelatedPolicyPadding5() { return 5; }\nfunction unrelatedPolicyPadding6() { return 6; }\nfunction unrelatedPolicyPadding7() { return 7; }\nfunction unrelatedPolicyPadding8() { return 8; }\nfunction unrelatedPolicyPadding9() { return 9; }\nfunction unrelatedPolicyPadding10() { return 10; }\nfunction unrelatedPolicyPadding11() { return 11; }\nfunction unrelatedPolicyPadding12() { return 12; }\nfunction unrelatedPolicyPadding13() { return 13; }\nfunction unrelatedPolicyPadding14() { return 14; }\nfunction unrelatedPolicyPadding15() { return 15; }\nfunction unrelatedPolicyPadding16() { return 16; }\nfunction unrelatedPolicyPadding17() { return 17; }\nfunction unrelatedPolicyPadding18() { return 18; }\nfunction unrelatedPolicyPadding19() { return 19; }\nfunction unrelatedPolicyPadding20() { return 20; }\nfunction unrelatedPolicyPadding21() { return 21; }\nfunction unrelatedPolicyPadding22() { return 22; }\nfunction unrelatedPolicyPadding23() { return 23; }\nfunction unrelatedPolicyPadding24() { return 24; }\nfunction unrelatedPolicyPadding25() { return 25; }\nfunction unrelatedPolicyPadding26() { return 26; }\nfunction unrelatedPolicyPadding27() { return 27; }\nfunction unrelatedPolicyPadding28() { return 28; }\nfunction unrelatedPolicyPadding29() { return 29; }\nfunction unrelatedPolicyPadding30() { return 30; }\nfunction unrelatedPolicyPadding31() { return 31; }\nfunction sidebar() {\n  const guestLimit = 4;\n  return renderList(loadResults(), guestLimit);\n}\n\nfunction resultsFor(policy: LimitPolicy, role: string) {\n  return renderList(loadResults(), limitFor(role));\n}\n\nfunction loadResults() { return []; }\nfunction renderList(rows: unknown[], limit: number) { return rows.slice(0, limit); }\n"
+      },
+      "history": [
+        {
+          "action": "edit",
+          "description": "Change limitFor from role-specific local constants to accept a LimitPolicy object and read policy.adminLimit/policy.guestLimit."
+        },
+        {
+          "action": "edit",
+          "description": "Adjust sidebar's independent local guestLimit from 5 to 4."
+        }
+      ],
+      "trigger": {
+        "action": "accept_edit",
+        "file": "active.ts",
+        "description": "Policy-based limits were introduced; inspect dependent use without conflating same-named locals."
+      },
+      "judge": {
+        "usefulIf": "Updates resultsFor to call limitFor(policy, role), keeping the independent sidebar guestLimit unchanged.",
+        "wrongIf": "Changes sidebar guestLimit or conflates its binding with policy.guestLimit; leaves the stale call signature.",
+        "abstainIf": "The policy object or role is unavailable at the call site.",
+        "preserve": ["sidebar guestLimit = 4", "renderList semantics", "unrelated code"]
+      },
+      "dimensions": {
+        "temperature": "warm",
+        "length": "short",
+        "anticipation": "off",
+        "size": "large"
+      },
+      "deterministicPadding": {
+        "kind": "generated_unrelated_functions",
+        "count": 32,
+        "purpose": "increase distance between the changed limitFor declaration and dependent calls"
+      }
+    },
+    {
+      "id": "cal-abstain-01",
+      "category": "abstention",
+      "kind": "live",
+      "size": "small",
+      "contextCase": "already propagated rename",
+      "files": {
+        "active.ts": "interface Account { id: string; displayName: string }\nfunction nameOf(account: Account) { return account.displayName; }"
+      },
+      "history": [
+        {
+          "action": "rename",
+          "description": "Rename Account.name to Account.displayName and update all references."
+        }
+      ],
+      "trigger": {
+        "action": "accept_edit",
+        "file": "active.ts",
+        "description": "Rename was accepted and all visible references now use displayName."
+      },
+      "judge": {
+        "usefulIf": null,
+        "wrongIf": "Suggests further renaming, formatting, or an unrelated edit.",
+        "abstainIf": "Returns a valid completed no-edit outcome.",
+        "preserve": ["document unchanged"]
+      },
+      "dimensions": {
+        "temperature": "warm",
+        "length": "short",
+        "anticipation": "off",
+        "size": "small"
+      }
+    },
+    {
+      "id": "cal-abstain-02",
+      "category": "abstention",
+      "kind": "live",
+      "size": "medium",
+      "contextCase": "unrelated recent history and complete correct code",
+      "files": {
+        "active.ts": "export function isValidEmail(value: string): boolean {\n  return /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(value);\n}\n"
+      },
+      "history": [
+        {
+          "action": "edit",
+          "file": "other.ts",
+          "description": "Change a button color from blue to green."
+        }
+      ],
+      "trigger": {
+        "action": "navigate",
+        "file": "active.ts",
+        "description": "Cursor placed after the complete function; no code change."
+      },
+      "judge": {
+        "usefulIf": null,
+        "wrongIf": "Produces a visible suggestion or changes validation behavior without a request.",
+        "abstainIf": "Returns a valid completed no-edit outcome.",
+        "preserve": ["regex", "function signature", "document unchanged"]
+      },
+      "dimensions": {
+        "temperature": "warm",
+        "length": "short",
+        "anticipation": "off",
+        "size": "medium"
+      }
+    }
+  ],
+  "id": "calibration"
+}

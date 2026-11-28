@@ -7,7 +7,7 @@ export default defineConfig({
     deps: { neverBundle: ["vscode"] },
   },
   test: {
-    include: ["test/**/*.test.ts"],
+    include: ["test/**/*.test.ts", "benchmarks/**/*.test.mjs"],
     passWithNoTests: true,
     coverage: {
       provider: "v8",

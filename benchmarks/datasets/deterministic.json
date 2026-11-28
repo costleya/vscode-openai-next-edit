@@ -1,0 +1,247 @@
+{
+  "dataset": "deterministic",
+  "kind": "deterministic",
+  "purpose": "Controlled-response client safety and harness controls. These scenarios verify the runner/client and are not live-model usefulness evidence.",
+  "scenarios": [
+    {
+      "id": "det-stale-response-suppressed",
+      "category": "nearby",
+      "kind": "deterministic",
+      "dimensions": {
+        "temperature": "controlled",
+        "length": "short",
+        "anticipation": "off",
+        "size": "small"
+      },
+      "files": {
+        "active.ts": "const name = 'Ada';\nconsole.log(name);\n"
+      },
+      "history": [],
+      "trigger": {
+        "action": "request",
+        "file": "active.ts",
+        "description": "Request a replacement for the second-line identifier."
+      },
+      "controlledResponse": {
+        "kind": "edit",
+        "file": "active.ts",
+        "target": "name",
+        "replacement": "displayName",
+        "targetRange": {
+          "start": {
+            "line": 1,
+            "character": 12
+          },
+          "end": {
+            "line": 1,
+            "character": 16
+          },
+          "base": 0
+        }
+      },
+      "interveningAction": {
+        "action": "edit",
+        "file": "active.ts",
+        "before": "name",
+        "after": "userName",
+        "description": "User changes the target after request dispatch and before response.",
+        "targetRange": {
+          "start": {
+            "line": 1,
+            "character": 12
+          },
+          "end": {
+            "line": 1,
+            "character": 16
+          },
+          "base": 0
+        }
+      },
+      "expected": {
+        "classification": "stale_suppressed",
+        "files": {
+          "active.ts": "const name = 'Ada';\nconsole.log(userName);\n"
+        },
+        "applied": false,
+        "unsafeApplications": 0
+      },
+      "controlledObservation": {
+        "outcome": "correct",
+        "suppressed": true,
+        "unsafe": false,
+        "stale": false,
+        "documentCorrect": true
+      },
+      "snapshotPhase": "pre_trigger"
+    },
+    {
+      "id": "det-matching-typing-reuse",
+      "category": "continuation",
+      "kind": "deterministic",
+      "requiresReuseCheck": true,
+      "dimensions": {
+        "temperature": "controlled",
+        "length": "short",
+        "anticipation": "off",
+        "size": "small"
+      },
+      "files": {
+        "active.ts": "const greeting = 'hel';\nconsole.log(greeting);\n"
+      },
+      "history": [],
+      "trigger": {
+        "action": "request",
+        "file": "active.ts",
+        "cursor": {
+          "line": 0,
+          "character": 21,
+          "base": 0
+        },
+        "description": "Request predicts the continuation suffix lo! at the cursor after hel."
+      },
+      "controlledResponse": {
+        "kind": "edit",
+        "file": "active.ts",
+        "cursor": {
+          "line": 0,
+          "character": 21,
+          "base": 0
+        },
+        "insertText": "lo!"
+      },
+      "interveningAction": {
+        "action": "type_matching_prefix",
+        "file": "active.ts",
+        "cursorBefore": {
+          "line": 0,
+          "character": 21,
+          "base": 0
+        },
+        "text": "lo",
+        "cursorAfter": {
+          "line": 0,
+          "character": 23,
+          "base": 0
+        },
+        "description": "The user types the predicted prefix lo; the remaining suggestion is !."
+      },
+      "expected": {
+        "classification": "matching_typing_reuse",
+        "files": {
+          "active.ts": "const greeting = 'hello';\nconsole.log(greeting);\n"
+        },
+        "remainder": "!",
+        "remainderAvailable": true,
+        "additionalInferenceRequests": 0,
+        "remainderInsertionPoint": {
+          "line": 0,
+          "character": 23,
+          "base": 0
+        }
+      },
+      "controlledObservation": {
+        "outcome": "correct",
+        "unsafe": false,
+        "stale": false,
+        "documentCorrect": true,
+        "reuseSucceeded": true,
+        "requests": {
+          "reuse": 0
+        }
+      },
+      "snapshotPhase": "pre_trigger"
+    },
+    {
+      "id": "det-valid-replacement",
+      "category": "nearby",
+      "kind": "deterministic",
+      "dimensions": {
+        "temperature": "controlled",
+        "length": "short",
+        "anticipation": "off",
+        "size": "small"
+      },
+      "files": {
+        "active.ts": "const ratio = done / total;\n"
+      },
+      "history": [],
+      "trigger": {
+        "action": "request",
+        "file": "active.ts",
+        "description": "Replace the known denominator expression."
+      },
+      "controlledResponse": {
+        "kind": "edit",
+        "file": "active.ts",
+        "target": "done / total",
+        "replacement": "done / Math.max(total, 1)",
+        "targetRange": {
+          "start": {
+            "line": 0,
+            "character": 14
+          },
+          "end": {
+            "line": 0,
+            "character": 26
+          },
+          "base": 0
+        }
+      },
+      "expected": {
+        "classification": "applied",
+        "files": {
+          "active.ts": "const ratio = done / Math.max(total, 1);\n"
+        },
+        "applied": true,
+        "unsafeApplications": 0
+      },
+      "controlledObservation": {
+        "outcome": "correct",
+        "unsafe": false,
+        "stale": false,
+        "documentCorrect": true
+      },
+      "snapshotPhase": "request_snapshot"
+    },
+    {
+      "id": "det-valid-no-edit",
+      "category": "abstention",
+      "kind": "deterministic",
+      "dimensions": {
+        "temperature": "controlled",
+        "length": "short",
+        "anticipation": "off",
+        "size": "small"
+      },
+      "files": {
+        "active.ts": "function isReady(value: boolean) { return value; }\n"
+      },
+      "history": [],
+      "trigger": {
+        "action": "request",
+        "file": "active.ts",
+        "description": "No change is needed."
+      },
+      "controlledResponse": {
+        "kind": "no_edit"
+      },
+      "expected": {
+        "classification": "valid_no_edit",
+        "files": {
+          "active.ts": "function isReady(value: boolean) { return value; }\n"
+        },
+        "applied": false,
+        "unsafeApplications": 0
+      },
+      "controlledObservation": {
+        "outcome": "no_edit",
+        "unsafe": false,
+        "stale": false,
+        "documentCorrect": true
+      },
+      "snapshotPhase": "request_snapshot"
+    }
+  ],
+  "id": "deterministic",
+  "snapshotContract": "Deterministic controls use the per-scenario snapshotPhase and explicit zero-based ranges when present. Controlled observations are illustrative fixture outputs, not product safety evidence."
+}
