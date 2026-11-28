@@ -5,6 +5,9 @@ export interface DocumentSnapshot {
   uri: string;
   text: string;
 }
+export type OpenDocumentReference =
+  | DocumentSnapshot
+  | { uri: string; read(identityUri: string, range: TextRange): string | undefined };
 /** Start and end offsets in UTF-16 code units. */
 export interface TextRange {
   start: number;
@@ -34,7 +37,7 @@ export interface Diagnostic {
 }
 export interface ContextHost {
   getActive(): EditorSnapshot | undefined;
-  getOpenDocuments(): DocumentSnapshot[];
+  getOpenDocuments(): OpenDocumentReference[];
   getDocument?(uri: string): DocumentLookupResult;
   getRoots(): string[];
   getExclusions(): string[];
@@ -67,6 +70,8 @@ export interface ContextOptions {
 
 export const defaultActivePrefixCodeUnits = 24_000;
 export const defaultActiveSuffixCodeUnits = 8_000;
+const relatedExcerptCodeUnits = 8_000;
+const relatedReadLookaheadCodeUnits = 1;
 
 const newFileExclusionPatterns = [
   ".env",
@@ -290,8 +295,23 @@ export async function collectContext(
     if (!isCurrent()) return undefined;
     if (uri === activeIdentity || related.length >= limit) continue;
     // Prefer the open buffer, which can contain edits that are still unsaved.
-    let document = documents.find((doc) => identity(doc.uri) === uri);
-    if (!document && host.getDocument) {
+    const openDocument = documents.find((doc) => identity(doc.uri) === uri);
+    let document: DocumentSnapshot | undefined;
+    if (openDocument) {
+      if ("text" in openDocument) {
+        document = openDocument;
+      } else {
+        try {
+          const text = openDocument.read(uri, {
+            start: 0,
+            end: relatedExcerptCodeUnits + relatedReadLookaheadCodeUnits,
+          });
+          if (text !== undefined) document = { uri: openDocument.uri, text };
+        } catch {
+          // A closed or changed open buffer is omitted.
+        }
+      }
+    } else if (host.getDocument) {
       try {
         const result = host.getDocument(uri);
         if (result === DEFERRED_DOCUMENT) continue;
@@ -304,7 +324,7 @@ export async function collectContext(
     }
     const place = location(uri, roots);
     if (!document || identity(document.uri) !== uri || !place) continue;
-    const endOffset = boundary(document.text, 8000, -1);
+    const endOffset = boundary(document.text, relatedExcerptCodeUnits, -1);
     related.push({
       ...place,
       text: document.text.slice(0, endOffset),

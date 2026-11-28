@@ -278,8 +278,11 @@ function recentFixture() {
     version: 1,
     languageId: "typescript",
     text: "export const b = 'unsaved';",
-    getText() {
-      return this.text;
+    positionAt(offset: number) {
+      return { line: 0, character: Math.min(offset, this.text.length) };
+    },
+    getText(range?: { start: { character: number }; end: { character: number } }) {
+      return range ? this.text.slice(range.start.character, range.end.character) : this.text;
     },
   };
   const docs = h.api.workspace.textDocuments as unknown as object[];
@@ -2844,6 +2847,9 @@ describe("extension editor boundary", () => {
         },
         languageId: "typescript",
         text: "related",
+        positionAt(offset: number) {
+          return { line: 0, character: Math.min(offset, this.text.length) };
+        },
         getText() {
           return this.text;
         },
@@ -5334,6 +5340,9 @@ describe("extension editor boundary", () => {
         },
         languageId: "typescript",
         text: "related",
+        positionAt(offset: number) {
+          return { line: 0, character: Math.min(offset, this.text.length) };
+        },
         getText() {
           return this.text;
         },
@@ -7041,6 +7050,7 @@ describe("extension editor boundary", () => {
       },
       version: 1,
       languageId: "typescript",
+      positionAt: (offset: number) => ({ line: 0, character: Math.min(offset, 9) }),
       getText: () => "unchanged",
     };
     (h.api.workspace.textDocuments as unknown as object[]).push(related);
@@ -7812,6 +7822,108 @@ describe("extension editor boundary", () => {
       expect(update).toHaveBeenCalled();
       expect(f.relatedFrom(1)).toContainEqual(
         expect.objectContaining({ path: "b.ts", text: "export const b = 'unsaved';" }),
+      );
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it.each(["closed", "reopened", "changed"] as const)(
+    "does not read an open buffer %s while its Git check is pending",
+    async (change) => {
+      const f = recentFixture();
+      const read = vi.spyOn(f.openRelated, "getText");
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      vi.mocked(gitContext.getGitContextState).mockImplementation(async (uri) => {
+        if (uri === f.related.toString()) {
+          entered();
+          await gate;
+        }
+        return "existing";
+      });
+      vi.stubGlobal("fetch", f.fetch);
+      const session = createExtensionSession(f.h.api, f.h.context);
+      read.mockClear();
+      try {
+        const work = session.trigger("manual");
+        await started;
+        if (change === "changed") f.openRelated.version++;
+        else if (change === "reopened") {
+          f.docs.splice(f.docs.indexOf(f.openRelated), 1, { ...f.openRelated });
+        } else f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+        release();
+        await work;
+        expect(read).not.toHaveBeenCalled();
+        expect(f.relatedFrom(0)).toEqual([]);
+      } finally {
+        release();
+        session.dispose();
+        vi.unstubAllGlobals();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("does not read an open alias retargeted after its Git check", async () => {
+    const f = recentFixture();
+    const alias = join(f.directory, "alias.ts");
+    const replacement = join(f.directory, "replacement.ts");
+    writeFileSync(replacement, "private replacement");
+    symlinkSync(f.related.fsPath, alias);
+    const aliasUri = pathToFileURL(alias).toString();
+    f.openRelated.uri = { scheme: "file", fsPath: alias, toString: () => aliasUri };
+    f.state.set("openaiNextEdit.recentFiles", [aliasUri]);
+    const read = vi.spyOn(f.openRelated, "getText");
+    const find = f.docs.find.bind(f.docs);
+    vi.spyOn(f.docs, "find").mockImplementation((predicate, thisArg) => {
+      const found = find(predicate, thisArg);
+      if (found === f.openRelated) {
+        rmSync(alias);
+        symlinkSync(replacement, alias);
+      }
+      return found;
+    });
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    read.mockClear();
+    try {
+      await session.trigger("manual");
+      expect(read).not.toHaveBeenCalled();
+      expect(f.fetch).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      f.cleanup();
+    }
+  });
+
+  it("reads a bounded unsaved related excerpt without splitting Unicode", async () => {
+    const f = recentFixture();
+    f.openRelated.text = `${"x".repeat(7999)}😀tail`;
+    const read = vi.spyOn(f.openRelated, "getText");
+    vi.stubGlobal("fetch", f.fetch);
+    const session = createExtensionSession(f.h.api, f.h.context);
+    read.mockClear();
+    try {
+      await session.trigger("manual");
+      expect(f.relatedFrom(0)).toContainEqual(
+        expect.objectContaining({ path: "b.ts", text: "x".repeat(7999) }),
+      );
+      expect(read).toHaveBeenCalledOnce();
+      expect(read).toHaveBeenCalledWith(
+        expect.objectContaining({
+          start: { line: 0, character: 0 },
+          end: { line: 0, character: 8001 },
+        }),
       );
     } finally {
       session.dispose();

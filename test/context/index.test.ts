@@ -169,6 +169,49 @@ describe("collectContext", () => {
     expect((await collectContext(h, { related: 2 }))!.related).toHaveLength(2);
     expect((await collectContext(h, { related: 0 }))!.related).toHaveLength(0);
   });
+  it("reads only selected eligible open documents and skips all reads when disabled", async () => {
+    const selected = doc("one/selected.ts", "unsaved selected");
+    const ignored = doc("one/ignored.ts", "ignored content");
+    const excluded = doc("one/private.ts", "excluded content");
+    const later = doc("one/later.ts", "later content");
+    const documents = [ignored, excluded, selected, later];
+    const reads = new Map(documents.map((document) => [document.uri, vi.fn(() => document.text)]));
+    const h = host({
+      getOpenDocuments: () => documents.map(({ uri }) => ({ uri, read: reads.get(uri)! })),
+      getExclusions: () => ["private.ts"],
+      getGitContextState: async (uri) => (uri === ignored.uri ? "ignored" : "existing"),
+    });
+
+    const disabled = await collectContext(h, { related: 0 });
+    expect(disabled?.related).toEqual([]);
+    for (const read of reads.values()) expect(read).not.toHaveBeenCalled();
+
+    const result = await collectContext(h, { related: 1 });
+    expect(result?.related).toEqual([
+      { root: 0, path: "selected.ts", text: "unsaved selected", start: 0 },
+    ]);
+    expect(reads.get(selected.uri)).toHaveBeenCalledOnce();
+    expect(reads.get(selected.uri)).toHaveBeenCalledWith(selected.uri, { start: 0, end: 8001 });
+    for (const document of [ignored, excluded, later])
+      expect(reads.get(document.uri)).not.toHaveBeenCalled();
+  });
+  it.each(["missing", "throws"] as const)(
+    "omits a related open buffer if its bounded read %s",
+    async (failure) => {
+      const uri = doc("one/unavailable.ts").uri;
+      const read = vi.fn(() => {
+        if (failure === "throws") throw new Error("closed");
+        return undefined;
+      });
+      const setRecent = vi.fn();
+      const result = await collectContext(
+        host({ getOpenDocuments: () => [{ uri, read }], getRecent: () => [uri], setRecent }),
+      );
+      expect(result?.related).toEqual([]);
+      expect(read).toHaveBeenCalledOnce();
+      expect(setRecent.mock.calls[0][0]).toContain(uri);
+    },
+  );
   it("revalidates recent identities and reads current content after reload and configuration changes", async () => {
     let exclusions: string[] = [];
     let recent = ["file:///workspace/one/recent.ts", "file:///workspace/one/deleted.ts"];

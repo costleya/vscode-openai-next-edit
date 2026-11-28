@@ -675,7 +675,28 @@ export function createSession(
         getOpenDocuments: () =>
           v.workspace.textDocuments
             .filter((d) => allowed(d.uri))
-            .map((d) => ({ uri: d.uri.toString(), text: d.getText(), languageId: d.languageId })),
+            .map((d) => {
+              const documentUri = d.uri.toString();
+              const version = d.version;
+              return {
+                uri: documentUri,
+                read: (identityUri, range) => {
+                  const expectedPath = approvedPaths.get(identityUri);
+                  const current = v.workspace.textDocuments.find(
+                    (candidate) => candidate.uri.toString() === documentUri,
+                  );
+                  if (
+                    !matchesApprovedPath(documentUri, expectedPath) ||
+                    current !== d ||
+                    current.version !== version
+                  )
+                    return undefined;
+                  return current.getText(
+                    new v.Range(current.positionAt(range.start), current.positionAt(range.end)),
+                  );
+                },
+              };
+            }),
         getRoots: () => (isCurrent() ? roots() : []),
         getExclusions: exclusions,
         getGitContextState: async (value) => {
