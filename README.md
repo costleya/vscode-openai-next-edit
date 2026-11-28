@@ -11,14 +11,21 @@ Configure `openaiNextEdit.apiKey` in User Settings, or inherit `OPENAI_API_KEY`
 when starting VS Code. A nonblank User setting takes precedence. Workspace
 settings cannot supply the credential.
 
-The extension sends suggestions through a persistent OpenAI Responses API
-WebSocket. If it cannot open the socket, it can use HTTPS for the request.
+Automatic and manual suggestion requests send OpenAI an excerpt of the active
+file around the cursor and can include excerpts from up to five related files.
+Next-edit requests can also include recent edits and diagnostic locations.
+Set `openaiNextEdit.relatedContext` to `0` to omit related-file excerpts.
+Git ignore rules and `openaiNextEdit.exclusions` apply to active and related
+files. The sensitive-filename safeguard covers new files. To keep a committed
+sensitive file out of requests, add a matching ignore rule or exclusion.
+Requests use a persistent OpenAI Responses API WebSocket, with HTTPS as a
+fallback if the socket cannot open.
 
 Use **Request Suggestion** from the Command Palette or the status bar menu.
 Use the contributed acceptance, target navigation, and dismissal commands for
 edit suggestions. Native inline suggestions also support the editor's inline
 acceptance controls. The status bar menu provides enable, pause, resume, setup,
-and log actions. Configure file exclusions with `openaiNextEdit.exclusions`.
+and log actions.
 
 Use this build in ordinary writable editors outside active snippets. VS Code's
 extension API does not expose active snippet or per-editor read-only state to
