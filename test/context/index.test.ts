@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { createTestFaker } from "../fixtures/faker";
 import {
   collectContext,
   DEFERRED_DOCUMENT,
@@ -91,15 +92,19 @@ describe("context exclusion policy", () => {
 
 describe("collectContext", () => {
   it("serializes unsaved active text, coordinates, diagnostics and distinct multi-root identities", async () => {
+    const faker = createTestFaker("context active text and multi-root identities");
+    const secondText = faker.lorem.words(4);
+    const visibleMessage = `Visible: ${faker.lorem.sentence(3)}`;
+    const outsideMessage = `Outside: ${faker.lorem.sentence(3)}`;
     const active = editor();
-    const second = doc("two/main.ts", "unsaved second root");
+    const second = doc("two/main.ts", secondText);
     const context = await collectContext(
       host({
         getActive: () => active,
         getOpenDocuments: () => [second, doc("one/.env", "SECRET_CONTENT")],
         getDiagnostics: () => [
-          { message: "visible", start: 6, end: 8 },
-          { message: "outside", start: 0, end: 2 },
+          { message: visibleMessage, start: 6, end: 8 },
+          { message: outsideMessage, start: 0, end: 2 },
         ],
       }),
       { before: 4, after: 4 },
@@ -108,12 +113,12 @@ describe("collectContext", () => {
       active: { root: 0, path: "main.ts", text: "re😀afte", start: 4 },
       cursor: 8,
       selection: { start: 6, end: 8 },
-      diagnostics: [{ message: "visible", start: 6, end: 8 }],
+      diagnostics: [{ message: visibleMessage, start: 6, end: 8 }],
       related: [
         {
           root: 1,
           path: "main.ts",
-          text: "unsaved second root",
+          text: secondText,
           start: 0,
         },
       ],
@@ -121,7 +126,8 @@ describe("collectContext", () => {
     expect(JSON.stringify(context)).not.toContain("SECRET_CONTENT");
   });
   it("honors default and configurable budgets without splitting surrogate pairs", async () => {
-    const text = `${"a".repeat(24001)}😀${"b".repeat(8001)}`;
+    const faker = createTestFaker("context active text budget and Unicode");
+    const text = `${faker.string.alphanumeric(24001)}😀${faker.string.alphanumeric(8001)}`;
     const active = {
       ...editor("one/long.ts", text),
       cursor: 24003,
@@ -151,20 +157,21 @@ describe("collectContext", () => {
     }
   });
   it("caps related files and filters excluded, missing and non-file identities", async () => {
-    const open = Array.from({ length: 7 }, (_, i) => doc(`one/${i}.ts`, `content ${i}`));
+    const faker = createTestFaker("context related file filtering and cap");
+    const files = Array.from({ length: 7 }, (_, index) => ({
+      path: `${faker.string.alphanumeric(8)}-${index}.ts`,
+      text: faker.lorem.sentence(),
+    }));
+    const open = files.map(({ path, text }) => doc(`one/${path}`, text));
     const h = host({
       getOpenDocuments: () => [...open, doc("one/private.ts", "LEAK")],
       getExclusions: () => ["private.ts"],
       getRecent: () => ["file:///workspace/one/missing.ts", "untitled:other"],
     });
     const result = (await collectContext(h, { related: 99 }))!;
-    expect(result.related.map((file) => file.path)).toEqual([
-      "0.ts",
-      "1.ts",
-      "2.ts",
-      "3.ts",
-      "4.ts",
-    ]);
+    expect(result.related).toEqual(
+      files.slice(0, 5).map((file) => ({ ...file, root: 0, start: 0 })),
+    );
     expect(JSON.stringify(result)).not.toContain("LEAK");
     expect((await collectContext(h, { related: 2 }))!.related).toHaveLength(2);
     expect((await collectContext(h, { related: 0 }))!.related).toHaveLength(0);
@@ -275,11 +282,13 @@ describe("collectContext", () => {
     expect(JSON.stringify(result)).not.toContain(secretUri);
   });
   it("bounds related content and does not split a surrogate pair at its limit", async () => {
-    const text = `${"x".repeat(7999)}😀tail`;
+    const faker = createTestFaker("context related content budget and Unicode");
+    const excerpt = faker.string.alphanumeric(7999);
+    const text = `${excerpt}😀tail`;
     const result = (await collectContext(
       host({ getOpenDocuments: () => [doc("one/long.ts", text)] }),
     ))!;
-    expect(result.related[0].text).toBe("x".repeat(7999));
+    expect(result.related[0].text).toBe(excerpt);
     expect(result.related[0].start).toBe(0);
   });
   it("clamps negative budgets and coordinates", async () => {
@@ -335,8 +344,10 @@ describe("collectContext", () => {
     ).not.toContain("PRIVATE CONTENT");
   });
   it("serializes only diagnostic fields and truncates messages without splitting Unicode", async () => {
+    const faker = createTestFaker("context diagnostic fields and Unicode truncation");
+    const excerpt = faker.string.alphanumeric(999);
     const diagnostic = {
-      message: `${"x".repeat(999)}😀tail`,
+      message: `${excerpt}😀tail`,
       start: 0,
       end: 1,
       severity: DiagnosticSeverity.Warning,
@@ -344,7 +355,7 @@ describe("collectContext", () => {
     };
     const result = (await collectContext(host({ getDiagnostics: () => [diagnostic] })))!;
     expect(result.diagnostics).toEqual([
-      { message: "x".repeat(999), start: 0, end: 1, severity: DiagnosticSeverity.Warning },
+      { message: excerpt, start: 0, end: 1, severity: DiagnosticSeverity.Warning },
     ]);
     expect(JSON.stringify(result)).not.toContain("SECRET_CONTENT");
     expect(JSON.stringify(result)).not.toContain(".env");

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { HistoryTracker } from "../../src/history/index";
+import { createTestFaker } from "../fixtures/faker";
 
 describe("history snapshots", () => {
   it("keeps coherent snapshots for a declaration rename and dependent use", () => {
@@ -98,23 +99,34 @@ describe("history snapshots", () => {
   });
 
   it("retains at most fifteen records by default and honors zero", () => {
+    const faker = createTestFaker("history record count limit");
+    const initial = faker.string.alphanumeric(8);
+    const replacements = Array.from(
+      { length: 16 },
+      (_, index) => `${index + 1}:${faker.string.alphanumeric(8)}`,
+    );
     const history = new HistoryTracker();
-    history.open("a", "x");
-    for (let i = 0; i < 16; i++) {
-      const afterText = i % 2 ? "x" : "y";
+    history.open("a", initial);
+    let beforeText = initial;
+    for (const afterText of replacements) {
       history.record({
         fileId: "a",
-        changes: [{ offset: 0, length: 1, text: afterText }],
+        changes: [{ offset: 0, length: beforeText.length, text: afterText }],
         afterText,
       });
+      beforeText = afterText;
     }
     expect(history.getRecords()).toHaveLength(15);
+    expect(
+      history.getRecords().map(({ beforeText, afterText }) => [beforeText, afterText]),
+    ).toEqual(replacements.slice(1).map((text, index) => [replacements[index], text]));
     const disabled = new HistoryTracker({ maxRecords: 0 });
-    disabled.open("a", "x");
+    const replacement = replacements[0]!;
+    disabled.open("a", initial);
     disabled.record({
       fileId: "a",
-      changes: [{ offset: 0, length: 1, text: "y" }],
-      afterText: "y",
+      changes: [{ offset: 0, length: initial.length, text: replacement }],
+      afterText: replacement,
     });
     expect(disabled.getRecords()).toEqual([]);
   });
@@ -199,9 +211,10 @@ describe("typing bursts and bounds", () => {
 });
 
 it("enforces the default 12000 changed-character budget", () => {
+  const faker = createTestFaker("history changed character budget");
   const h = new HistoryTracker();
-  const first = "a".repeat(6000);
-  const second = "b".repeat(6001);
+  const first = faker.string.alphanumeric(6000);
+  const second = faker.string.alphanumeric(6001);
   h.open("a", "");
   h.record({ fileId: "a", changes: [{ offset: 0, length: 0, text: first }], afterText: first });
   h.record({
@@ -321,6 +334,8 @@ describe("history isolation", () => {
   });
 
   it("discards an oversized event and stale history only for its file", () => {
+    const faker = createTestFaker("history oversized event isolation");
+    const oversized = faker.string.alphanumeric(5);
     const h = new HistoryTracker({ maxCharacters: 4 });
     h.open("a", "a");
     h.open("b", "b");
@@ -328,8 +343,8 @@ describe("history isolation", () => {
     h.record({ fileId: "b", changes: [{ offset: 1, length: 0, text: "1" }], afterText: "b1" });
     h.record({
       fileId: "a",
-      changes: [{ offset: 2, length: 0, text: "12345" }],
-      afterText: "a112345",
+      changes: [{ offset: 2, length: 0, text: oversized }],
+      afterText: `a1${oversized}`,
     });
     expect(h.getRecords()).toEqual([
       expect.objectContaining({ fileId: "b", beforeText: "b", afterText: "b1" }),

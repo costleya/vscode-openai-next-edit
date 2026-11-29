@@ -7,6 +7,7 @@ export default defineConfig({
     deps: { neverBundle: ["vscode"] },
   },
   test: {
+    globalSetup: ["test/fixtures/faker-setup.ts"],
     include: ["test/**/*.test.ts", "benchmarks/**/*.test.mjs"],
     passWithNoTests: true,
     coverage: {

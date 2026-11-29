@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { createTestFaker } from "../fixtures/faker";
 import { generateNextEdit } from "../../src/edits";
 import { HistoryTracker } from "../../src/history";
 import type { ContextFile, Diagnostic } from "../../src/context";
@@ -987,19 +988,23 @@ describe("validation and history boundaries", () => {
   });
 
   it("forwards related files and diagnostic fields", async () => {
+    const faker = createTestFaker("edits related files and diagnostics");
+    const path = `${faker.string.alphanumeric(10)}.ts`;
+    const text = faker.lorem.words(4);
+    const message = faker.lorem.sentence(3);
     const req = fixture("abc");
     req.context.related.push({
       root: 1,
-      path: "other.ts",
-      text: "related",
+      path,
+      text,
       start: 4,
     });
-    req.context.diagnostics.push({ message: "problem", start: 1, end: 2, severity: 2 });
+    req.context.diagnostics.push({ message, start: 1, end: 2, severity: 2 });
     const service = provider({ kind: "no_edit" });
     await generateNextEdit(req, service);
     expect(promptData(inputAt(service))).toMatchObject({
-      related: [{ root: 1, path: "other.ts", text: "related", start: 4 }],
-      diagnostics: [{ message: "problem", start: 1, end: 2, severity: 2 }],
+      related: [{ root: 1, path, text, start: 4 }],
+      diagnostics: [{ message, start: 1, end: 2, severity: 2 }],
     });
   });
 });

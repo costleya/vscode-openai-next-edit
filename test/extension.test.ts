@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { createTestFaker } from "./fixtures/faker";
 import type * as VSCode from "vscode";
 
 const vscodeMock = vi.hoisted(() => ({}));
@@ -31,6 +32,11 @@ import type { SessionObservation } from "../src/shared/contracts";
 import * as edits from "../src/edits";
 import * as previewModule from "../src/presentation/edits";
 import * as providerModule from "../src/provider";
+
+function fixtureAscii(length: number, fixture: string): string {
+  const block = createTestFaker(fixture).string.alphanumeric(1024);
+  return block.repeat(Math.ceil(length / block.length)).slice(0, length);
+}
 
 function event<T>() {
   const listeners = new Set<(value: T) => unknown>();
@@ -1590,7 +1596,7 @@ describe("extension editor boundary", () => {
     const request = vi.fn().mockResolvedValue(undefined);
     const session = createExtensionSession(h.api, h.context, { request });
     try {
-      const inserted = "x".repeat(1001);
+      const inserted = fixtureAscii(1001, "extension-bulk-change");
       h.document.text += inserted;
       h.document.version++;
       h.changes.fire({
@@ -5830,7 +5836,8 @@ describe("extension editor boundary", () => {
       const h = setup();
       if (state === "unfocused") h.api.window.state = { focused: false, active: false };
       if (state === "read-only") h.filesystem.writable = false;
-      if (state === "too large") h.document.text = "x".repeat(1_000_001);
+      if (state === "too large")
+        h.document.text = fixtureAscii(1_000_001, "extension-large-active-document");
       const request = vi.fn().mockResolvedValue(undefined);
       const events: any[] = [];
       const session = createExtensionSession(h.api, h.context, {
@@ -7370,7 +7377,7 @@ describe("extension editor boundary", () => {
       const f = recentFixture();
       f.docs.splice(f.docs.indexOf(f.openRelated), 1);
       if (condition === "missing") rmSync(f.related.fsPath);
-      else writeFileSync(f.related.fsPath, "z".repeat(1_000_001));
+      else writeFileSync(f.related.fsPath, fixtureAscii(1_000_001, "extension-large-closed-file"));
       f.state.set("openaiNextEdit.recentFiles", [
         f.related.toString(),
         "untitled:private",
@@ -7908,7 +7915,8 @@ describe("extension editor boundary", () => {
 
   it("reads a bounded unsaved related excerpt without splitting Unicode", async () => {
     const f = recentFixture();
-    f.openRelated.text = `${"x".repeat(7999)}😀tail`;
+    const excerpt = fixtureAscii(7999, "extension-unicode-related-excerpt");
+    f.openRelated.text = `${excerpt}😀tail`;
     const read = vi.spyOn(f.openRelated, "getText");
     vi.stubGlobal("fetch", f.fetch);
     const session = createExtensionSession(f.h.api, f.h.context);
@@ -7916,7 +7924,7 @@ describe("extension editor boundary", () => {
     try {
       await session.trigger("manual");
       expect(f.relatedFrom(0)).toContainEqual(
-        expect.objectContaining({ path: "b.ts", text: "x".repeat(7999) }),
+        expect.objectContaining({ path: "b.ts", text: excerpt }),
       );
       expect(read).toHaveBeenCalledOnce();
       expect(read).toHaveBeenCalledWith(
@@ -8428,9 +8436,10 @@ describe("extension editor boundary", () => {
   it("measures bounded five-file closed-context collection without a latency gate", async () => {
     const f = recentFixture();
     f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+    const fileText = fixtureAscii(1_000_000, "extension-five-file-read");
     const files = Array.from({ length: 5 }, (_, index) => {
       const file = join(f.directory, `measure${index}.ts`);
-      writeFileSync(file, "a".repeat(1_000_000));
+      writeFileSync(file, fileText);
       return file;
     });
     f.h.document.text = files.map((_, index) => `import "./measure${index}";`).join("\n");

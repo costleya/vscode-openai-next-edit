@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { createTestFaker } from "./fixtures/faker";
 import { collectContext, type OutboundContext } from "../src/context/index";
 import type { ModelProvider, ProviderOutcome } from "../src/provider/index";
 import { requestCompletion, requestCompletionResult } from "../src/completion/index";
 import { generateNextEdit } from "../src/edits/index";
+
+function cachePartitionText(length: number, fixture: string): string {
+  return createTestFaker(fixture).string.alphanumeric(length);
+}
 
 function context(
   prefix: string,
@@ -91,7 +96,7 @@ describe("requestCompletionResult", () => {
       selection: { start: cursor, end: cursor },
     };
     const shortText = "VALUE = 42\n";
-    const longExcerpt = "x".repeat(8000);
+    const longExcerpt = cachePartitionText(8000, "completion-related-excerpt");
     const open = {
       "omitted.py": "CONFIG_EXCLUSION",
       "ignored.py": "GIT_EXCLUSION",
@@ -211,7 +216,7 @@ describe("requestCompletionResult", () => {
   });
 
   it("retains the bounded cache partition for an explicit no-edit", async () => {
-    const prefix = "a".repeat(26000);
+    const prefix = cachePartitionText(26000, "completion-no-edit-partition");
     const mock = provider({ status: "completed", text: "<|no_completion|>" });
     expect(await requestCompletionResult(context(prefix, "suffix"), mock)).toEqual({
       status: "no_edit",
@@ -228,7 +233,7 @@ describe("requestCompletionResult", () => {
   });
 
   it("keeps related excerpts in the live portion of a partitioned completion", async () => {
-    const ctx = context("a".repeat(26000), "suffix");
+    const ctx = context(cachePartitionText(26000, "completion-related-partition"), "suffix");
     const outcome = { status: "completed", text: "<|no_completion|>" } as const;
     const withoutRelated = provider(outcome);
     const withRelated = provider(outcome);
@@ -266,7 +271,7 @@ describe("requestCompletion", () => {
   });
 
   it("partitions large contexts into stable and live JSON while preserving the bounded text", async () => {
-    const prefix = "a".repeat(26000);
+    const prefix = cachePartitionText(26000, "completion-partition-bounded-text");
     const suffix = "end();\n";
     const mock = provider({ status: "completed", text: "value" });
     await requestCompletion(context(prefix, suffix), mock);
@@ -286,7 +291,7 @@ describe("requestCompletion", () => {
   });
 
   it("keeps the stable partition across cursor moves and advancing clipped windows", async () => {
-    const document = "a".repeat(27000) + "tail";
+    const document = cachePartitionText(27000, "completion-moving-window") + "tail";
     const inputs = [];
     for (const cursor of [26000, 26100]) {
       const mock = provider({ status: "completed", text: "value" });
@@ -306,9 +311,9 @@ describe("requestCompletion", () => {
   });
 
   it("changes the stable partition when its text changes", async () => {
-    const prefix = "a".repeat(26000);
+    const prefix = cachePartitionText(26000, "completion-changed-stable-text");
     const inputs = [];
-    for (const value of [prefix, prefix.slice(0, 5000) + "b" + prefix.slice(5001)]) {
+    for (const value of [prefix, prefix.slice(0, 5000) + "!" + prefix.slice(5001)]) {
       const mock = provider({ status: "completed", text: "value" });
       await requestCompletion(context(value, "tail"), mock);
       inputs.push(partitionedInput(mock).stablePrefix);
@@ -317,7 +322,7 @@ describe("requestCompletion", () => {
   });
 
   it("aligns stable boundaries to absolute offsets when the active excerpt starts later", async () => {
-    const prefix = "a".repeat(26000);
+    const prefix = cachePartitionText(26000, "completion-offset-alignment");
     const mock = provider({ status: "completed", text: "value" });
     await requestCompletion(context(prefix, "tail", "python", 1000), mock);
     const input = partitionedInput(mock);
@@ -333,7 +338,7 @@ describe("requestCompletion", () => {
     ["😀", "\r\n"],
     ["\r\n", "😀"],
   ])("moves stable boundaries inward across %s and %s", async (first, second) => {
-    let prefix = "a".repeat(26000);
+    let prefix = cachePartitionText(26000, "completion-stable-boundaries");
     prefix = prefix.slice(0, 4095) + first + prefix.slice(4097);
     prefix = prefix.slice(0, 20479) + second + prefix.slice(20481);
     const mock = provider({ status: "completed", text: "value" });
@@ -495,11 +500,17 @@ describe("requestCompletion", () => {
     ).toBeUndefined();
   });
 
-  it.each(["a\u0000b", "\ud800", "x".repeat(32001)])("rejects malformed output", async (text) => {
-    expect(
-      await requestCompletion(context("const x = ", ";"), provider({ status: "completed", text })),
-    ).toBeUndefined();
-  });
+  it.each(["a\u0000b", "\ud800", cachePartitionText(32001, "completion-oversized-output")])(
+    "rejects malformed output",
+    async (text) => {
+      expect(
+        await requestCompletion(
+          context("const x = ", ";"),
+          provider({ status: "completed", text }),
+        ),
+      ).toBeUndefined();
+    },
+  );
 
   it.each([
     ["a\r\n", "\nwrong"],
@@ -511,8 +522,10 @@ describe("requestCompletion", () => {
   });
 
   it("bounds large contexts without cutting surrogate pairs or CRLF", async () => {
-    const prefix = "old" + "😀" + "a".repeat(23999);
-    const suffix = "b".repeat(7999) + "\r\n" + "later";
+    const prefixExcerpt = cachePartitionText(23999, "completion-unicode-prefix");
+    const suffixExcerpt = cachePartitionText(7999, "completion-crlf-suffix");
+    const prefix = "old" + "😀" + prefixExcerpt;
+    const suffix = suffixExcerpt + "\r\n" + "later";
     const mock = provider({ status: "completed", text: "value" });
     expect(await requestCompletion(context(prefix, suffix), mock)).toEqual({
       offset: prefix.length,
@@ -523,9 +536,9 @@ describe("requestCompletion", () => {
     const live = JSON.parse(input.liveSuffix);
     expect(stable.languageId).toBe("typescript");
     expect(live.prefixBeforeStable + stable.stablePrefix + live.prefixAfterStable).toBe(
-      "a".repeat(23999),
+      prefixExcerpt,
     );
-    expect(live.suffix).toBe("b".repeat(7999));
+    expect(live.suffix).toBe(suffixExcerpt);
   });
 
   it.each([-1, 100, 0.5, Number.NaN])(

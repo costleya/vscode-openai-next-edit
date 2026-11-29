@@ -6,6 +6,7 @@ import {
   createCredentialProvider,
   createVSCodeCredentialProvider,
 } from "../../src/credentials/index";
+import { createTestFaker } from "../fixtures/faker";
 
 function harness(globalValue: unknown = undefined, environmentValue: unknown = undefined) {
   let setting = globalValue;
@@ -37,10 +38,13 @@ function harness(globalValue: unknown = undefined, environmentValue: unknown = u
 }
 
 describe("credential provider", () => {
+  const faker = createTestFaker("credentials setting and environment precedence");
+  const settingKey = `setting-${faker.string.alphanumeric(24)}`;
+  const environmentKey = `environment-${faker.string.alphanumeric(24)}`;
   it.each([
-    ["explicit setting", "  setting-key  ", "environment-key", "setting-key"],
-    ["unset setting", undefined, "environment-key", "environment-key"],
-    ["blank setting", "  ", "environment-key", "environment-key"],
+    ["explicit setting", `  ${settingKey}  `, environmentKey, settingKey],
+    ["unset setting", undefined, environmentKey, environmentKey],
+    ["blank setting", "  ", environmentKey, environmentKey],
   ])("uses the %s", (_label, setting, environment, expected) => {
     const { provider } = harness(setting, environment);
     expect(provider.acquire()).toEqual({ apiKey: expected, revision: expect.any(String) });
@@ -61,11 +65,11 @@ describe("credential provider", () => {
   it.each([123, {}, "secret\nvalue", "secret value", "secret\u0000value"])(
     "rejects invalid explicit values without falling back or exposing them",
     (value) => {
-      const { provider } = harness(value, "environment-key");
+      const { provider } = harness(value, environmentKey);
       expect(provider.acquire()).toBeUndefined();
       expect(provider.getStatus().state).toBe("failed");
       expect(provider.getStatus().message).not.toContain(String(value));
-      expect(provider.getStatus().message).not.toContain("environment-key");
+      expect(provider.getStatus().message).not.toContain(environmentKey);
     },
   );
 
@@ -77,30 +81,33 @@ describe("credential provider", () => {
   });
 
   it("invalidates old work before publishing or acquiring a changed credential", () => {
-    const h = harness("old-key", "env-key");
+    const localFaker = createTestFaker("credentials invalidation and rotation");
+    const oldKey = `old-${localFaker.string.alphanumeric(24)}`;
+    const newKey = `new-${localFaker.string.alphanumeric(24)}`;
+    const h = harness(oldKey, environmentKey);
     const events: string[] = [];
     h.invalidate.mockImplementation(() => events.push("invalidate"));
     h.provider.onDidChange(() => events.push(`change:${h.provider.acquire()?.apiKey}`));
     const old = h.provider.acquire()!;
-    h.setSetting("new-key");
-    expect(events).toEqual(["invalidate", "change:new-key"]);
+    h.setSetting(newKey);
+    expect(events).toEqual(["invalidate", `change:${newKey}`]);
     const updated = h.provider.acquire()!;
-    expect(updated).toEqual({ apiKey: "new-key", revision: expect.any(String) });
+    expect(updated).toEqual({ apiKey: newKey, revision: expect.any(String) });
     expect(updated.revision).not.toBe(old.revision);
     h.setSetting("");
     const fallback = h.provider.acquire()!;
-    expect(fallback).toEqual({ apiKey: "env-key", revision: expect.any(String) });
+    expect(fallback).toEqual({ apiKey: environmentKey, revision: expect.any(String) });
     expect(fallback.revision).not.toBe(updated.revision);
     expect(h.invalidate).toHaveBeenCalledTimes(2);
   });
 
   it("invalidates even when a setting change retains the effective credential", () => {
-    const h = harness("", "env-key");
+    const h = harness("", environmentKey);
     const first = h.provider.acquire()!;
-    h.setSetting("env-key");
+    h.setSetting(environmentKey);
     expect(h.invalidate).toHaveBeenCalledOnce();
     const current = h.provider.acquire()!;
-    expect(current).toEqual({ apiKey: "env-key", revision: expect.any(String) });
+    expect(current).toEqual({ apiKey: environmentKey, revision: expect.any(String) });
     expect(current.revision).not.toBe(first.revision);
   });
 
@@ -281,7 +288,10 @@ describe("credential provider", () => {
   );
 
   it("deduplicates rejected credentials and ignores stale authentication failures", () => {
-    const h = harness("old-key");
+    const localFaker = createTestFaker("credentials stale authentication failure");
+    const oldKey = `old-${localFaker.string.alphanumeric(24)}`;
+    const newKey = `new-${localFaker.string.alphanumeric(24)}`;
+    const h = harness(oldKey);
     const listener = vi.fn();
     h.provider.onDidChange(listener);
     const old = h.provider.acquire()!;
@@ -289,8 +299,8 @@ describe("credential provider", () => {
     h.provider.reportAuthenticationFailure(old.revision);
     expect(h.provider.getStatus().state).toBe("failed");
     expect(listener).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(h.provider.getStatus())).not.toContain("old-key");
-    h.setSetting("new-key");
+    expect(JSON.stringify(h.provider.getStatus())).not.toContain(oldKey);
+    h.setSetting(newKey);
     const current = h.provider.acquire()!;
     h.provider.reportAuthenticationFailure(old.revision);
     expect(h.provider.getStatus().state).toBe("ready");

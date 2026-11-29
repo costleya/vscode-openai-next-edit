@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createModelProvider } from "../src/provider/index";
 import { partitionPrompt } from "../src/provider-cache";
+import { createTestFaker } from "./fixtures/faker";
 
 const completed = (text = "hello") => ({
   status: "completed",
@@ -26,12 +27,20 @@ const deferred = <T>() => {
 
 describe("model provider", () => {
   it("sends fixed Responses settings, rotates credentials, and returns repeated results and usage", async () => {
-    let key = "first-secret";
+    const faker = createTestFaker("provider repeated requests and credential rotation");
+    const firstKey = `first-${faker.string.alphanumeric(24)}`;
+    const secondKey = `second-${faker.string.alphanumeric(24)}`;
+    const firstInput = `${faker.lorem.sentence()} "${faker.word.noun()}"`;
+    const instructions = faker.lorem.sentence();
+    const secondInput = faker.lorem.paragraph();
+    const firstText = faker.lorem.sentence();
+    const secondText = faker.lorem.paragraph();
+    let key = firstKey;
     const fetch = vi
       .fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(
         response({
-          ...completed(),
+          ...completed(firstText),
           usage: {
             input_tokens: 12,
             output_tokens: 3,
@@ -40,28 +49,28 @@ describe("model provider", () => {
           },
         }),
       )
-      .mockResolvedValueOnce(response(completed("again")));
+      .mockResolvedValueOnce(response(completed(secondText)));
     const provider = createModelProvider({ getApiKey: () => key, fetch });
     expect(
-      await provider.request({ input: "prompt", instructions: "guide", maxOutputTokens: 20 }),
+      await provider.request({ input: firstInput, instructions, maxOutputTokens: 20 }),
     ).toMatchObject({
       status: "completed",
-      text: "hello",
+      text: firstText,
       usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15, cachedInputTokens: 4 },
     });
-    key = "second-secret";
-    expect(await provider.request({ input: "next" })).toMatchObject({
+    key = secondKey;
+    expect(await provider.request({ input: secondInput })).toMatchObject({
       status: "completed",
-      text: "again",
+      text: secondText,
     });
     const [url, init] = fetch.mock.calls[0]!;
     expect(String(url)).toBe("https://api.openai.com/v1/responses");
     expect(init?.method).toBe("POST");
-    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer first-secret");
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${firstKey}`);
     expect(JSON.parse(String(init?.body))).toMatchObject({
       model: "gpt-6-luna",
-      input: "prompt",
-      instructions: "guide",
+      input: firstInput,
+      instructions,
       max_output_tokens: 20,
       store: false,
       stream: false,
@@ -70,8 +79,9 @@ describe("model provider", () => {
       text: { verbosity: "low" },
     });
     expect(new Headers(fetch.mock.calls[1]![1]?.headers).get("authorization")).toBe(
-      "Bearer second-secret",
+      `Bearer ${secondKey}`,
     );
+    expect(JSON.parse(String(fetch.mock.calls[1]![1]?.body))).toMatchObject({ input: secondInput });
   });
 
   it("sends the model supplied at provider creation", async () => {

@@ -30,6 +30,7 @@
     "test:editor": "vp run build:fixture && node scripts/verify-editor.ts"
   },
   "devDependencies": {
+    "@faker-js/faker": "10.6.0",
     "@types/node": "24.19.2",
     "@types/vscode": "1.105.0",
     "@vitest/coverage-v8": "5.0.5",
