@@ -68,7 +68,12 @@ function apiError(httpStatus?: number): ProviderOutcome {
   return { status, ...(httpStatus === undefined ? {} : { httpStatus }) };
 }
 
-type Request = { input: string | PromptPartition; instructions?: string; maxOutputTokens?: number };
+type Request = {
+  input: string | PromptPartition;
+  instructions?: string;
+  maxOutputTokens?: number;
+  model?: string;
+};
 type Options = {
   getApiKey: () => string | undefined;
   model?: string;
@@ -84,7 +89,9 @@ export type ModelProvider = {
   ): Promise<ProviderOutcome>;
 };
 
-const defaultModel = "gpt-6-luna";
+export function modelForRoute(route: "continuation" | "next-edit"): string {
+  return route === "continuation" ? "gpt-6-luna" : "gpt-6.1-terra";
+}
 
 type Job = { run: () => void; cancel: () => void };
 
@@ -141,7 +148,6 @@ function parse(data: unknown): ProviderOutcome {
 }
 
 export function createModelProvider(options: Options): ModelProvider & { dispose(): void } {
-  const model = options.model ?? defaultModel;
   let active: Job | undefined;
   let queued: Job | undefined;
   let disposed = false;
@@ -226,7 +232,7 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
                   ]
                 : (partition?.liveSuffix ?? input.input);
               const payload = {
-                model,
+                model: options.model ?? input.model ?? modelForRoute("continuation"),
                 input: wireInput,
                 ...(cached ? { prompt_cache_options: { mode: "explicit" } } : {}),
                 instructions: input.instructions,

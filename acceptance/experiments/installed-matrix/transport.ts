@@ -1,5 +1,6 @@
 // A deny-by-default in-process transport for a disposable extension host.
 import fixtures from "./transport-fixtures.json";
+import { modelForRoute } from "../../../src/provider";
 
 function outputText(value: string | Record<string, unknown>): string {
   return typeof value === "string" ? value : JSON.stringify(value);
@@ -81,7 +82,7 @@ export function install(
       routeContract: requestRoute,
       containsExcludedRunbookMarker: input.includes("SYNTHETIC_EXCLUDED_MARKER_30_91E6"),
       methodPost: true,
-      modelExpected: body.model === "gpt-6-luna",
+      modelExpected: requestRoute !== "unknown" && body.model === modelForRoute(requestRoute),
       streamFalse: body.stream === false,
       storeFalse: body.store === false,
       reasoningNone: body.reasoning?.effort === "none",

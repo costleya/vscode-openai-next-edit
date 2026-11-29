@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { createModelProvider } from "../src/provider/index";
+import { createModelProvider, modelForRoute } from "../src/provider/index";
 import { partitionPrompt } from "../src/provider-cache";
 import { createTestFaker } from "./fixtures/faker";
 
@@ -68,7 +68,7 @@ describe("model provider", () => {
     expect(init?.method).toBe("POST");
     expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${firstKey}`);
     expect(JSON.parse(String(init?.body))).toMatchObject({
-      model: "gpt-6-luna",
+      model: modelForRoute("continuation"),
       input: firstInput,
       instructions,
       max_output_tokens: 20,
@@ -88,7 +88,7 @@ describe("model provider", () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(response(completed()));
     const provider = createModelProvider({ getApiKey: () => "key", model: "test-model", fetch });
 
-    await provider.request({ input: "prompt" });
+    await provider.request({ input: "prompt", model: "route-model" });
 
     expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body))).toMatchObject({
       model: "test-model",
@@ -497,7 +497,7 @@ describe("model provider", () => {
     const first = JSON.parse(String(fetch.mock.calls[0]![1]?.body));
     const second = JSON.parse(String(fetch.mock.calls[1]![1]?.body));
     expect(first).toEqual({
-      model: "gpt-6-luna",
+      model: modelForRoute("continuation"),
       input: [
         {
           role: "user",
@@ -539,7 +539,7 @@ describe("model provider", () => {
     const plain = JSON.parse(String(fetch.mock.calls[1]![1]?.body));
     expect(partitioned).toEqual(plain);
     expect(partitioned).toEqual({
-      model: "gpt-6-luna",
+      model: modelForRoute("continuation"),
       input: "live",
       reasoning: { effort: "none" },
       service_tier: "fast",

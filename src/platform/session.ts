@@ -45,7 +45,7 @@ import {
 } from "../lifecycle";
 import { registerInlinePresentation } from "../presentation/inline";
 import { createVSCodeEditPreview } from "../presentation/edits";
-import { createModelProvider, type ProviderOutcome } from "../provider";
+import { createModelProvider, modelForRoute, type ProviderOutcome } from "../provider";
 import { reuseCompletion, type CompletedInsertion } from "../reuse";
 import { chooseIntent } from "../routing";
 import type {
@@ -770,8 +770,8 @@ export function createSession(
     };
     add(
       JSON.stringify([
-        "gpt-6-luna",
-        "priority",
+        modelForRoute(request.route),
+        "fast",
         "none",
         s.configurationRevision,
         s.credentialRevision,

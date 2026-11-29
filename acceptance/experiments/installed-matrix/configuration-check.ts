@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import editorScenarios from "./editor-scenarios.json";
 import transportFixtures from "./transport-fixtures.json";
+import { modelForRoute } from "../../../src/provider";
 
 type Disposable = { dispose(): void };
 type Position = { line: number; character: number };
@@ -641,7 +642,7 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
         method: "POST",
         headers: { Authorization: "Bearer fixture-only-no-network" },
         body: JSON.stringify({
-          model: "gpt-6-luna",
+          model: modelForRoute(route),
           instructions:
             route === "continuation"
               ? "<|no_completion|>"

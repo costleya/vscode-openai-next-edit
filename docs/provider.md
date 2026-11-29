@@ -1,9 +1,11 @@
 # Model provider
 
 The provider sends a single foreground request to the OpenAI Responses API.
-`createModelProvider` defaults to `gpt-6-luna`. Pass `model` when creating the
-provider to select another model that supports reasoning effort `none` and Fast
-mode (`service_tier: "fast"`).
+`createModelProvider` defaults to `gpt-6-luna`. The extension uses that model for
+cursor completion and `gpt-6.1-terra` for next edits, including anticipated
+requests. Both use Fast mode (`service_tier: "fast"`). A request can select a
+model; a `model` passed when creating the provider overrides request selection.
+Selected models must support reasoning effort `none` and Fast mode.
 The request disables streaming and response storage. The provider reads
 the complete response before returning any text.
 

@@ -1223,6 +1223,10 @@ describe("extension editor boundary", () => {
         const [url, init] = fetch.mock.calls[0];
         expect(String(url)).toBe("https://api.openai.com/v1/responses");
         expect(new Headers(init.headers).get("authorization")).toBe("Bearer test-key");
+        expect(JSON.parse(String(init.body))).toMatchObject({
+          model: providerModule.modelForRoute(route),
+          service_tier: "fast",
+        });
         if (route === "continuation")
           expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
             "editor.action.inlineSuggest.trigger",
@@ -3057,6 +3061,14 @@ describe("extension editor boundary", () => {
       await h.commands.get("openaiNextEdit.acceptSuggestion")!();
       await speculative;
       await new Promise<void>((done) => setImmediate(done));
+      expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toMatchObject({
+        model: providerModule.modelForRoute("next-edit"),
+        service_tier: "fast",
+      });
+      expect(JSON.parse(String(fetch.mock.calls[1][1].body))).toMatchObject({
+        model: providerModule.modelForRoute("continuation"),
+        service_tier: "fast",
+      });
       expect(JSON.parse(String(fetch.mock.calls[1][1].body)).instructions).toContain(
         "Complete code at the cursor",
       );
@@ -5939,6 +5951,10 @@ describe("extension editor boundary", () => {
           spec.some((event) => event.stage === "invalidation" && event.reason === "cancelled"),
         ).toBe(false);
         expect(fetch).toHaveBeenCalledTimes(2);
+        expect(JSON.parse(String(fetch.mock.calls[1][1].body))).toMatchObject({
+          model: providerModule.modelForRoute("next-edit"),
+          service_tier: "fast",
+        });
       } finally {
         session.dispose();
         vi.unstubAllGlobals();

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { createModelProvider } from "../src/provider/index";
 import { createResponsesSocket } from "../src/provider/websocket";
 import { partitionPrompt } from "../src/provider-cache";
+import { requestCompletionResult } from "../src/completion";
+import { generateNextEdit } from "../src/edits";
 
 const completed = (text: string) => ({
   status: "completed",
@@ -71,6 +73,40 @@ afterEach(() => {
 });
 
 describe("Responses WebSocket transport", () => {
+  it("sends the direct completion and next-edit route models over the production transport", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const text = "const x = ;";
+    const cursor = "const x = ".length;
+    const selection = { start: cursor, end: cursor };
+    const context = {
+      active: { root: 0, path: "test.ts", text, start: 0 },
+      cursor,
+      selection,
+      diagnostics: [],
+      related: [],
+    };
+    const snapshot = { uri: "file:///test.ts", text, version: 1, cursor, selection };
+    try {
+      const completion = requestCompletionResult(
+        { ...context, languageId: "typescript" },
+        provider,
+      );
+      const socket = FakeSocket.instances[0]!;
+      await socket.untilSent(1);
+      expect(socket.sent[0]).toMatchObject({ model: "gpt-6-luna", service_tier: "fast" });
+      socket.message({ type: "response.completed", response: completed("<|no_completion|>") });
+      await completion;
+      const edit = generateNextEdit({ snapshot, context, history: [] }, provider);
+      await socket.untilSent(2);
+      expect(socket.sent[1]).toMatchObject({ model: "gpt-6.1-terra", service_tier: "fast" });
+      socket.message({ type: "response.completed", response: completed('{"kind":"no_edit"}') });
+      await edit;
+    } finally {
+      provider.dispose();
+    }
+  });
+
   it("waits for the terminal response rather than returning text deltas", async () => {
     vi.stubGlobal("WebSocket", FakeSocket);
     const provider = createModelProvider({ getApiKey: () => "key" });

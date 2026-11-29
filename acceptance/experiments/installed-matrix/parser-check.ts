@@ -85,6 +85,7 @@ import { generateNextEdit } from "../../../src/edits/index";
     assert.equal(completionRequests.length, 1);
     assert.equal(completionRequests[0].variant, noSuggestionVariant);
     assert.equal(completionRequests[0].routeContract, "continuation");
+    assert.equal(completionRequests[0].modelExpected, true);
     assert.equal(transportFixtures.noSuggestionContinuation, "<|no_completion|>");
 
     transport.select(noSuggestionVariant, { matchRoute: true });
@@ -110,6 +111,7 @@ import { generateNextEdit } from "../../../src/edits/index";
     assert.equal(nextEditRequests.length, 1);
     assert.equal(nextEditRequests[0].variant, noSuggestionVariant);
     assert.equal(nextEditRequests[0].routeContract, "next-edit");
+    assert.equal(nextEditRequests[0].modelExpected, true);
     process.stdout.write("noSuggestion: no_edit on continuation and next-edit routes\n");
 
     transport.select("multilinePython");
