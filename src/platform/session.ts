@@ -141,6 +141,7 @@ export function createSession(
   let publicationScope: DiagnosticScope | undefined;
   const attemptScopes = new WeakMap<ForegroundSnapshot, DiagnosticScope>();
   const continuationAttempts = new WeakSet<ForegroundSnapshot>();
+  const remainderAttempts = new WeakSet<ForegroundSnapshot>();
   let previewContinuation = false;
   let remainderContinuation = false;
   let publicationContinuation = false;
@@ -1035,6 +1036,21 @@ export function createSession(
     }
   >({
     snapshot,
+    typing: {
+      allows: (intent) => !dependencies.request && intent.route === "continuation",
+      retry: () => scheduleAutomatic(0),
+      expired: () => {
+        documentSelectionPending = navigationExpected;
+        navigationExpected = undefined;
+      },
+      current: (original) => freshClosed(attemptStamps.get(original)),
+      transfer: (original, next) => {
+        attemptScopes.set(next, attemptScopes.get(original)!);
+        attemptStamps.set(next, attemptStamps.get(original)!);
+        continuationAttempts.add(next);
+        remainderAttempts.add(next);
+      },
+    },
     get contextExitDelay() {
       if (!config().get("retriggerOnContextExit", false)) return "off";
       return config().get<number>("contextExitDelayMs", 1500);
@@ -1182,7 +1198,7 @@ export function createSession(
       previewScope = presentedScope;
       previewStamps = attemptStamps.get(s) ?? publicationStamps;
       previewContinuation = continuationAttempts.has(s) || publicationContinuation;
-      remainderContinuation = publicationRemainder;
+      remainderContinuation = remainderAttempts.has(s) || publicationRemainder;
       invalidatedScopes.delete(presentedScope);
       presentationGeneration++;
       const editor = v.window.activeTextEditor;
@@ -1553,6 +1569,7 @@ export function createSession(
         const projection = before && projectDiagnostics(before);
         if (projection === diagnosticProjection) return;
         diagnosticProjection = projection;
+        if (before && coordinator.continuationCurrent(before)) return;
         const candidate = current;
         if (
           remainderContinuation &&
@@ -1609,8 +1626,9 @@ export function createSession(
         event.reason === undefined &&
         previous?.version === d.version &&
         previous.text === text
-      )
+      ) {
         return;
+      }
       observedDocuments.set(d, { version: d.version, text });
       if (nativeEvidence) acceptance.invalidate();
       const candidate = nativeCandidate;
@@ -1714,6 +1732,40 @@ export function createSession(
         event.reason === v.TextDocumentChangeReason.Redo
           ? undefined
           : current;
+      const change = event.contentChanges.length === 1 ? event.contentChanges[0] : undefined;
+      const liveAfterChange = coordinator.canRetainTyping() ? snapshot() : undefined;
+      if (
+        !old &&
+        event.reason === undefined &&
+        v.window.activeTextEditor?.document === d &&
+        change &&
+        liveAfterChange &&
+        coordinator.typing(
+          {
+            ...liveAfterChange,
+            cursor: change.rangeOffset + change.text.length,
+            selection: {
+              start: change.rangeOffset + change.text.length,
+              end: change.rangeOffset + change.text.length,
+            },
+          },
+          [
+            {
+              start: change.rangeOffset,
+              end: change.rangeOffset + change.rangeLength,
+              text: change.text,
+            },
+          ],
+          liveAfterChange,
+        )
+      ) {
+        navigationExpected = {
+          editor: liveAfterChange.editor,
+          version: liveAfterChange.version,
+          cursor: change.rangeOffset + change.text.length,
+        };
+        return;
+      }
       pendingReuse = undefined;
       acceptance.invalidate();
       if (v.window.activeTextEditor?.document !== d) return;
@@ -1779,6 +1831,10 @@ export function createSession(
       if (event.textEditor !== v.window.activeTextEditor) return;
       if (!(applying && appliedVersion !== undefined)) {
         const live = snapshot();
+        if (coordinator.typingSelection()) {
+          navigationExpected = undefined;
+          return;
+        }
         const evidence = nativeEvidence;
         if (evidence) {
           const expectedCursor =

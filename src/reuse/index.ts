@@ -36,13 +36,11 @@ function splitsPair(text: string, offset: number): boolean {
   );
 }
 
-export function reuseCompletion(
-  candidate: CompletedInsertion,
+export function insertedAtCursor(
+  previous: ForegroundSnapshot,
   next: ForegroundSnapshot,
   changes: readonly ForegroundEdit[],
-): { kind: "remainder"; candidate: CompletedInsertion } | { kind: "consumed" } | undefined {
-  const previous = candidate.snapshot;
-  const edit = candidate.edit;
+): string | undefined {
   if (
     !eligible(previous) ||
     !eligible(next) ||
@@ -52,9 +50,6 @@ export function reuseCompletion(
     previous.configurationRevision !== next.configurationRevision ||
     previous.credentialRevision !== next.credentialRevision ||
     next.version !== previous.version + 1 ||
-    edit.start !== previous.cursor ||
-    edit.end !== previous.cursor ||
-    typeof edit.text !== "string" ||
     changes.length !== 1
   )
     return undefined;
@@ -65,8 +60,7 @@ export function reuseCompletion(
     change.start !== previous.cursor ||
     change.end !== previous.cursor ||
     typeof change.text !== "string" ||
-    change.text.length === 0 ||
-    !edit.text.startsWith(change.text)
+    change.text.length === 0
   )
     return undefined;
 
@@ -78,17 +72,44 @@ export function reuseCompletion(
     !next.text.startsWith(change.text, previous.cursor) ||
     !next.text.endsWith(previous.text.slice(previous.cursor)) ||
     splitsPair(previous.text, previous.cursor) ||
-    splitsPair(edit.text, change.text.length) ||
     splitsPair(next.text, cursor)
   )
     return undefined;
 
-  if (change.text.length === edit.text.length) return { kind: "consumed" };
+  return change.text;
+}
+
+export function completionAfterTyping(
+  edit: ForegroundEdit,
+  previous: ForegroundSnapshot,
+  next: ForegroundSnapshot,
+  text: string,
+): { kind: "remainder"; candidate: CompletedInsertion } | { kind: "consumed" } | undefined {
+  if (
+    edit.start !== previous.cursor ||
+    edit.end !== previous.cursor ||
+    typeof edit.text !== "string" ||
+    !edit.text.startsWith(text) ||
+    splitsPair(edit.text, text.length)
+  )
+    return undefined;
+  if (text.length === edit.text.length) return { kind: "consumed" };
   return {
     kind: "remainder",
     candidate: {
       snapshot: next,
-      edit: { ...edit, start: cursor, end: cursor, text: edit.text.slice(change.text.length) },
+      edit: { ...edit, start: next.cursor, end: next.cursor, text: edit.text.slice(text.length) },
     },
   };
+}
+
+export function reuseCompletion(
+  candidate: CompletedInsertion,
+  next: ForegroundSnapshot,
+  changes: readonly ForegroundEdit[],
+): { kind: "remainder"; candidate: CompletedInsertion } | { kind: "consumed" } | undefined {
+  const text = insertedAtCursor(candidate.snapshot, next, changes);
+  return text === undefined
+    ? undefined
+    : completionAfterTyping(candidate.edit, candidate.snapshot, next, text);
 }

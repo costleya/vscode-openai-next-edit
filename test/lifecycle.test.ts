@@ -102,6 +102,116 @@ describe("foreground eligibility guard", () => {
 });
 
 describe("foreground coordinator", () => {
+  it("waits for the latest typing batch before presenting a retained continuation", async () => {
+    const h = setup();
+    const pending = deferred<typeof edit>();
+    const started = deferred<void>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    vi.mocked(h.host.request).mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    await started.promise;
+    const first = {
+      ...h.get(),
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(first, [{ start: 5, end: 5, text: "X" }], h.get())).toBe(true);
+    pending.resolve({ start: 5, end: 5, text: "XYZ" });
+    await Promise.resolve();
+    const second = {
+      ...first,
+      version: 3,
+      text: "helloXY world",
+      cursor: 7,
+      selection: { start: 7, end: 7 },
+    };
+    expect(h.coordinator.typing(second, [{ start: 6, end: 6, text: "Y" }], first)).toBe(true);
+    h.set(second);
+    expect(h.coordinator.typingSelection()).toBe(true);
+    await work;
+    expect(h.host.present).toHaveBeenCalledWith(
+      { start: 7, end: 7, text: "Z" },
+      expect.objectContaining({ version: 3 }),
+    );
+  });
+
+  it("rejects typing without an active continuation or with a non-insertion change", async () => {
+    const h = setup();
+    const next = {
+      ...h.get(),
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(false);
+    const pending = deferred<typeof edit>();
+    const started = deferred<void>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    vi.mocked(h.host.request).mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    await started.promise;
+    expect(h.coordinator.typing(next, [{ start: 4, end: 5, text: "X" }], next)).toBe(false);
+    h.coordinator.invalidate();
+    pending.resolve(edit);
+    await work;
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it.each(["snapshot", "context"] as const)(
+    "does not present a retained continuation when its %s becomes stale",
+    async (stale) => {
+      const h = setup();
+      const pending = deferred<typeof edit>();
+      const started = deferred<void>();
+      h.host.typing = {
+        allows: () => true,
+        current: () => stale !== "context",
+        retry: vi.fn(),
+        transfer: vi.fn(),
+        expired: vi.fn(),
+      };
+      vi.mocked(h.host.request).mockImplementation(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      const work = h.coordinator.trigger("manual");
+      await started.promise;
+      const next = {
+        ...h.get(),
+        version: 2,
+        text: "helloX world",
+        cursor: 6,
+        selection: { start: 6, end: 6 },
+      };
+      expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(true);
+      h.set(stale === "snapshot" ? { ...next, cursor: 0, selection: { start: 0, end: 0 } } : next);
+      pending.resolve({ start: 5, end: 5, text: "XYZ" });
+      await work;
+      expect(h.host.present).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["automatic", "manual"] as const)(
     "suppresses %s work when ineligible and recovers",
     async (kind) => {

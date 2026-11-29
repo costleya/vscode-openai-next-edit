@@ -1,4 +1,5 @@
 import type { TextRange } from "../context/index";
+import { completionAfterTyping, insertedAtCursor } from "../reuse";
 
 /** All offsets are UTF-16 offsets into text. Revision identities must change whenever
  * the corresponding configuration or credential changes, including removal. */
@@ -49,6 +50,13 @@ export interface ForegroundHost<Context, History, Intent> {
     snapshot: ForegroundSnapshot,
     signal: AbortSignal,
   ): Promise<ForegroundEdit | undefined>;
+  typing?: {
+    allows(intent: Intent): boolean;
+    current(original: ForegroundSnapshot): boolean;
+    retry(): void;
+    expired(): void;
+    transfer(original: ForegroundSnapshot, next: ForegroundSnapshot): void;
+  };
   /** apply must synchronously enqueue a version-bound operation that rejects a changed document. */
   present(edit: ForegroundEdit, snapshot: ForegroundSnapshot): void;
   clear(): void;
@@ -160,7 +168,18 @@ export function createForegroundCoordinator<Context, History, Intent>(
   let disposed = false;
   let generation = 0;
   let active:
-    | { snapshot: ForegroundSnapshot; controller: AbortController; promise: Promise<void> }
+    | {
+        snapshot: ForegroundSnapshot;
+        controller: AbortController;
+        promise: Promise<void>;
+        typing?: {
+          snapshot: ForegroundSnapshot;
+          observed: ForegroundSnapshot;
+          text: string;
+          ready: Promise<void>;
+          resolve: () => void;
+        };
+      }
     | undefined;
   let preview: { snapshot: ForegroundSnapshot; edit: ForegroundEdit } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -179,6 +198,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
     active = undefined;
     preview = undefined;
     try {
+      previous?.typing?.resolve();
       if (oldPreview) host.clear();
     } finally {
       previous?.controller.abort();
@@ -226,7 +246,65 @@ export function createForegroundCoordinator<Context, History, Intent>(
         if (!current(snapshot, controller)) return;
         const intent = await host.intent(context, history, snapshot, kind, controller.signal);
         if (!current(snapshot, controller) || intent === undefined) return;
+        if (host.typing?.allows(intent) && active?.controller === controller) {
+          active.typing = {
+            snapshot,
+            observed: snapshot,
+            text: "",
+            ready: Promise.resolve(),
+            resolve: () => {},
+          };
+        }
         const result = await host.request(intent, snapshot, controller.signal);
+        const typing = active?.controller === controller ? active.typing : undefined;
+        if (typing?.text) {
+          let ready: Promise<void>;
+          do {
+            if (isSameEligibleSnapshot(typing.snapshot, host.snapshot())) break;
+            ready = typing.ready;
+            let timeout: ReturnType<typeof setTimeout> | undefined;
+            const settled = await Promise.race([
+              ready.then(() => true),
+              new Promise<false>((resolve) => {
+                timeout = setTimeout(() => resolve(false), 1500);
+              }),
+            ]);
+            clearTimeout(timeout);
+            if (!settled) {
+              if (isSameEligibleSnapshot(typing.snapshot, host.snapshot())) break;
+              host.typing!.expired();
+              return;
+            }
+          } while (ready !== typing.ready && !controller.signal.aborted);
+        }
+        if (typing?.text && active?.controller === controller && !controller.signal.aborted) {
+          if (!isSameEligibleSnapshot(typing.snapshot, host.snapshot())) return;
+          if (!host.typing?.current(snapshot)) return;
+          if (!result) {
+            host.typing.retry();
+            return;
+          }
+          const edit = normalizeEdit(result, snapshot);
+          const reused =
+            edit && completionAfterTyping(edit, snapshot, typing.snapshot, typing.text);
+          if (!reused) {
+            host.typing.retry();
+            return;
+          }
+          if (reused.kind === "remainder") {
+            // The remainder produces the same final document and keeps the validated
+            // absolute post-apply cursor from the original edit.
+            host.typing.transfer(snapshot, typing.snapshot);
+            present(
+              typing.snapshot,
+              reused.candidate.edit,
+              () =>
+                isSameEligibleSnapshot(typing.snapshot, host.snapshot()) &&
+                active?.controller === controller,
+            );
+          }
+          return;
+        }
         if (!current(snapshot, controller) || !result) return;
         const edit = normalizeEdit(result, snapshot);
         if (!edit) return;
@@ -239,6 +317,44 @@ export function createForegroundCoordinator<Context, History, Intent>(
     });
     active = { snapshot, controller, promise };
     return promise;
+  }
+  /** Advance an in-flight continuation only for a verified insertion at its current cursor. */
+  function typing(
+    next: ForegroundSnapshot,
+    changes: readonly ForegroundEdit[],
+    live: ForegroundSnapshot,
+  ): boolean {
+    const state = active?.typing;
+    if (!state) return false;
+    const text = insertedAtCursor(state.snapshot, next, changes);
+    if (text === undefined) return false;
+    state.resolve();
+    state.snapshot = capture(next)!;
+    state.observed = capture(live)!;
+    state.text += text;
+    state.ready = new Promise<void>((resolve) => {
+      state.resolve = resolve;
+    });
+    if (isSameEligibleSnapshot(state.snapshot, live)) state.resolve();
+    return true;
+  }
+  function typingSelection(): boolean {
+    const state = active?.typing;
+    if (!state?.text || !isSameEligibleSnapshot(state.snapshot, host.snapshot())) return false;
+    state.resolve();
+    return true;
+  }
+  function continuationCurrent(live: ForegroundSnapshot): boolean {
+    const request = active;
+    const state = request?.typing;
+    return (
+      !!state &&
+      eligible(live) &&
+      (isSameForegroundSnapshot(state.snapshot, live) ||
+        isSameForegroundSnapshot(state.observed, live)) &&
+      !!request &&
+      !!host.typing?.current(request.snapshot)
+    );
   }
   function present(
     snapshot: ForegroundSnapshot,
@@ -295,6 +411,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
     } catch {
       cleared = false;
     } finally {
+      previous?.typing?.resolve();
       previous?.controller.abort();
     }
     if (
@@ -409,5 +526,17 @@ export function createForegroundCoordinator<Context, History, Intent>(
     disposed = true;
     invalidate();
   }
-  return { trigger, publish, invalidate, accept, navigate, contextExited, dispose };
+  return {
+    trigger,
+    publish,
+    invalidate,
+    accept,
+    navigate,
+    contextExited,
+    dispose,
+    typing,
+    typingSelection,
+    canRetainTyping: () => !!active?.typing,
+    continuationCurrent,
+  };
 }
