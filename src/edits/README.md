@@ -31,6 +31,13 @@ split a surrogate pair or CRLF. A document without line endings uses LF.
 The resulting edit has absolute UTF-16 `start` and `end` offsets, the exact
 `expectedText` at that range, the replacement `text`, and the snapshot's
 `uri` and `version`. Preview and apply that replacement as a single operation.
+
+The VS Code host can set `postApplyCursor` when its native Add Missing Imports
+action produces the same document text as the proposed edit. The host uses the
+action only for comparison and calculates the typing position in the resulting
+text after normalizing line endings. Suggestions without an exact native match
+use the normal preview cursor.
+
 Before publishing the preview and again at acceptance, the extension host
 must check the active URI and version, check the expected text at the range,
 and use the editor's version-aware application mechanism. The host owns

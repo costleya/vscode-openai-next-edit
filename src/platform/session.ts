@@ -55,6 +55,7 @@ import type {
   SessionObservation,
   SuggestionResult,
 } from "../shared/contracts";
+import { missingImportCursor } from "./missing-import";
 
 function providerReason(status: Exclude<ProviderOutcome["status"], "completed">): DiagnosticReason {
   switch (status) {
@@ -562,6 +563,24 @@ export function createSession(
       recentBulkEdit: Date.now() < bulkUntil,
     });
   }
+  async function recognizeMissingImport(
+    s: ForegroundSnapshot,
+    edit: ForegroundEdit,
+    signal: AbortSignal,
+  ): Promise<ForegroundEdit> {
+    const document = v.window.activeTextEditor?.document;
+    if (
+      edit.postApplyCursor !== undefined ||
+      !document ||
+      signal.aborted ||
+      !isSameForegroundSnapshot(s, snapshot())
+    )
+      return edit;
+    const cursor = await missingImportCursor(v, document, s, edit, signal);
+    if (cursor === undefined || signal.aborted || !isSameForegroundSnapshot(s, snapshot()))
+      return edit;
+    return { ...edit, postApplyCursor: cursor };
+  }
   for (const document of v.workspace.textDocuments) {
     if (!isDiagnosticDocument(document.uri.scheme) && allowed(document.uri)) {
       const text = document.getText();
@@ -868,7 +887,7 @@ export function createSession(
             providerFor(diagnostic),
             signal,
           );
-          if (result.status === "edit") edit = result.edit;
+          if (result.status === "edit") edit = await recognizeMissingImport(s, result.edit, signal);
           else if (result.status === "suppressed") reason = "suppressed";
           else if (result.status === "invalid") reason = "invalid-response";
           else if (result.status === "provider_failure")
@@ -1064,10 +1083,15 @@ export function createSession(
         });
       if (speculative && !usableSpeculation) return undefined;
       if (usableSpeculation) {
+        let edit: ForegroundEdit | undefined;
         if (freshClosed(contextStamps.get(intent.context))) {
           if (speculative.continuation) continuationAttempts.add(s);
-          return speculative.edit;
+          edit =
+            !speculative.continuation && !dependencies.request
+              ? await recognizeMissingImport(s, speculative.edit, signal)
+              : speculative.edit;
         }
+        if (edit && freshClosed(contextStamps.get(intent.context))) return edit;
         recordInvalidation(intent.diagnostic, "stale");
         return undefined;
       }
@@ -1119,7 +1143,7 @@ export function createSession(
             providerFor(intent.diagnostic),
             signal,
           );
-          if (result.status === "edit") edit = result.edit;
+          if (result.status === "edit") edit = await recognizeMissingImport(s, result.edit, signal);
           else if (result.status === "provider_failure") {
             reason = providerReason(result.providerStatus);
             failed = result.providerStatus !== "cancelled";
@@ -1861,10 +1885,24 @@ export function createSession(
           if (speculative && acceptance.allowsAutomatic(speculative.edit, live)) {
             const metadata = scopeMetadata.get(lookup)!;
             metadata.relatedRequestId = speculative.origin;
+            const edit =
+              !speculative.continuation && !dependencies.request
+                ? await recognizeMissingImport(live, speculative.edit, new AbortController().signal)
+                : speculative.edit;
+            if (
+              disposed ||
+              invalidationEpoch !== epoch ||
+              historyRevisions.get(records) !== historyRevision ||
+              !isSameForegroundSnapshot(live, snapshot()) ||
+              !freshClosed(contextStamps.get(outbound))
+            ) {
+              recordInvalidation(lookup, "stale");
+              return;
+            }
             if (
               publishCandidate(
                 live,
-                speculative.edit,
+                edit,
                 lookup,
                 contextStamps.get(outbound),
                 speculative.continuation,

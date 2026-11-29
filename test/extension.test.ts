@@ -1288,6 +1288,137 @@ describe("extension editor boundary", () => {
     }
   });
 
+  it.each([false, true])(
+    "handles directly reused model-generated missing import with stale=%s",
+    async (stale) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      const anchor = "// dependencies";
+      const callSite = "const value = formatLabel(label);";
+      h.document.text = `${anchor}\n// middle\n${callSite}`;
+      const initial = { line: 1, character: "// middle".length };
+      const initialOffset = `${anchor}\n// middle`.length;
+      const target = { line: 2, character: 0 };
+      const origin = { line: 0, character: 0 };
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const added = 'import { formatLabel } from "./labels";\n';
+      let releaseAction!: (value: unknown) => void;
+      let actionStarted!: () => void;
+      const nativeStarted = new Promise<void>((resolve) => {
+        actionStarted = resolve;
+      });
+      let nativeActions: unknown;
+      vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
+        if (command === "vscode.executeCodeActionProvider") {
+          nativeActions = [
+            {
+              kind: { value: "source.addMissingImports.ts" },
+              edit: {
+                entries: () => [
+                  [h.document.uri, [{ range: { start: origin, end: origin }, newText: added }]],
+                ],
+              },
+            },
+          ];
+          if (stale) {
+            actionStarted();
+            return new Promise((resolve) => {
+              releaseAction = resolve;
+            });
+          }
+          return Promise.resolve(nativeActions);
+        }
+        return Promise.resolve(h.commands.get(command)?.(...args));
+      });
+      let started!: () => void;
+      const providerStarted = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          started();
+          return Response.json({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({
+                      kind: "edit",
+                      anchor,
+                      occurrence: 0,
+                      replacement: added + anchor,
+                    }),
+                  },
+                ],
+              },
+            ],
+          });
+        }),
+      );
+      const events: SessionObservation[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        expect(
+          session.publish(session.snapshot()!, {
+            start: initialOffset,
+            end: initialOffset,
+            text: "!",
+          }),
+        ).toBe(true);
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        await providerStarted;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        h.editor.selection = { active: target, start: target, end: target };
+        const lookup = Promise.all(h.selection.fire({ textEditor: h.editor }));
+        if (stale) {
+          await nativeStarted;
+          const moved = { line: 2, character: 1 };
+          h.editor.selection = { active: moved, start: moved, end: moved };
+          h.selection.fire({ textEditor: h.editor });
+          releaseAction(nativeActions);
+          await lookup;
+          expect(h.commands.get("openaiNextEdit.navigateSuggestion")!()).toBe(false);
+          expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+          expect(h.document.text).toBe(`${anchor}\n// middle!\n${callSite}`);
+          return;
+        }
+        await lookup;
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            scopeKind: "automatic",
+            stage: "anticipation",
+            reason: "reused",
+          }),
+        );
+        expect(h.commands.get("openaiNextEdit.navigateSuggestion")!()).toBe(true);
+        expect(h.document.text).toBe(`${anchor}\n// middle!\n${callSite}`);
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        expect(h.document.text).toBe(`${added}${anchor}\n// middle!\n${callSite}`);
+        expect(h.editor.selection.active).toEqual({ line: 3, character: 0 });
+        expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+          "vscode.executeCodeActionProvider",
+          h.document.uri,
+          expect.objectContaining({ start: target, end: target }),
+          "source.addMissingImports.ts",
+          10,
+        );
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("reuses a completed speculative edit when the cursor reaches its target", async () => {
     const h = setup();
     h.settings.anticipation = true;
@@ -1456,6 +1587,183 @@ describe("extension editor boundary", () => {
     expect(h.document.text).toBe("A😀bc");
     session.dispose();
   });
+
+  it.each([
+    ["\n", false, "match"],
+    ["\r\n", false, "match"],
+    ["\r\n", true, "match"],
+    ["\n", false, "none"],
+    ["\n", false, "mismatch"],
+    ["\n", false, "otherUri"],
+    ["\n", false, "disabled"],
+    ["\n", false, "staleProvider"],
+    ["\n", false, "timeout"],
+  ])(
+    "navigates a model-generated missing import with eol=%j stale=%s nativeMatch=%s",
+    async (eol, stale, nativeMatch) => {
+      const h = setup();
+      const anchor = "// Dependencies";
+      const callSite = 'const label = "🌱"; formatLabel(label);';
+      const source = `${anchor}${eol}${eol}${callSite}`;
+      const importLine = 'import { formatLabel } from "./labels";';
+      const caret = { line: 2, character: callSite.indexOf("(label)") };
+      const target = { line: 0, character: 0 };
+      h.document.text = source;
+      Object.assign(h.document, {
+        eol: eol === "\r\n" ? h.api.EndOfLine.CRLF : h.api.EndOfLine.LF,
+      });
+      h.editor.selection = { active: caret, start: caret, end: caret };
+      let releaseAction!: (value: unknown) => void;
+      let actionRequested!: () => void;
+      let pendingActions: unknown;
+      const requested = new Promise<void>((resolve) => {
+        actionRequested = resolve;
+      });
+      vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
+        if (command === "vscode.executeCodeActionProvider") {
+          const actions =
+            nativeMatch !== "none"
+              ? [
+                  {
+                    kind: { value: "source.addMissingImports.ts" },
+                    ...(nativeMatch === "disabled" ? { disabled: { reason: "disabled" } } : {}),
+                    edit: {
+                      entries: () => [
+                        [
+                          nativeMatch === "otherUri"
+                            ? h.api.Uri.parse("file:///other.ts")
+                            : h.document.uri,
+                          [
+                            {
+                              range: { start: target, end: target },
+                              newText:
+                                nativeMatch === "mismatch"
+                                  ? `import { other } from "./labels";${eol}`
+                                  : `${importLine}${eol}`,
+                            },
+                          ],
+                        ],
+                      ],
+                    },
+                    command: { command: "native-import-command", title: "Add missing imports" },
+                  },
+                ]
+              : [];
+          if (nativeMatch === "staleProvider" || nativeMatch === "timeout") {
+            pendingActions = actions;
+            actionRequested();
+            return new Promise((resolve) => {
+              releaseAction = resolve;
+            });
+          }
+          return Promise.resolve(actions);
+        }
+        return Promise.resolve(h.commands.get(command)?.(...args));
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({
+                      kind: "edit",
+                      anchor,
+                      occurrence: 0,
+                      replacement: `${importLine}\n${anchor}`,
+                    }),
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+      );
+      const session = createExtensionSession(h.api, h.context);
+      const accept = h.commands.get("openaiNextEdit.acceptSuggestion")!;
+      try {
+        if (nativeMatch === "timeout") vi.useFakeTimers();
+        const request = h.commands.get("openaiNextEdit.requestSuggestion")!();
+        if (nativeMatch === "staleProvider") {
+          await requested;
+          h.document.text = `// changed${eol}${source}`;
+          h.document.version++;
+          h.changes.fire({
+            document: h.document,
+            contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: `// changed${eol}` }],
+          });
+          await request;
+          expect(await accept()).toBe(false);
+          expect(h.document.text).toBe(`// changed${eol}${source}`);
+          releaseAction(pendingActions);
+          return;
+        }
+        if (nativeMatch === "timeout") {
+          await requested;
+          await vi.advanceTimersByTimeAsync(500);
+        }
+        await request;
+        const [item] = h.editProvider.provideInlineCompletionItems(
+          h.document,
+          caret,
+          {},
+          {
+            isCancellationRequested: false,
+          },
+        );
+        expect(item).toMatchObject({
+          insertText: `${importLine}${eol}${anchor}`,
+          isInlineEdit: true,
+        });
+        expect(h.commands.get("openaiNextEdit.navigateSuggestion")!()).toBe(true);
+        expect(h.editor.revealRange).toHaveBeenCalledWith(
+          expect.objectContaining({ start: target, end: target }),
+        );
+        expect(h.editor.selection.active).toEqual(target);
+        expect(h.document.text).toBe(source);
+
+        if (stale) {
+          const userEdit = `// Since changed${eol}`;
+          h.document.text = userEdit + source;
+          h.document.version++;
+          h.changes.fire({
+            document: h.document,
+            contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: userEdit }],
+          });
+          expect(await accept()).toBe(false);
+          expect(h.document.text).toBe(userEdit + source);
+          expect(h.editor.selection.active).toEqual(target);
+        } else {
+          expect(await accept()).toBe(true);
+          expect(await accept()).toBe(false);
+          expect(h.document.text).toBe(`${importLine}${eol}${source}`);
+          expect(h.editor.selection.active).toEqual(
+            nativeMatch === "match"
+              ? { ...caret, line: caret.line + 1 }
+              : { line: 1, character: anchor.length },
+          );
+        }
+        expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+          "vscode.executeCodeActionProvider",
+          h.document.uri,
+          expect.objectContaining({ start: caret, end: caret }),
+          "source.addMissingImports.ts",
+          10,
+        );
+        expect(h.api.commands.executeCommand).not.toHaveBeenCalledWith("native-import-command");
+      } finally {
+        session.dispose();
+        if (nativeMatch === "timeout") vi.useRealTimers();
+      }
+    },
+  );
 
   it("does not dispatch for a read-only filesystem and recovers when writable", async () => {
     const h = setup();
