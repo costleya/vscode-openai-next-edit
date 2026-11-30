@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type * as VSCode from "vscode";
+import type { DiagnosticCause } from "../../diagnostics";
 import { isSameForegroundSnapshot } from "../../lifecycle";
 import type { ForegroundEdit, ForegroundSnapshot } from "../../lifecycle";
 
@@ -15,7 +16,10 @@ export interface VSCodeEditPreviewOptions {
   selector: VSCode.DocumentSelector;
   snapshot(): ForegroundSnapshot | undefined;
   editorForSnapshot(snapshot: ForegroundSnapshot): VSCode.TextEditor | undefined;
-  lifecycle: { navigate(offset?: number): boolean; invalidate(): void };
+  lifecycle: {
+    navigate(offset?: number): boolean;
+    invalidate(cause: DiagnosticCause): void;
+  };
   isContextCurrent?(): boolean;
   /** The editor already applied the edit. Its text is normalized to the document's EOL. */
   onDidAccept(
@@ -111,11 +115,11 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
     changed.fire();
   }
 
-  function invalidate() {
-    lifecycle.invalidate();
+  function invalidate(cause: DiagnosticCause = "preview-invalidated") {
+    lifecycle.invalidate(cause);
   }
 
-  function onChanged() {
+  function onChanged(cause: DiagnosticCause) {
     if (pending && (!expected(pending) || pending.editor.document.version !== pendingVersion)) {
       pending = undefined;
       pendingVersion = undefined;
@@ -126,11 +130,11 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
       pendingVersion = preview.editor.document.version;
       preservingReceipt = true;
       try {
-        invalidate();
+        invalidate("native-acceptance");
       } finally {
         preservingReceipt = false;
       }
-    } else invalidate();
+    } else invalidate(cause);
   }
 
   function selectionChanged(event: VSCode.TextEditorSelectionChangeEvent) {
@@ -154,7 +158,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
         return;
       }
     }
-    onChanged();
+    onChanged("selection-change");
   }
   const provider: VSCode.InlineCompletionItemProvider & {
     onDidChange: VSCode.Event<void>;
@@ -188,7 +192,10 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
         pending = undefined;
         pendingVersion = undefined;
       }
-      if (preview?.item === item) invalidate();
+      if (preview?.item === item)
+        invalidate(
+          reason.kind === NativeEndReason.rejected ? "suggestion-dismissed" : "preview-invalidated",
+        );
     },
   };
   const register = vscode.languages.registerInlineCompletionItemProvider as (
@@ -225,7 +232,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
     if (preview === value) {
       preservingReceipt = true;
       try {
-        invalidate();
+        invalidate("native-acceptance");
       } finally {
         preservingReceipt = false;
       }
@@ -249,14 +256,14 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
   const subscriptions = [
     registration,
     accepted,
-    vscode.window.onDidChangeActiveTextEditor(onChanged),
+    vscode.window.onDidChangeActiveTextEditor(() => onChanged("active-editor-change")),
     vscode.window.onDidChangeTextEditorSelection(selectionChanged),
-    vscode.workspace.onDidChangeTextDocument(onChanged),
+    vscode.workspace.onDidChangeTextDocument(() => onChanged("document-change")),
     vscode.window.onDidChangeWindowState((state) => {
       if (!state.focused) {
         pending = undefined;
         pendingVersion = undefined;
-        if (preview) invalidate();
+        if (preview) invalidate("window-focus-change");
       }
     }),
   ];
@@ -356,7 +363,7 @@ export function createVSCodeEditPreview(options: VSCodeEditPreviewOptions) {
       return false;
     } finally {
       navigating = false;
-      onChanged();
+      onChanged("preview-invalidated");
     }
   }
 

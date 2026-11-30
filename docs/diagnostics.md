@@ -16,7 +16,9 @@ Call `begin()` once per suggestion attempt, including attempts that fail eligibi
 
 `elapsedMs` measures elapsed time from `begin()` using a monotonic clock. Subtract the request-start value from a later milestone to measure time from transport start. Provider handoff and observed display are separate milestones. Emit display only when an editor signal is available.
 
-The sink retains only schema version, generated request ID, stage, timing, an optional allowlisted reason, an optional route, and optional nonnegative integer counters. The allowed routes are `continuation` and `next-edit`. Use `consumed` when a reuse candidate is consumed. Use `requestCount` for the number of network requests made in the attempt so far and report token counters only when supplied by the provider. Map errors to reason codes at the call site. In particular, use `no-edit` and `unchanged` for normal abstention, `invalid-response` for malformed output, `refusal` for a model refusal, and `timeout`, `cancelled`, `transport-error`, `authentication-error`, or `rate-limit` for operational outcomes. The sink has no fields for source, paths, prompts, responses, or credentials, and sends no telemetry.
+The sink retains schema version, generated request ID, stage, timing, an optional allowlisted reason, an optional route, optional nonnegative integer counters, and an optional allowlisted invalidation cause. The allowed routes are `continuation` and `next-edit`. Use `consumed` when a reuse candidate is consumed. Use `requestCount` for the number of network requests made in the attempt so far and report token counters only when supplied by the provider. Map errors to reason codes at the call site. In particular, use `no-edit` and `unchanged` for normal abstention, `invalid-response` for malformed output, `refusal` for a model refusal, and `timeout`, `cancelled`, `transport-error`, `authentication-error`, or `rate-limit` for operational outcomes. The sink has no fields for source, paths, prompts, responses, or credentials, and sends no telemetry.
+
+In the **OpenAI Next Edit** Output channel, `reason=cancelled cause=document-change` means an editor document event stopped the attempt. Other causes include `selection-change`, `diagnostics-change`, `window-focus-change`, and `request-superseded`. Match lines by `request` when several attempts overlap. `cause` records the event that invalidated the attempt and is included in the JSON diagnostics as well.
 
 Check `isDiagnosticDocument(document.uri.scheme)` at editor eligibility and context intake, before reading text or opening a request scope. Skip the diagnostics virtual document and VS Code Output documents for suggestion triggers, history capture, and context selection. This prevents viewing or refreshing diagnostics from triggering more diagnostics.
 
@@ -37,7 +39,7 @@ The in-memory snapshot holds the newest 256 events by observation time by defaul
 {"version":1,"requestId":2,"stage":"validation","elapsedMs":48,"reason":"no-edit"}
 {"version":1,"requestId":3,"stage":"validation","elapsedMs":55,"reason":"invalid-response"}
 {"version":1,"requestId":4,"stage":"request-start","elapsedMs":0,"requestCount":1}
-{"version":1,"requestId":4,"stage":"invalidation","elapsedMs":120,"reason":"timeout"}
+{"version":1,"requestId":4,"stage":"invalidation","elapsedMs":120,"reason":"cancelled","cause":"document-change"}
 ```
 
 For a capacity of two, recording the last three events above leaves the two events for request 4 in `snapshot()`. The rendered view shows those same two events.

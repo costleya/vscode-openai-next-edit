@@ -8,6 +8,25 @@ import {
 import type { DiagnosticObservation, DiagnosticScope } from "../src/diagnostics/index";
 
 describe("diagnostics", () => {
+  it("retains only supported invalidation causes and never exposes untrusted values", () => {
+    const diagnostics = createDiagnostics();
+    const scope = diagnostics.begin();
+    const causes = [
+      "document-change",
+      "selection-change",
+      "diagnostics-change",
+      "window-focus-change",
+      "request-superseded",
+    ] as const;
+    for (const cause of causes) scope.record("invalidation", { cause } as never);
+    scope.record("validation", { cause: "document-change" } as never);
+    scope.record("invalidation", { cause: "secret document contents" } as never);
+    const events = diagnostics.snapshot();
+    expect(events.slice(0, causes.length).map((event) => (event as any).cause)).toEqual(causes);
+    expect(events[causes.length]).not.toHaveProperty("cause");
+    expect(events[causes.length + 1]).not.toHaveProperty("cause");
+    expect(diagnostics.render()).not.toContain("secret document contents");
+  });
   it("correlates stages within a request and separates different requests", () => {
     let now = 100;
     const diagnostics = createDiagnostics({ clock: () => now });

@@ -293,6 +293,16 @@ async function runFixture(workspace: string) {
     assert.ok(release);
     release({ start: beforePending.cursor, end: beforePending.cursor, text: "STALE" });
     await inFlight;
+    assert.ok(
+      diagnostics.some(
+        (event) =>
+          event.requestId === pendingRequest.requestId &&
+          event.stage === "invalidation" &&
+          event.reason === "cancelled" &&
+          event.cause === "document-change",
+      ),
+      "A real document edit must be recorded as the cancellation cause",
+    );
     assert.equal(
       diagnostics.some(
         (event) =>
@@ -304,7 +314,7 @@ async function runFixture(workspace: string) {
     await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
     await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
     assert.equal(document.getText(), afterUserEdit);
-    observations.push("actual user edit invalidates a late request result");
+    observations.push("actual user edit cancels a late request and records document-change");
 
     // Exercise the installed inline provider against a real, selected IntelliSense item.
     // Closing the widget must cause VS Code to request the same cached inline candidate again.

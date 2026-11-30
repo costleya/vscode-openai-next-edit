@@ -25,6 +25,7 @@ import {
   createDiagnostics,
   DIAGNOSTIC_DOCUMENT_SCHEME,
   isDiagnosticDocument,
+  type DiagnosticCause,
   type DiagnosticScope,
   type DiagnosticReason,
 } from "../diagnostics";
@@ -107,12 +108,13 @@ export function createSession(
   const diagnostics = createDiagnostics({
     observe: (event, emittingScope) => {
       if (!disposed) {
-        const { requestId, stage, route, reason, elapsedMs, ...details } = event;
+        const { requestId, stage, route, reason, cause, elapsedMs, ...details } = event;
         const fields = [
           `request=${requestId}`,
           `stage=${stage}`,
           route && `route=${route}`,
           reason && `reason=${reason}`,
+          cause && `cause=${cause}`,
           `elapsedMs=${Math.round(elapsedMs)}`,
         ];
         for (const key of [
@@ -150,10 +152,29 @@ export function createSession(
     return result;
   }
   const invalidatedScopes = new WeakSet<DiagnosticScope>();
-  function recordInvalidation(target: DiagnosticScope | undefined, reason: "cancelled" | "stale") {
+  let invalidationCause: DiagnosticCause | undefined;
+  // Acceptance and abort listeners invalidate synchronously. Carry the source
+  // through those callbacks without leaking it into later asynchronous work.
+  function withInvalidationCause<T>(cause: DiagnosticCause, action: () => T): T {
+    const previous = invalidationCause;
+    invalidationCause = cause;
+    try {
+      return action();
+    } finally {
+      invalidationCause = previous;
+    }
+  }
+  function invalidateFor(cause: DiagnosticCause): void {
+    withInvalidationCause(cause, acceptance.invalidate);
+  }
+  function recordInvalidation(
+    target: DiagnosticScope | undefined,
+    reason: "cancelled" | "stale",
+    cause = invalidationCause ?? (reason === "cancelled" ? "request-aborted" : "context-stale"),
+  ) {
     if (!target || invalidatedScopes.has(target)) return;
     invalidatedScopes.add(target);
-    target.record("invalidation", { reason });
+    target.record("invalidation", { reason, cause });
   }
   let scope: DiagnosticScope | undefined;
   let pendingTrigger:
@@ -535,11 +556,12 @@ export function createSession(
       })
     );
   }
+  let acceptance: ReturnType<typeof createAcceptanceController>;
   let transport: ReturnType<typeof createModelProvider> | undefined;
   const credentials = createVSCodeCredentialProvider(v.workspace, process.env, () => {
     if (disposed) return;
     credentialRevision++;
-    acceptance?.invalidate();
+    withInvalidationCause("credentials-change", () => acceptance?.invalidate());
     if (transport) {
       transport.dispose();
       transport = newTransport();
@@ -681,9 +703,9 @@ export function createSession(
     historyRevisions.set(result, capturedRevision);
     return result;
   }
-  let acceptance: ReturnType<typeof createAcceptanceController>;
   type Sequence = {
     controller: AbortController;
+    diagnostic: DiagnosticScope | undefined;
     origin: ForegroundSnapshot;
     steps: { before: string; edit: NextEdit }[];
     accepted: number;
@@ -702,9 +724,13 @@ export function createSession(
     sequence = undefined;
     previous?.controller.abort();
     previous?.resolveFirst?.(undefined);
+    if (previous && previous.accepted > 0 && !previous.completed) {
+      // The foreground scope can already be detached while later steps stream.
+      recordInvalidation(previous.diagnostic, "cancelled");
+    }
   }
   function invalidateSequence(owner: Sequence) {
-    if (sequence === owner) acceptance.invalidate();
+    if (sequence === owner) invalidateFor("next-edit-error");
   }
   function discardOwnedSequence(owner: Sequence | undefined) {
     if (owner) discardSequence(owner);
@@ -950,7 +976,12 @@ export function createSession(
         () => {
           if (!state.settledWithoutCandidate) {
             if (takingSpeculation) abortedSpeculation = diagnostic;
-            else recordInvalidation(diagnostic, "cancelled");
+            else
+              recordInvalidation(
+                diagnostic,
+                "cancelled",
+                invalidationCause ?? "speculation-cancelled",
+              );
           }
           // The coordinator detaches and aborts this entry synchronously before
           // another speculation can start; new speculation is queued in a microtask.
@@ -1053,7 +1084,8 @@ export function createSession(
     } finally {
       takingSpeculation = false;
     }
-    if (!edit && abortedSpeculation) recordInvalidation(abortedSpeculation, "cancelled");
+    if (!edit && abortedSpeculation)
+      recordInvalidation(abortedSpeculation, "cancelled", "speculation-cancelled");
     abortedSpeculation = undefined;
     return edit && origin?.key === key
       ? { edit, origin: origin.scope.requestId, continuation: origin.state.continuation }
@@ -1071,7 +1103,7 @@ export function createSession(
       v.languages.registerInlineCompletionItemProvider({ scheme: "file" }, {
         provideInlineCompletionItems(document, position, context, token) {
           if (!freshClosed(previewStamps)) {
-            acceptance.invalidate();
+            invalidateFor("context-stale");
             return [];
           }
           const selected = context.selectedCompletionInfo && {
@@ -1114,7 +1146,10 @@ export function createSession(
                 reason.userTypingDisagreed === true))
           ) {
             nativeItem = undefined;
-            acceptance.dismiss();
+            withInvalidationCause(
+              reason.kind === 1 ? "suggestion-dismissed" : "document-change",
+              acceptance.dismiss,
+            );
           }
         },
       } as VSCode.InlineCompletionItemProvider),
@@ -1288,6 +1323,7 @@ export function createSession(
           discardSequence();
           const owner: Sequence = {
             controller: new AbortController(),
+            diagnostic: intent.diagnostic,
             origin: s,
             steps: [],
             accepted: 0,
@@ -1348,7 +1384,7 @@ export function createSession(
               if (sequence === owner) {
                 reason = failure.status === "suppressed" ? "suppressed" : "invalid-response";
                 if (owner.firstDelivered) intent.diagnostic?.record("validation", { reason });
-                acceptance.invalidate();
+                invalidateFor("next-edit-error");
               }
             },
           )
@@ -1364,7 +1400,7 @@ export function createSession(
                 else if (result.status === "invalid") reason = "invalid-response";
                 if (owner.firstDelivered) intent.diagnostic?.record("validation", { reason });
                 resolveFirst(undefined);
-                if (owner.steps.length) acceptance.invalidate();
+                if (owner.steps.length) invalidateFor("next-edit-error");
                 else discardSequence();
               }
             })
@@ -1657,13 +1693,13 @@ export function createSession(
     },
     isContextCurrent: () => {
       if (freshClosed(previewStamps)) return true;
-      acceptance.invalidate();
+      invalidateFor("context-stale");
       return false;
     },
     lifecycle: {
       navigate: (offset) => {
         if (!freshClosed(previewStamps)) {
-          acceptance.invalidate();
+          invalidateFor("context-stale");
           return false;
         }
         const previous = publicationScope;
@@ -1688,7 +1724,7 @@ export function createSession(
           publicationRemainder = previousRemainder;
         }
       },
-      invalidate: () => {
+      invalidate: (cause) => {
         const candidate = nativeCandidate;
         const document = v.window.activeTextEditor?.document;
         const expected =
@@ -1700,7 +1736,7 @@ export function createSession(
             candidate.snapshot.text.slice(0, candidate.edit.start) +
               candidate.edit.text +
               candidate.snapshot.text.slice(candidate.edit.end);
-        if (!expected) return acceptance.invalidate();
+        if (!expected) return invalidateFor(cause);
         const token = nativeToken;
         const diagnostic = previewScope;
         const stamps = previewStamps;
@@ -1720,25 +1756,37 @@ export function createSession(
       if (nativeToken) acknowledgeInline(nativeToken);
     },
   });
+  const controlsHost = createVSCodeControlsHost({
+    vscode: v,
+    workspaceState: context.workspaceState,
+    status: status as VSCodeControlsOptions["status"],
+    logs,
+    isEditorEligible: (editor) => !!snapshot() && editor.selections.length === 1,
+    isExcluded: (editor) => !allowed(editor.document.uri),
+    environment: process.env,
+  });
   controls = createSuggestionControls(
     {
-      ...createVSCodeControlsHost({
-        vscode: v,
-        workspaceState: context.workspaceState,
-        status: status as VSCodeControlsOptions["status"],
-        logs,
-        isEditorEligible: (editor) => !!snapshot() && editor.selections.length === 1,
-        isExcluded: (editor) => !allowed(editor.document.uri),
-        environment: process.env,
-      }),
+      ...controlsHost,
+      onConfigurationChanged: (handler) =>
+        controlsHost.onConfigurationChanged(() =>
+          withInvalidationCause("configuration-change", handler),
+        ),
+      onActiveEditorChanged: (handler) =>
+        controlsHost.onActiveEditorChanged(() =>
+          withInvalidationCause("active-editor-change", handler),
+        ),
       hasCredentials: () => !!credentials.acquire(),
     },
-    { requestManual: () => trigger("manual"), invalidate: () => acceptance.invalidate() },
+    {
+      requestManual: () => trigger("manual"),
+      invalidate: () => invalidateFor(invalidationCause ?? "controls-change"),
+    },
   );
   function acknowledgeInline(token: string) {
     const evidence = nativeReceipts.get(token);
     if (!evidence) {
-      if (token === nativeToken) acceptance.invalidate();
+      if (token === nativeToken) invalidateFor("native-acceptance");
       return;
     }
     nativeReceipts.delete(token);
@@ -1785,7 +1833,7 @@ export function createSession(
         historyRevision++;
       }
       if (accepted) acceptedScope?.record("accepted");
-    } else acceptance.invalidate();
+    } else invalidateFor("native-acceptance");
   }
   subscriptions.push(
     v.commands.registerCommand("openaiNextEdit.acknowledgeInline", acknowledgeInline),
@@ -1805,7 +1853,7 @@ export function createSession(
       }
     }),
     v.commands.registerCommand(ACCEPTANCE_COMMANDS.dismiss, async () => {
-      const dismissed = acceptance.dismiss();
+      const dismissed = withInvalidationCause("suggestion-dismissed", acceptance.dismiss);
       if (dismissed) await v.commands.executeCommand("editor.action.inlineSuggest.hide");
       return dismissed;
     }),
@@ -1820,11 +1868,11 @@ export function createSession(
         observedDocuments.set(d, { version: d.version, text });
         history.open(d.uri.toString(), text);
         historyRevision++;
-        acceptance.invalidate();
+        invalidateFor("document-opened");
       }
     }),
     v.workspace.onDidChangeWorkspaceFolders(() => {
-      acceptance.invalidate();
+      invalidateFor("workspace-folders-change");
       revalidateContextPolicy();
     }),
     v.languages.onDidChangeDiagnostics((event) => {
@@ -1856,7 +1904,7 @@ export function createSession(
         const intent = automaticIntent;
         const selection = documentSelectionPending;
         const epoch = invalidationEpoch;
-        acceptance.invalidate();
+        invalidateFor("diagnostics-change");
         const after = snapshot();
         if (
           intent &&
@@ -1874,14 +1922,14 @@ export function createSession(
     v.workspace.onDidCloseTextDocument((d) => {
       observedDocuments.delete(d);
       history.close(d.uri.toString());
-      acceptance.invalidate();
+      invalidateFor("document-closed");
     }),
     v.workspace.onDidChangeTextDocument((event) => {
       const d = event.document;
       if (isDiagnosticDocument(d.uri.scheme)) return;
       if (!allowed(d.uri)) {
         observedDocuments.delete(d);
-        acceptance.invalidate();
+        invalidateFor("document-change");
         return;
       }
       const previous = observedDocuments.get(d);
@@ -1895,7 +1943,7 @@ export function createSession(
         return;
       }
       observedDocuments.set(d, { version: d.version, text });
-      if (nativeEvidence) acceptance.invalidate();
+      if (nativeEvidence) invalidateFor("document-change");
       const candidate = nativeCandidate;
       const expectedApply = pendingApply;
       const appliedChange =
@@ -2032,7 +2080,7 @@ export function createSession(
         return;
       }
       pendingReuse = undefined;
-      acceptance.invalidate();
+      invalidateFor("document-change");
       if (v.window.activeTextEditor?.document !== d) return;
       const next = snapshot();
       if (old && next) {
@@ -2116,7 +2164,7 @@ export function createSession(
             evidence.selected = true;
             return;
           }
-          acceptance.invalidate();
+          invalidateFor("selection-change");
         }
         const expectedDocument = documentSelectionPending;
         const followsDocument =
@@ -2183,7 +2231,7 @@ export function createSession(
         const hadPreview = current !== undefined;
         preserveSpeculation = eligibleForSpeculation;
         try {
-          acceptance.invalidate();
+          invalidateFor("selection-change");
         } finally {
           preserveSpeculation = false;
         }
@@ -2245,13 +2293,13 @@ export function createSession(
     v.window.onDidChangeActiveTextEditor((editor) => {
       if (editor) remember(editor.document.uri);
       history.switchActiveFile();
-      acceptance.invalidate();
+      invalidateFor("active-editor-change");
     }),
-    v.window.onDidChangeWindowState(() => acceptance.invalidate()),
+    v.window.onDidChangeWindowState(() => invalidateFor("window-focus-change")),
     v.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("openaiNextEdit")) {
         revision++;
-        acceptance.invalidate();
+        invalidateFor("configuration-change");
         if (event.affectsConfiguration("openaiNextEdit.exclusions")) {
           revalidateContextPolicy();
         }
@@ -2336,7 +2384,7 @@ export function createSession(
   }
   function trigger(kind: TriggerKind) {
     if (kind === "automatic" && sequence) return Promise.resolve();
-    if (nativeEvidence) acceptance.invalidate();
+    if (nativeEvidence) invalidateFor("native-acceptance");
     if (
       v.window.activeTextEditor &&
       isDiagnosticDocument(v.window.activeTextEditor.document.uri.scheme)
@@ -2358,7 +2406,7 @@ export function createSession(
     )
       return Promise.resolve();
     if (kind === "manual") {
-      discardSequence();
+      withInvalidationCause("request-superseded", discardSequence);
       invalidationEpoch++;
       automaticIntent = undefined;
       clearTimeout(debounce);
@@ -2366,11 +2414,16 @@ export function createSession(
       documentSelectionPending = undefined;
       pendingReuse = undefined;
     }
-    if (pendingTrigger) recordInvalidation(pendingTrigger.scope, "cancelled");
+    if (pendingTrigger)
+      recordInvalidation(
+        pendingTrigger.scope,
+        "cancelled",
+        eligible ? "request-superseded" : "request-ineligible",
+      );
     scope = beginScope(kind);
     if (!eligible) {
       scope.record("eligibility", { reason: "ineligible" });
-      acceptance.invalidate();
+      invalidateFor("request-ineligible");
       return Promise.resolve();
     }
     let resolveAttempt!: () => void;
@@ -2391,9 +2444,11 @@ export function createSession(
       return promise;
     }
     foregroundRequests++;
-    anticipation.foregroundStarted();
+    withInvalidationCause("request-superseded", anticipation.foregroundStarted);
     const started = performance.now();
-    const work = coordinator.trigger(kind).finally(() => {
+    const work = withInvalidationCause("request-superseded", () =>
+      coordinator.trigger(kind),
+    ).finally(() => {
       const owner = attempt.sequence;
       if (
         owner &&
@@ -2426,7 +2481,7 @@ export function createSession(
       if (disposed) return;
       disposed = true;
       if (debounce) clearTimeout(debounce);
-      acceptance.dispose();
+      withInvalidationCause("session-disposed", acceptance.dispose);
       anticipation.dispose();
       coordinator.dispose();
       transport?.dispose();

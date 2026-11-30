@@ -1233,6 +1233,67 @@ describe("extension editor boundary", () => {
     }
   });
 
+  it("reports document changes that cancel a stream after its first edit is accepted", async () => {
+    const h = setup();
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: { line: 0, character: 0 }, end: cursor };
+    const first = { kind: "edit", anchor: "alpha", occurrence: 0, replacement: "ALPHA" };
+    let emit!: (delta: string) => void;
+    let finish!: (result: { status: "completed"; text: string }) => void;
+    let entered!: (signal: AbortSignal) => void;
+    const started = new Promise<AbortSignal>((resolve) => {
+      entered = resolve;
+    });
+    const request = vi.fn<providerModule.ModelProvider["request"]>(
+      (_prompt, signal, _observe, onDelta) => {
+        if (!onDelta || !signal) throw new Error("Expected streamed next-edit request and signal");
+        emit = onDelta;
+        entered(signal);
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    const events: SessionObservation[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      const work = h.commands.get("openaiNextEdit.requestSuggestion")!();
+      const signal = await bounded(started);
+      emit(`{"edits":[${JSON.stringify(first)}`);
+      await bounded(Promise.resolve(work));
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+      expect(h.document.text).toBe("ALPHA beta");
+      const requestId = events.find((event) => event.stage === "eligibility")!.requestId;
+      h.document.text = "ALPHA( beta";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 5, rangeLength: 0, text: "(" }],
+      });
+      expect(signal.aborted).toBe(true);
+      finish({ status: "completed", text: JSON.stringify({ edits: [first] }) });
+      const invalidations = events.filter(
+        (event) => event.stage === "invalidation" && event.requestId === requestId,
+      );
+      expect(invalidations).toEqual([
+        expect.objectContaining({ reason: "cancelled", cause: "document-change" }),
+      ]);
+      expect(
+        h.appendOutputLine.mock.calls
+          .map(([line]) => line)
+          .filter((line) => line.includes(`request=${requestId} stage=invalidation`)),
+      ).toEqual([expect.stringMatching(/\bcause=document-change\b/)]);
+    } finally {
+      session.dispose();
+    }
+  });
+
   it.each([
     "dismissal",
     "typing",
@@ -3638,6 +3699,29 @@ describe("extension editor boundary", () => {
     },
   );
 
+  it("initializes when credentials invalidate synchronously during registration", async () => {
+    const h = setup();
+    const original = credentialModule.createVSCodeCredentialProvider;
+    const credentials = vi
+      .spyOn(credentialModule, "createVSCodeCredentialProvider")
+      .mockImplementation((host, environment, invalidate) => {
+        invalidate();
+        return original(host, environment, invalidate);
+      });
+    const request = vi.fn().mockResolvedValue(undefined);
+    try {
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        expect(request).toHaveBeenCalledOnce();
+      } finally {
+        session.dispose();
+      }
+    } finally {
+      credentials.mockRestore();
+    }
+  });
+
   it("fails closed when exclusions become invalid before the configuration event", () => {
     const h = setup();
     const session = createExtensionSession(h.api, h.context);
@@ -4628,6 +4712,52 @@ describe("extension editor boundary", () => {
       session.dispose();
     }
   });
+
+  it.each(["document-change", "selection-change", "window-focus-change"] as const)(
+    "reports %s when an offered replacement preview is invalidated",
+    async (cause) => {
+      const h = setup();
+      h.document.text = "write";
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const events: SessionObservation[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request: async () => ({ start: 0, end: 5, text: "print" }),
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        expect(
+          h.editProvider.provideInlineCompletionItems(h.document, cursor, {}, {}),
+        ).toHaveLength(1);
+        if (cause === "document-change") {
+          h.document.text = "write(";
+          h.document.version++;
+          h.changes.fire({
+            document: h.document,
+            contentChanges: [{ rangeOffset: 5, rangeLength: 0, text: "(" }],
+          });
+        } else if (cause === "selection-change") {
+          const moved = { line: 0, character: 4 };
+          h.editor.selection = { active: moved, start: moved, end: moved };
+          h.selection.fire({ textEditor: h.editor, kind: 1 });
+        } else {
+          h.api.window.state = { focused: false, active: false };
+          h.windowState.fire(h.api.window.state);
+        }
+        expect(events).toContainEqual(
+          expect.objectContaining({ stage: "invalidation", reason: "stale", cause }),
+        );
+        expect(h.appendOutputLine.mock.calls.map(([line]) => line)).toContainEqual(
+          expect.stringMatching(new RegExp(`stage=invalidation\\b.*\\bcause=${cause}\\b`)),
+        );
+      } finally {
+        session.dispose();
+      }
+    },
+  );
 
   it("cancels a recreated session's request on focus loss and recovers on a new command", async () => {
     const h = setup();
@@ -6699,11 +6829,95 @@ describe("extension editor boundary", () => {
         (event) => event.stage === "invalidation" && event.requestId === eligibility.requestId,
       );
       expect(invalidations).toHaveLength(1);
+      expect(invalidations[0]).toMatchObject({ reason: "cancelled", cause: "selection-change" });
+      expect(h.appendOutputLine.mock.calls.map(([line]) => line)).toContainEqual(
+        expect.stringMatching(/stage=invalidation\b.*\bcause=selection-change\b/),
+      );
       expect(events.some((event) => event.stage === "provider-handoff")).toBe(false);
     } finally {
       session.dispose();
     }
   });
+
+  it.each([
+    "document-change",
+    "diagnostics-change",
+    "window-focus-change",
+    "configuration-change",
+    "active-editor-change",
+    "controls-change",
+  ] as const)(
+    "reports %s as the cause of an in-flight cancellation in diagnostics and Output",
+    async (cause) => {
+      const h = setup();
+      h.document.text = "write";
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let entered!: () => void;
+      let finish!: (value: undefined) => void;
+      const started = new Promise<void>((done) => {
+        entered = done;
+      });
+      const events: any[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        request: () => {
+          entered();
+          return new Promise((done) => {
+            finish = done;
+          });
+        },
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        const work = session.trigger("manual");
+        await started;
+        if (cause === "document-change") {
+          h.document.text = "write(";
+          h.document.version++;
+          h.changes.fire({
+            document: h.document,
+            contentChanges: [{ rangeOffset: 5, rangeLength: 0, text: "(" }],
+          });
+        } else if (cause === "diagnostics-change") {
+          vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
+            {
+              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+              severity: 0,
+            },
+          ] as VSCode.Diagnostic[]);
+          h.diagnosticsChanged.fire({ uris: [h.document.uri] });
+        } else if (cause === "window-focus-change") {
+          h.api.window.state = { focused: false, active: false };
+          h.windowState.fire(h.api.window.state);
+        } else if (cause === "configuration-change") {
+          h.settings.historyRecords = 1;
+          h.configuration.fire({
+            affectsConfiguration: (name: string) =>
+              name === "openaiNextEdit" || name === "openaiNextEdit.historyRecords",
+          });
+        } else if (cause === "active-editor-change") {
+          h.active.fire(undefined);
+        } else {
+          await h.commands.get("openaiNextEdit.disable")!();
+        }
+        finish(undefined);
+        await work;
+        expect(events).toContainEqual(
+          expect.objectContaining({ stage: "invalidation", reason: "cancelled", cause }),
+        );
+        const lines = h.appendOutputLine.mock.calls.map(([line]) => line);
+        expect(lines).toContainEqual(
+          expect.stringMatching(new RegExp(`stage=invalidation\\b.*\\bcause=${cause}\\b`)),
+        );
+        expect(lines.join("\n")).not.toContain("write");
+        expect(h.document.text).toBe(cause === "document-change" ? "write(" : "write");
+      } finally {
+        session.dispose();
+      }
+    },
+  );
 
   it("labels a precomputed publication separately without a network dispatch", async () => {
     const h = setup();
@@ -7838,7 +8052,47 @@ describe("extension editor boundary", () => {
       expect(entries).toContainEqual(
         expect.objectContaining({
           stage: "invalidation",
+          cause: "request-superseded",
           requestId: events.find((event) => event.stage === "eligibility").requestId,
+        }),
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("cancels a queued request when a reentrant request becomes ineligible", async () => {
+    const h = setup();
+    const request = vi.fn().mockResolvedValue(undefined);
+    const events: SessionObservation[] = [];
+    let nested: Promise<void> | undefined;
+    let changed = false;
+    const session = createExtensionSession(h.api, h.context, {
+      request,
+      observeDiagnostic: (event) => {
+        events.push(event);
+        if (event.stage === "eligibility" && !changed) {
+          changed = true;
+          h.api.window.state = { focused: false, active: false };
+          nested = session.trigger("manual");
+        }
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(nested).toBeDefined();
+      await nested;
+      expect(request).not.toHaveBeenCalled();
+      const entries = h.contentProvider
+        .provideTextDocumentContent()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      expect(entries).toContainEqual(
+        expect.objectContaining({
+          stage: "invalidation",
+          reason: "cancelled",
+          cause: "request-ineligible",
+          requestId: events.find((event) => event.stage === "eligibility")!.requestId,
         }),
       );
     } finally {

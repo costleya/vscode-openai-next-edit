@@ -35,12 +35,38 @@ const reasons = [
   "success",
 ] as const;
 
+const causes = [
+  "document-change",
+  "selection-change",
+  "diagnostics-change",
+  "window-focus-change",
+  "active-editor-change",
+  "request-superseded",
+  "configuration-change",
+  "credentials-change",
+  "workspace-folders-change",
+  "document-closed",
+  "context-stale",
+  "suggestion-dismissed",
+  "controls-change",
+  "session-disposed",
+  "request-aborted",
+  "native-acceptance",
+  "preview-invalidated",
+  "next-edit-error",
+  "speculation-cancelled",
+  "request-ineligible",
+  "document-opened",
+] as const;
+
 export type DiagnosticStage = (typeof stages)[number];
 export type DiagnosticReason = (typeof reasons)[number];
+export type DiagnosticCause = (typeof causes)[number];
 export type DiagnosticRoute = "continuation" | "next-edit";
 
 export interface DiagnosticDetails {
   reason?: DiagnosticReason;
+  cause?: DiagnosticCause;
   route?: DiagnosticRoute;
   requestCount?: number;
   inputTokens?: number;
@@ -82,6 +108,7 @@ export interface DiagnosticsOptions {
 
 const stageSet: ReadonlySet<string> = new Set(stages);
 const reasonSet: ReadonlySet<string> = new Set(reasons);
+const causeSet: ReadonlySet<string> = new Set(causes);
 const numericKeys = ["requestCount", "inputTokens", "outputTokens", "cachedInputTokens"] as const;
 
 export const DIAGNOSTIC_DOCUMENT_SCHEME = "next-edit-diagnostics";
@@ -125,6 +152,10 @@ export function createDiagnostics(options: DiagnosticsOptions = {}): {
           const reason = details.reason;
           if (typeof reason === "string" && reasonSet.has(reason)) {
             event.reason = reason;
+          }
+          const cause = details.cause;
+          if (stage === "invalidation" && typeof cause === "string" && causeSet.has(cause)) {
+            event.cause = cause as DiagnosticCause;
           }
           const route = details.route;
           if (route === "continuation" || route === "next-edit") event.route = route;
