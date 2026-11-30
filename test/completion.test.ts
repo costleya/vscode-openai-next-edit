@@ -420,6 +420,47 @@ describe("requestCompletion", () => {
     ).toBeUndefined();
   });
 
+  it.each([
+    ["typescript", "  process.", 0, "stdout.write(value);\n"],
+    ["javascript", "  process.", 0, "stdout.write(value);\n"],
+    ["javascript", "if (count < limit) {\n  process.", 0, "stdout.write(value);\n"],
+    [
+      "javascript",
+      "const hasCapacity = count < limit\nconsole.log(hasCapacity)\n  process.",
+      0,
+      "stdout.write(value);\n",
+    ],
+    ["javascript", "console.log('<div>');\n  process.", 0, "stdout.write(value);\n"],
+    ["javascript", "const view = <div>\n  process.", 0, ".stdout.write(value);\n"],
+    ["javascript", "const view = <div /* comment */>\n  process.", 0, ".stdout.write(value);\n"],
+    [
+      "javascript",
+      'const view = <div className="example">\n  process.',
+      0,
+      ".stdout.write(value);\n",
+    ],
+    [
+      "typescript",
+      'const message = `hello ${JSON.stringify({ status: state })}\n"quoted"`;\n  process.',
+      0,
+      "stdout.write(value);\n",
+    ],
+    ["typescript", "const message = `open\n  process.", 0, ".stdout.write(value);\n"],
+    ["typescript", 'const message = `open ${"}"}\n  process.', 0, ".stdout.write(value);\n"],
+    ["typescript", "  42.", 0, ".stdout.write(value);\n"],
+    ["rust", "  process.", 0, ".stdout.write(value);\n"],
+    ["typescript", "  process.", 100, ".stdout.write(value);\n"],
+  ])(
+    "handles a leading dot in fresh %s completion after %s at excerpt start %i",
+    async (languageId, prefix, start, expected) => {
+      const result = await requestCompletion(
+        context(prefix, "}", languageId, start),
+        provider({ status: "completed", text: ".stdout.write(value);\n" }),
+      );
+      expect(result).toEqual({ offset: start + prefix.length, text: expected });
+    },
+  );
+
   it("rejects a repeated prefix line and partial suffix", async () => {
     const ctx = context("function f() {\n  const value = ", ");\n  return value;\n}");
     expect(

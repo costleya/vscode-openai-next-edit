@@ -61,6 +61,7 @@ describe("completed insertion reuse", () => {
     ["#!/usr/bin/env node\nprocess.stdout", ".", "..write()", "write()"],
     ["process.stdout", ".process", "..process.stdout.write()", ".stdout.write()"],
     ["process.stdout", ".other", "..write()", undefined],
+    ["process.stdout", ".", "write()", undefined],
   ] as const)(
     "reconciles an in-flight member response after %j and typing %j",
     (text, input, response, expected) => {

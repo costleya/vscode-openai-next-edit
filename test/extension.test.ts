@@ -7183,6 +7183,13 @@ describe("extension editor boundary", () => {
     ["rust", "  start", ".", "..end", ".end"],
     ["typescript", "const text = `\nprocess.stdout", ".", "..example", ".example"],
     ["typescript", "const text = `done`;\nprocess.stdout", ".", "..write(value);", "write(value);"],
+    [
+      "typescript",
+      'const text = `hello ${name}\n"quoted"`;\nprocess.stdout',
+      ".",
+      "..write(value);",
+      "write(value);",
+    ],
   ])(
     "reconciles delayed %s completion %s after typing %s with response %s",
     async (language, prefix, typed, response, remainder) => {
@@ -7224,6 +7231,33 @@ describe("extension editor boundary", () => {
       }
     },
   );
+
+  it("previews and accepts a fresh completion after an existing member dot", async () => {
+    const prefix =
+      'const message = `hello ${JSON.stringify({ status: state })}\n"quoted"`;\n  process.';
+    const { h, started, finish, session } = delayedCompletionFixture(prefix, true);
+    try {
+      const work = session.trigger("manual");
+      await started;
+      finish(".stdout.write(value);\n");
+      await work;
+      const position = h.document.positionAt(prefix.length);
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items.map((item: { insertText: string }) => item.insertText)).toEqual([
+        "stdout.write(value);\n",
+      ]);
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe(prefix + "stdout.write(value);\n");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
 
   it.each(["selection", "configuration"] as const)(
     "observes queued cancellation before context starts from %s",

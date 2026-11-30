@@ -6,6 +6,7 @@ import {
 } from "../context/index";
 import type { ModelProvider, ProviderOutcome } from "../provider/index";
 import { partitionPrompt } from "../provider-cache";
+import { memberReceiverInCode } from "./member-prefix";
 
 const maxCompletionCodeUnits = 32_000;
 const cachePrefixBlockCodeUnits = 4_096;
@@ -167,8 +168,15 @@ export async function requestCompletionResult(
   if (result.status !== "completed")
     return { status: "provider_failure", providerStatus: result.status };
   if (typeof result.text !== "string") return { status: "invalid" };
-  const { text } = result;
+  let { text } = result;
   if (text === "<|no_completion|>") return { status: "no_edit" };
+  if (
+    /^\.[$_\p{ID_Start}]/u.test(text) &&
+    active.start === 0 &&
+    active.text.charAt(localCursor - 1) === "." &&
+    memberReceiverInCode(active.text, localCursor - 1, context.languageId)
+  )
+    text = text.slice(1);
   if (!isValidInsertion(text, prefix, suffix, eol)) return { status: "invalid" };
   return { status: "edit", edit: { offset: cursor, text } };
 }
