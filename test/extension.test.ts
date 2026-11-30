@@ -30,6 +30,7 @@ import * as lifecycleModule from "../src/lifecycle";
 import * as credentialModule from "../src/credentials";
 import type { SessionObservation } from "../src/shared/contracts";
 import * as edits from "../src/edits";
+import * as importRecognition from "../src/platform/missing-import";
 import * as previewModule from "../src/presentation/edits";
 import * as providerModule from "../src/provider";
 
@@ -50,6 +51,19 @@ function event<T>() {
       return listeners.size;
     },
   };
+}
+async function bounded<T>(promise: PromiseLike<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Timed out waiting for streamed request")), 2000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 function setup() {
   const changes = event<any>();
@@ -364,7 +378,7 @@ function recentFixture() {
         type: "message",
         role: "assistant",
         status: "completed",
-        content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+        content: [{ type: "output_text", text: '{"edits":[]}' }],
       },
     ],
   };
@@ -524,6 +538,74 @@ describe("extension editor boundary", () => {
     expect(h.commands.size).toBe(0);
   });
 
+  it.each(["failed command", "wrong cursor"] as const)(
+    "allows a later automatic request after %s invalidates a streamed suggestion",
+    async (failure) => {
+      const h = setup();
+      h.document.text = "alpha beta";
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const first = { kind: "edit", anchor: "alpha", occurrence: 0, replacement: "alpha!" };
+      let emit!: (delta: string) => void;
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const request = vi
+        .fn<providerModule.ModelProvider["request"]>()
+        .mockImplementationOnce((_prompt, _signal, _observer, onDelta) => {
+          if (!onDelta) throw new Error("Expected streamed next-edit request");
+          emit = onDelta;
+          entered();
+          return new Promise(() => {});
+        })
+        .mockResolvedValue({ status: "completed", text: '{"edits":[]}' });
+      vi.spyOn(providerModule, "createModelProvider").mockReturnValue({
+        request,
+        dispose: vi.fn(),
+      });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        const work = session.trigger("manual");
+        await bounded(started);
+        emit(`{"edits":[${JSON.stringify(first)}`);
+        await bounded(work);
+        if (failure === "failed command") {
+          h.editor.edit = vi.fn().mockResolvedValue(false);
+          expect(
+            await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+          ).toBe(false);
+        } else {
+          const [item] = h.editProvider.provideInlineCompletionItems(
+            h.document,
+            cursor,
+            {},
+            { isCancellationRequested: false },
+          );
+          expect(item).toBeDefined();
+          h.document.text = "alpha! beta";
+          h.document.version++;
+          h.changes.fire({
+            document: h.document,
+            contentChanges: [{ rangeOffset: 0, rangeLength: 5, text: "alpha!" }],
+          });
+          const wrong = { line: 0, character: 0 };
+          h.editor.selection = { active: wrong, start: wrong, end: wrong };
+          Object.defineProperty(h.editor, "selection", {
+            configurable: true,
+            get: () => ({ active: wrong, start: wrong, end: wrong }),
+            set: () => {},
+          });
+          h.commands.get(item.command.command)!(...item.command.arguments);
+        }
+        await bounded(session.trigger("automatic"));
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
   it.each([
     ["disabled", { enabled: false }],
     ["missing credentials", { apiKey: "" }],
@@ -597,6 +679,669 @@ describe("extension editor boundary", () => {
       ),
     ).toEqual([]);
     session.dispose();
+  });
+
+  it("coalesces repeated manual requests while a streamed sequence is pending and visible", async () => {
+    const h = setup();
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const first = { kind: "edit", anchor: "alpha", occurrence: 0, replacement: "ALPHA" };
+    const second = { kind: "edit", anchor: "ALPHA beta", occurrence: 0, replacement: "ALPHA BETA" };
+    let emit!: (delta: string) => void;
+    let finish!: (result: providerModule.ProviderOutcome) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const request = vi.fn<providerModule.ModelProvider["request"]>(
+      (_prompt, _signal, _observer, onDelta) => {
+        if (!onDelta) throw new Error("Expected streamed next-edit request");
+        emit = onDelta;
+        entered();
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const one = session.trigger("manual");
+      await bounded(started);
+      const two = session.trigger("manual");
+      emit(`{"edits":[${JSON.stringify(first)}`);
+      await bounded(Promise.all([one, two]));
+      await bounded(session.trigger("manual"));
+      expect(request).toHaveBeenCalledOnce();
+      emit(`,${JSON.stringify(second)}`);
+      finish({ status: "completed", text: JSON.stringify({ edits: [first, second] }) });
+      expect(
+        await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+      ).toBe(true);
+      await Promise.resolve();
+      expect(
+        await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+      ).toBe(true);
+      expect(h.document.text).toBe("ALPHA BETA");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each(["buffered", "streamed"] as const)(
+    "resumes anticipation after a single %s next edit completes",
+    async (mode) => {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const cursor = { line: 0, character: 1 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const first = { kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" };
+      const text = JSON.stringify({ edits: [first] });
+      let emit!: (delta: string) => void;
+      let finish!: (result: providerModule.ProviderOutcome) => void;
+      let entered!: () => void, speculativeEntered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const speculative = new Promise<void>((resolve) => {
+        speculativeEntered = resolve;
+      });
+      const request = vi
+        .fn<providerModule.ModelProvider["request"]>()
+        .mockImplementationOnce((_prompt, _signal, _observe, onDelta) => {
+          if (!onDelta) throw new Error("Expected streamed next-edit request");
+          emit = onDelta;
+          entered();
+          return mode === "buffered"
+            ? Promise.resolve({ status: "completed", text })
+            : new Promise((resolve) => {
+                finish = resolve;
+              });
+        })
+        .mockImplementationOnce(async () => {
+          speculativeEntered();
+          return { status: "completed", text: '{"edit":null}' };
+        });
+      vi.spyOn(providerModule, "createModelProvider").mockReturnValue({
+        request,
+        dispose: vi.fn(),
+      });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        const work = session.trigger("manual");
+        await bounded(started);
+        if (mode === "streamed") emit(text.slice(0, -2));
+        await bounded(work);
+        expect(
+          await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+        ).toBe(true);
+        if (mode === "streamed") finish({ status: "completed", text });
+        await bounded(speculative);
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(h.document.text).toBe("a!\nnext");
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["invalid", "suppressed"] as const)(
+    "rejects a streamed %s first edit without publishing it",
+    async (kind) => {
+      const h = setup();
+      h.document.text = "alpha beta";
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const first =
+        kind === "invalid"
+          ? { kind: "edit", anchor: "missing", occurrence: 0, replacement: "new" }
+          : { kind: "edit", anchor: "alpha", occurrence: 0, replacement: "alpha" };
+      let emit!: (delta: string) => void, finish!: (result: providerModule.ProviderOutcome) => void;
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const request = vi.fn<providerModule.ModelProvider["request"]>(
+        (_prompt, _signal, _observer, onDelta) => {
+          if (!onDelta) throw new Error("Expected streamed next-edit request");
+          emit = onDelta;
+          entered();
+          return new Promise((resolve) => {
+            finish = resolve;
+          });
+        },
+      );
+      vi.spyOn(providerModule, "createModelProvider").mockReturnValue({
+        request,
+        dispose: vi.fn(),
+      });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        const work = session.trigger("manual");
+        await bounded(started);
+        emit(`{"edits":[${JSON.stringify(first)}`);
+        await bounded(work);
+        finish({ status: "completed", text: JSON.stringify({ edits: [first] }) });
+        expect(
+          await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+        ).toBe(false);
+        expect(h.document.text).toBe("alpha beta");
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["before", "during", "selection"] as const)(
+    "discards a follower after %s invalidation during recognition",
+    async (when) => {
+      const f = recentFixture();
+      f.docs.splice(f.docs.indexOf(f.openRelated), 1);
+      f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
+      const first = { kind: "edit", anchor: "x", occurrence: 0, replacement: "y" };
+      const anchor = 'import { b } from "./b";\nconst y = b;';
+      const second = {
+        kind: "edit",
+        anchor,
+        occurrence: 0,
+        replacement: `import { z } from "./z";\n${anchor}`,
+      };
+      let actionEntered!: () => void, releaseAction!: (actions: unknown[]) => void;
+      const actionStarted = new Promise<void>((resolve) => {
+        actionEntered = resolve;
+      });
+      const execute = vi.mocked(f.h.api.commands.executeCommand);
+      execute.mockImplementation((command, ...args) => {
+        if (command === "vscode.executeCodeActionProvider") {
+          actionEntered();
+          return new Promise((resolve) => {
+            releaseAction = resolve;
+          });
+        }
+        return Promise.resolve(f.h.commands.get(command)?.(...args));
+      });
+      let emit!: (delta: string) => void, finish!: (result: providerModule.ProviderOutcome) => void;
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const request = vi.fn<providerModule.ModelProvider["request"]>(
+        (_prompt, _signal, _observer, onDelta) => {
+          if (!onDelta) throw new Error("Expected streamed next-edit request");
+          emit = onDelta;
+          entered();
+          return new Promise((resolve) => {
+            finish = resolve;
+          });
+        },
+      );
+      vi.spyOn(providerModule, "createModelProvider").mockReturnValue({
+        request,
+        dispose: vi.fn(),
+      });
+      const session = createExtensionSession(f.h.api, f.h.context);
+      try {
+        const work = session.trigger("manual");
+        await bounded(started);
+        emit(`{"edits":[${JSON.stringify(first)}`);
+        await bounded(work);
+        expect(
+          await bounded(Promise.resolve(f.h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+        ).toBe(true);
+        if (when === "before") writeFileSync(f.related.fsPath, "export const b = 'changed';");
+        emit(`,${JSON.stringify(second)}`);
+        finish({ status: "completed", text: JSON.stringify({ edits: [first, second] }) });
+        if (when !== "before") {
+          await bounded(actionStarted);
+          if (when === "during") writeFileSync(f.related.fsPath, "export const b = 'changed';");
+          else {
+            const moved = { line: 1, character: 0 };
+            f.h.editor.selection = { active: moved, start: moved, end: moved };
+            f.h.selection.fire({ textEditor: f.h.editor });
+          }
+          releaseAction([]);
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(
+          await bounded(Promise.resolve(f.h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+        ).toBe(false);
+        expect(f.h.document.text).toContain("const y = b;");
+      } finally {
+        session.dispose();
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(["active", "superseded"] as const)(
+    "handles a %s sequence generator rejection without affecting newer work",
+    async (state) => {
+      const h = setup();
+      h.document.text = "alpha beta";
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let reject!: (error: Error) => void, entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const generate = vi
+        .spyOn(edits, "generateNextEdits")
+        .mockImplementationOnce((request, _provider, onEdit, _signal, onInvalid) => {
+          const first = {
+            uri: request.snapshot.uri,
+            version: request.snapshot.version,
+            start: 0,
+            end: 5,
+            expectedText: "alpha",
+            text: "ALPHA",
+          };
+          if (state === "superseded") onEdit(first);
+          entered();
+          return new Promise((_resolve, fail) => {
+            reject = (error) => {
+              if (state === "superseded") {
+                onEdit(first);
+                onInvalid?.({ status: "invalid" });
+              }
+              fail(error);
+            };
+          });
+        })
+        .mockResolvedValue({ status: "no_edit" });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        const work = session.trigger("manual");
+        await bounded(started);
+        if (state === "superseded") {
+          await bounded(work);
+          await h.commands.get("openaiNextEdit.dismissSuggestion")!();
+          expect(session.publish(session.snapshot()!, { start: 6, end: 10, text: "BETA" })).toBe(
+            true,
+          );
+        }
+        reject(new Error("generator failed"));
+        if (state === "active") {
+          await bounded(work);
+          await bounded(session.trigger("manual"));
+          expect(generate).toHaveBeenCalledTimes(2);
+        } else {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(
+            await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+          ).toBe(true);
+          expect(h.document.text).toBe("alpha BETA");
+        }
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["first recognition", "follower recognition", "presentation", "acceptance"] as const)(
+    "retires the sequence after %s fails and allows a new automatic request",
+    async (failure) => {
+      const h = setup();
+      h.document.text = "alpha beta";
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const edit = (anchor: string) => ({
+        kind: "edit",
+        anchor,
+        occurrence: 0,
+        replacement: anchor.toUpperCase(),
+      });
+      const request = vi
+        .fn<providerModule.ModelProvider["request"]>()
+        .mockResolvedValueOnce({
+          status: "completed",
+          text: JSON.stringify({ edits: [edit("alpha"), edit("beta")] }),
+        })
+        .mockResolvedValue({ status: "completed", text: '{"edits":[]}' });
+      vi.spyOn(providerModule, "createModelProvider").mockReturnValue({
+        request,
+        dispose: vi.fn(),
+      });
+      const recognize = vi.spyOn(importRecognition, "missingImportCursor");
+      if (failure === "follower recognition") recognize.mockResolvedValueOnce(undefined);
+      if (failure.endsWith("recognition"))
+        recognize.mockRejectedValueOnce(new Error("Recognition failed"));
+      const create = lifecycleModule.createForegroundCoordinator;
+      vi.spyOn(lifecycleModule, "createForegroundCoordinator").mockImplementation((host) => {
+        const coordinator = create({
+          ...host,
+          present:
+            failure === "presentation"
+              ? () => {
+                  throw new Error("Presentation failed");
+                }
+              : host.present,
+        });
+        if (failure === "acceptance")
+          vi.spyOn(coordinator, "accept").mockRejectedValueOnce(new Error("Acceptance failed"));
+        return coordinator;
+      });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await bounded(session.trigger("manual"));
+        const accept = h.commands.get("openaiNextEdit.acceptSuggestion")!;
+        if (failure === "acceptance") {
+          expect(await accept()).toBe(false);
+          expect(h.document.text).toBe("alpha beta");
+          await h.commands.get("openaiNextEdit.dismissSuggestion")!();
+        } else if (failure === "follower recognition") {
+          expect(await accept()).toBe(true);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(await accept()).toBe(false);
+        }
+        await bounded(session.trigger("automatic"));
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("declines coordinator work without a session trigger or with a different snapshot", async () => {
+    const h = setup();
+    let orphan!: () => Promise<void>;
+    const generate = vi.spyOn(edits, "generateNextEdits");
+    const create = lifecycleModule.createForegroundCoordinator;
+    vi.spyOn(lifecycleModule, "createForegroundCoordinator").mockImplementation((host) => {
+      const coordinator = create({
+        ...host,
+        request: (intent, snapshot, signal) =>
+          host.request(intent, { ...snapshot, version: snapshot.version + 1 }, signal),
+      });
+      orphan = () => coordinator.trigger("automatic");
+      return coordinator;
+    });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await orphan();
+      await session.trigger("manual");
+      expect(generate).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("ignores a superseded stream when a new document request is active", async () => {
+    const h = setup();
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const fragments: ((delta: string) => void)[] = [];
+    const finishes: ((result: providerModule.ProviderOutcome) => void)[] = [];
+    let enteredSecond!: () => void, enteredFirst!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      enteredFirst = resolve;
+    });
+    const secondStarted = new Promise<void>((resolve) => {
+      enteredSecond = resolve;
+    });
+    const request = vi.fn<providerModule.ModelProvider["request"]>(
+      (_prompt, _signal, _observer, onDelta) => {
+        if (!onDelta) throw new Error("Expected streamed next-edit request");
+        fragments.push(onDelta);
+        (fragments.length === 1 ? enteredFirst : enteredSecond)();
+        return new Promise((resolve) => {
+          finishes.push(resolve);
+        });
+      },
+    );
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const old = session.trigger("manual");
+      await bounded(firstStarted);
+      h.document.text = "alpha beta!";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 10, rangeLength: 0, text: "!" }],
+      });
+      await bounded(old);
+      const current = session.trigger("manual");
+      await bounded(secondStarted);
+      const next = { kind: "edit", anchor: "beta", occurrence: 0, replacement: "BETA" };
+      fragments[1]!(`{"edits":[${JSON.stringify(next)}`);
+      await bounded(current);
+      fragments[0]!(
+        '{"edits":[{"kind":"edit","anchor":"missing","occurrence":0,"replacement":"x"}',
+      );
+      finishes[0]!({ status: "completed", text: '{"edits":[]}' });
+      expect(
+        await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+      ).toBe(true);
+      finishes[1]!({ status: "completed", text: JSON.stringify({ edits: [next] }) });
+      expect(h.document.text).toBe("alpha BETA!");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("discards a sequence when a different preview is accepted on the same snapshot", async () => {
+    const h = setup();
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const first = { kind: "edit", anchor: "alpha", occurrence: 0, replacement: "ALPHA" };
+    const second = { kind: "edit", anchor: "ALPHA beta", occurrence: 0, replacement: "ALPHA BETA" };
+    let emit!: (delta: string) => void, finish!: (result: providerModule.ProviderOutcome) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const request = vi.fn<providerModule.ModelProvider["request"]>(
+      (_prompt, _signal, _observer, onDelta) => {
+        if (!onDelta) throw new Error("Expected streamed next-edit request");
+        emit = onDelta;
+        entered();
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const work = session.trigger("manual");
+      await bounded(started);
+      emit(`{"edits":[${JSON.stringify(first)}`);
+      await bounded(work);
+      expect(session.publish(session.snapshot()!, { start: 6, end: 10, text: "BETA" })).toBe(true);
+      expect(
+        await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+      ).toBe(true);
+      emit(`,${JSON.stringify(second)}`);
+      finish({ status: "completed", text: JSON.stringify({ edits: [first, second] }) });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(
+        await bounded(Promise.resolve(h.commands.get("openaiNextEdit.acceptSuggestion")!())),
+      ).toBe(false);
+      expect(h.document.text).toBe("alpha BETA");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("publishes streamed next edits before completion and accepts them against successive documents", async () => {
+    const h = setup();
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: { line: 0, character: 0 }, end: cursor };
+    const first = { kind: "edit", anchor: "alpha", occurrence: 0, replacement: "ALPHA" };
+    const second = { kind: "edit", anchor: "ALPHA beta", occurrence: 0, replacement: "ALPHA BETA" };
+    let emit!: (delta: string) => void;
+    let finish!: (result: { status: "completed"; text: string }) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const request = vi.fn<providerModule.ModelProvider["request"]>(
+      (_prompt, _signal, _observe, onDelta) => {
+        if (!onDelta) throw new Error("Expected streamed next-edit request");
+        emit = onDelta;
+        entered();
+        return new Promise<{ status: "completed"; text: string }>((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const work = h.commands.get("openaiNextEdit.requestSuggestion")!();
+      await bounded(started);
+      emit(`{"edits":[${JSON.stringify(first)}`);
+      await bounded(Promise.resolve(work));
+      expect(
+        h.editProvider.provideInlineCompletionItems(
+          h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toHaveLength(1);
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+      expect(h.document.text).toBe("ALPHA beta");
+      await session.trigger("automatic");
+      expect(request).toHaveBeenCalledOnce();
+      emit(`,${JSON.stringify(second)}`);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+      expect(h.document.text).toBe("ALPHA BETA");
+      finish({ status: "completed", text: JSON.stringify({ edits: [first, second] }) });
+      expect(request).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each([
+    "dismissal",
+    "typing",
+    "stale",
+    "provider failure",
+    "failure after acceptance",
+    "cursor changes after acceptance",
+    "editor disappears during acceptance",
+    "invalid follower",
+    "suppressed follower",
+  ] as const)("discards streamed steps after %s", async (reason) => {
+    const h = setup();
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: { line: 0, character: 0 }, end: cursor };
+    const first = { kind: "edit", anchor: "alpha", occurrence: 0, replacement: "ALPHA" };
+    const second = {
+      kind: "edit",
+      anchor: "ALPHA beta",
+      occurrence: 0,
+      replacement: "ALPHA BETA",
+    };
+    let emit!: (delta: string) => void;
+    let finish!: (result: providerModule.ProviderOutcome) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const request = vi.fn<providerModule.ModelProvider["request"]>(
+      (_prompt, _signal, _observe, onDelta) => {
+        if (!onDelta) throw new Error("Expected streamed next-edit request");
+        emit = onDelta;
+        entered();
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({
+      request,
+      dispose: vi.fn(),
+    });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      const work = h.commands.get("openaiNextEdit.requestSuggestion")!();
+      await bounded(started);
+      emit(`{"edits":[${JSON.stringify(first)}`);
+      await bounded(Promise.resolve(work));
+      if (
+        reason === "failure after acceptance" ||
+        reason === "cursor changes after acceptance" ||
+        reason === "editor disappears during acceptance" ||
+        reason === "invalid follower" ||
+        reason === "suppressed follower"
+      ) {
+        if (reason === "editor disappears during acceptance") {
+          const edit = h.editor.edit;
+          h.editor.edit = async (callback) => {
+            const result = await edit(callback);
+            h.api.window.activeTextEditor = undefined;
+            return result;
+          };
+        }
+        const accepted = await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        if (reason !== "editor disappears during acceptance") expect(accepted).toBe(true);
+        if (reason === "cursor changes after acceptance") {
+          const moved = { line: 0, character: 0 };
+          h.editor.selection = { active: moved, start: moved, end: moved };
+        }
+        const follower =
+          reason === "invalid follower"
+            ? { ...second, anchor: "missing" }
+            : reason === "suppressed follower"
+              ? { ...second, replacement: second.anchor }
+              : second;
+        emit(`,${JSON.stringify(follower)}`);
+        await Promise.resolve();
+        finish(
+          reason === "failure after acceptance"
+            ? { status: "transport_error" }
+            : { status: "completed", text: JSON.stringify({ edits: [first, follower] }) },
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+        expect(h.document.text).toBe("ALPHA beta");
+        return;
+      }
+      if (reason === "dismissal") {
+        const [item] = h.editProvider.provideInlineCompletionItems(
+          h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        );
+        await h.commands.get("openaiNextEdit.dismissSuggestion")!();
+        expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+          "editor.action.inlineSuggest.hide",
+        );
+        h.commands.get(item.command.command)!(...item.command.arguments);
+      } else if (reason === "typing" || reason === "stale") {
+        h.document.text = "alpha beta!";
+        h.document.version++;
+        if (reason === "typing")
+          h.changes.fire({
+            document: h.document,
+            contentChanges: [{ rangeOffset: 10, rangeLength: 0, text: "!" }],
+          });
+      } else {
+        finish({ status: "transport_error" });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      emit(`,${JSON.stringify(second)}`);
+      if (reason !== "provider failure")
+        finish({ status: "completed", text: JSON.stringify({ edits: [first, second] }) });
+      await Promise.resolve();
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+      expect(h.document.text).toBe(
+        reason === "typing" || reason === "stale" ? "alpha beta!" : "alpha beta",
+      );
+    } finally {
+      session.dispose();
+    }
   });
 
   it.each([
@@ -1138,6 +1883,85 @@ describe("extension editor boundary", () => {
     }
   });
 
+  it("does not dispatch after an anticipation observer invalidates the request", async () => {
+    const h = setup();
+    h.settings.anticipation = true;
+    const cursor = { line: 0, character: 3 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn<providerModule.ModelProvider["request"]>();
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    let invalidated = false;
+    const session = createExtensionSession(h.api, h.context, {
+      observeDiagnostic: (event) => {
+        if (event.stage === "anticipation" && event.reason === "cache-miss") {
+          invalidated = true;
+          const moved = { line: 0, character: 4 };
+          h.editor.selection = { active: moved, start: moved, end: moved };
+          h.selection.fire({ textEditor: h.editor });
+        }
+      },
+    });
+    try {
+      await bounded(session.trigger("automatic"));
+      expect(invalidated).toBe(true);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("owns a streamed context-exit retrigger and permits later automatic work after dismissal", async () => {
+    const h = setup();
+    h.settings.retriggerOnContextExit = true;
+    h.settings.contextExitDelayMs = 50;
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const next = { kind: "edit", anchor: "beta", occurrence: 0, replacement: "BETA" };
+    let emit!: (delta: string) => void, finish!: (result: providerModule.ProviderOutcome) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const request = vi
+      .fn<providerModule.ModelProvider["request"]>()
+      .mockImplementationOnce((_prompt, _signal, _observer, onDelta) => {
+        if (!onDelta) throw new Error("Expected streamed next-edit request");
+        emit = onDelta;
+        entered();
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      })
+      .mockResolvedValue({ status: "completed", text: '{"edits":[]}' });
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      expect(session.publish(session.snapshot()!, { start: 5, end: 5, text: "!" })).toBe(true);
+      const moved = { line: 0, character: 6 };
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      await Promise.all(h.selection.fire({ textEditor: h.editor }));
+      await bounded(started);
+      expect(request).toHaveBeenCalledTimes(1);
+      emit(`{"edits":[${JSON.stringify(next)}`);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(
+        h.editProvider.provideInlineCompletionItems(
+          h.document,
+          moved,
+          {},
+          { isCancellationRequested: false },
+        ),
+      ).toHaveLength(1);
+      await h.commands.get("openaiNextEdit.dismissSuggestion")!();
+      finish({ status: "completed", text: JSON.stringify({ edits: [next] }) });
+      await session.trigger("automatic");
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      session.dispose();
+    }
+  });
+
   it("invalidates a suggestion on document close or active-editor change", async () => {
     for (const eventName of ["closed", "active"] as const) {
       const h = setup();
@@ -1246,7 +2070,9 @@ describe("extension editor boundary", () => {
       const output =
         route === "continuation"
           ? "42"
-          : JSON.stringify({ kind: "edit", anchor: "old", occurrence: 0, replacement: "new" });
+          : JSON.stringify({
+              edits: [{ kind: "edit", anchor: "old", occurrence: 0, replacement: "new" }],
+            });
       const fetch = vi.fn().mockResolvedValue(
         new Response(
           JSON.stringify({
@@ -1396,10 +2222,12 @@ describe("extension editor boundary", () => {
                   {
                     type: "output_text",
                     text: JSON.stringify({
-                      kind: "edit",
-                      anchor,
-                      occurrence: 0,
-                      replacement: added + anchor,
+                      edit: {
+                        kind: "edit",
+                        anchor,
+                        occurrence: 0,
+                        replacement: added + anchor,
+                      },
                     }),
                   },
                 ],
@@ -1721,10 +2549,14 @@ describe("extension editor boundary", () => {
                   {
                     type: "output_text",
                     text: JSON.stringify({
-                      kind: "edit",
-                      anchor,
-                      occurrence: 0,
-                      replacement: `${importLine}\n${anchor}`,
+                      edits: [
+                        {
+                          kind: "edit",
+                          anchor,
+                          occurrence: 0,
+                          replacement: `${importLine}\n${anchor}`,
+                        },
+                      ],
                     }),
                   },
                 ],
@@ -2068,7 +2900,7 @@ describe("extension editor boundary", () => {
   });
 
   it.each([
-    ['{"kind":"no_edit"}', 200, "no-edit"],
+    ['{"edits":[]}', 200, "no-edit"],
     ["unused", 500, "transport-error"],
   ] as const)("reports next-edit provider outcome %s", async (output, status, reason) => {
     const h = setup();
@@ -2369,10 +3201,14 @@ describe("extension editor boundary", () => {
       active: { line: 0, character: 3 },
     };
     const output = JSON.stringify({
-      kind: "edit",
-      anchor: "old",
-      occurrence: 0,
-      replacement: "old",
+      edits: [
+        {
+          kind: "edit",
+          anchor: "old",
+          occurrence: 0,
+          replacement: "old",
+        },
+      ],
     });
     const body = {
       status: "completed",
@@ -2411,7 +3247,7 @@ describe("extension editor boundary", () => {
           type: "message",
           role: "assistant",
           status: "completed",
-          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+          content: [{ type: "output_text", text: '{"edits":[]}' }],
         },
       ],
     };
@@ -2526,7 +3362,7 @@ describe("extension editor boundary", () => {
   it("reports an independently cancelled next-edit provider without logging failure", async () => {
     const h = setup();
     const method = vi
-      .spyOn(edits, "generateNextEdit")
+      .spyOn(edits, "generateNextEdits")
       .mockResolvedValue({ status: "provider_failure", providerStatus: "cancelled" });
     const session = createExtensionSession(h.api, h.context);
     try {
@@ -3403,7 +4239,11 @@ describe("extension editor boundary", () => {
     const fetch = vi
       .fn()
       .mockResolvedValueOnce(
-        envelope(JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" })),
+        envelope(
+          JSON.stringify({
+            edits: [{ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }],
+          }),
+        ),
       )
       .mockImplementationOnce(async () => {
         started();
@@ -3676,7 +4516,7 @@ describe("extension editor boundary", () => {
           type: "message",
           role: "assistant",
           status: "completed",
-          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+          content: [{ type: "output_text", text: '{"edits":[]}' }],
         },
       ],
     };
@@ -3837,7 +4677,7 @@ describe("extension editor boundary", () => {
           type: "message",
           role: "assistant",
           status: "completed",
-          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+          content: [{ type: "output_text", text: '{"edits":[]}' }],
         },
       ],
     };
@@ -4222,7 +5062,7 @@ describe("extension editor boundary", () => {
           type: "message",
           role: "assistant",
           status: "completed",
-          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+          content: [{ type: "output_text", text: '{"edits":[]}' }],
         },
       ],
     };
@@ -4311,17 +5151,17 @@ describe("extension editor boundary", () => {
       const fetch = vi
         .fn()
         .mockResolvedValueOnce(
-          envelope({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }),
+          envelope({ edits: [{ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }] }),
         )
         .mockImplementationOnce(async () => {
           entered();
           return envelope(
             hasEdit
-              ? { kind: "edit", anchor: "next", occurrence: 0, replacement: "later" }
-              : { kind: "no_edit" },
+              ? { edit: { kind: "edit", anchor: "next", occurrence: 0, replacement: "later" } }
+              : { edit: null },
           );
         })
-        .mockResolvedValue(envelope({ kind: "no_edit" }));
+        .mockResolvedValue(envelope({ edits: [] }));
       vi.stubGlobal("fetch", fetch);
       const session = createExtensionSession(h.api, h.context);
       try {
@@ -4811,7 +5651,11 @@ describe("extension editor boundary", () => {
     const fetch = vi
       .fn()
       .mockResolvedValueOnce(
-        envelope(JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" })),
+        envelope(
+          JSON.stringify({
+            edits: [{ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }],
+          }),
+        ),
       )
       .mockImplementationOnce(async () => {
         entered();
@@ -4894,7 +5738,7 @@ describe("extension editor boundary", () => {
           type: "message",
           role: "assistant",
           status: "completed",
-          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+          content: [{ type: "output_text", text: '{"edits":[]}' }],
         },
       ],
     };
@@ -6425,7 +7269,9 @@ describe("extension editor boundary", () => {
         );
       const first = envelope({
         type: "output_text",
-        text: JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }),
+        text: JSON.stringify({
+          edits: [{ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }],
+        }),
       });
       const second =
         outcome === "refusal"
@@ -6434,13 +7280,15 @@ describe("extension editor boundary", () => {
               type: "output_text",
               text:
                 outcome === "no-edit"
-                  ? '{"kind":"no_edit"}'
+                  ? '{"edit":null}'
                   : outcome === "suppressed"
                     ? JSON.stringify({
-                        kind: "edit",
-                        anchor: "next",
-                        occurrence: 0,
-                        replacement: "next",
+                        edit: {
+                          kind: "edit",
+                          anchor: "next",
+                          occurrence: 0,
+                          replacement: "next",
+                        },
                       })
                     : "invalid json",
             });
@@ -6568,7 +7416,9 @@ describe("extension editor boundary", () => {
         );
       const first = envelope({
         type: "output_text",
-        text: JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }),
+        text: JSON.stringify({
+          edits: [{ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }],
+        }),
       });
       const second =
         reason === "refusal"
@@ -6686,7 +7536,9 @@ describe("extension editor boundary", () => {
           content: [
             {
               type: "output_text",
-              text: JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }),
+              text: JSON.stringify({
+                edits: [{ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }],
+              }),
             },
           ],
         },
@@ -7391,10 +8243,14 @@ describe("extension editor boundary", () => {
       moved = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
     const output = JSON.stringify({
-      kind: "edit",
-      anchor: "",
-      occurrence: 0,
-      replacement: "a+b;",
+      edits: [
+        {
+          kind: "edit",
+          anchor: "",
+          occurrence: 0,
+          replacement: "a+b;",
+        },
+      ],
     });
     const fetch = vi.fn().mockResolvedValue(
       new Response(
@@ -7585,7 +8441,11 @@ describe("extension editor boundary", () => {
       const fetch = vi
         .fn()
         .mockResolvedValueOnce(
-          envelope(JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" })),
+          envelope(
+            JSON.stringify({
+              edits: [{ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }],
+            }),
+          ),
         )
         .mockImplementationOnce(async () => {
           ready();
@@ -7663,7 +8523,11 @@ describe("extension editor boundary", () => {
     const fetch = vi
       .fn()
       .mockResolvedValueOnce(
-        envelope(JSON.stringify({ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" })),
+        envelope(
+          JSON.stringify({
+            edits: [{ kind: "edit", anchor: "a", occurrence: 0, replacement: "a!" }],
+          }),
+        ),
       )
       .mockResolvedValueOnce(envelope("a+b;"));
     vi.stubGlobal("fetch", fetch);
@@ -8268,7 +9132,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+                    text: '{"edits":[{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}]}',
                   },
                 ],
               },
@@ -8930,7 +9794,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+                    text: '{"edits":[{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}]}',
                   },
                 ],
               },
@@ -8963,7 +9827,7 @@ describe("extension editor boundary", () => {
           content: [
             {
               type: "output_text",
-              text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+              text: '{"edits":[{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}]}',
             },
           ],
         },
@@ -9084,7 +9948,9 @@ describe("extension editor boundary", () => {
               content: [
                 {
                   type: "output_text",
-                  text: JSON.stringify({ kind: "edit", anchor: "x", occurrence: 0, replacement }),
+                  text: JSON.stringify({
+                    edits: [{ kind: "edit", anchor: "x", occurrence: 0, replacement }],
+                  }),
                 },
               ],
             },
@@ -9473,7 +10339,7 @@ describe("extension editor boundary", () => {
             content: [
               {
                 type: "output_text",
-                text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+                text: '{"edits":[{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}]}',
               },
             ],
           },
@@ -9818,7 +10684,7 @@ describe("extension editor boundary", () => {
             content: [
               {
                 type: "output_text",
-                text: '{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}',
+                text: '{"edits":[{"kind":"edit","anchor":"x","occurrence":0,"replacement":"z"}]}',
               },
             ],
           },
@@ -10197,7 +11063,7 @@ describe("extension editor boundary", () => {
           type: "message",
           role: "assistant",
           status: "completed",
-          content: [{ type: "output_text", text: '{"kind":"no_edit"}' }],
+          content: [{ type: "output_text", text: '{"edits":[]}' }],
         },
       ],
     };

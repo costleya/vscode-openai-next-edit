@@ -15,13 +15,32 @@ snapshot. The generator walks the active document's history backward from
 the exact captured text and projects the visible window through that chain.
 Deletions at ambiguous window edges contribute no outbound change text.
 
-The model returns one JSON object. `{"kind":"no_edit"}` is explicit abstention.
-An edit uses `kind: "edit"`, an exact `anchor` from the active window, its
+Both next-edit routes request strict JSON Schema output. A foreground response
+contains an `edits` array with up to three ordered edits. An empty array means
+abstention. A speculative response contains one `edit`, with `null` for
+abstention. The extension validates each proposed change against the document. An edit uses
+`kind: "edit"`, an exact `anchor` from the active window, its
 zero-based `occurrence`, and a `replacement`. Occurrences count literal
 matches from left to right, including overlapping matches. An empty
 replacement deletes the anchor. To insert at an edge, retain the anchor and
 add text on the appropriate side. An empty document permits an empty anchor
 at occurrence zero.
+
+Each sequence anchor and occurrence refers to the active window after all
+preceding sequence edits have been applied. Validation also projects those
+edits into the document and mutation history before checking the next one.
+The initial capture bounds the editable window; subsequent edits can only
+target that window as it evolves.
+
+The sequence generator can publish a validated complete object as a
+provisional callback before the response finishes. Its terminal result is
+authoritative: malformed or inconsistent final JSON, an invalid later edit,
+or a provider failure invalidates the remaining provisional sequence. A
+buffered transport emits edits after receiving the complete response. Foreground
+generation uses the sequence API; speculative generation continues to use the
+buffered single-edit API and is suppressed while a sequence owns follow-up. The host
+must discard queued steps when the user dismisses a suggestion, types a
+divergent change, or the expected document state becomes stale.
 
 Anchors match the captured document's literal line endings. Replacement LF
 is normalized to CRLF in CRLF documents. The generator rejects lone CR,

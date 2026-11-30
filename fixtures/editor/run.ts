@@ -7,19 +7,7 @@ import type { createExtensionSession } from "../../src/extension.js";
 import type { EditorSnapshot, SessionObservation } from "../../src/shared/contracts.js";
 import type { ForegroundEdit } from "../../src/lifecycle/index.js";
 import { actOnDisplayedInline } from "./inline.js";
-
-async function until(
-  predicate: () => boolean | Promise<boolean>,
-  description: string,
-  timeout = 10000,
-) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for ${description}`);
-}
+import { until } from "./until.js";
 
 function selectionChanged(
   editor: vscode.TextEditor,
@@ -133,7 +121,11 @@ async function runFixture(workspace: string) {
     session = create();
     const prior = requests;
     await vscode.commands.executeCommand("openaiNextEdit.requestSuggestion");
-    assert.equal(requests, prior + 1, "Recreated session must handle the command exactly once");
+    assert.equal(
+      requests,
+      prior + 1,
+      `Recreated session must handle the command exactly once; focused=${vscode.window.state.focused}; diagnostics=${JSON.stringify(diagnostics)}`,
+    );
     observations.push("dispose and recreate without duplicate command registration");
 
     result = (capture) => ({
@@ -280,6 +272,12 @@ async function runFixture(workspace: string) {
     await vscode.commands.executeCommand("editor.action.inlineSuggest.commit");
     assert.equal(document.getText(), afterUserEdit);
     observations.push("actual user edit invalidates a late request result");
+  } catch (error) {
+    fs.writeFileSync(
+      path.join(workspace, "fixture-diagnostics.json"),
+      JSON.stringify({ focused: vscode.window.state.focused, diagnostics }, null, 2),
+    );
+    throw error;
   } finally {
     session.dispose();
   }

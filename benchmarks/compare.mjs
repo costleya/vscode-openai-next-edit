@@ -100,19 +100,23 @@ function offlineResponse(scenario, intent) {
     text = scenario.id === "cal-continuation-01" ? " max);" : "<|no_completion|>";
   else if (scenario.id === "cal-nearby-01")
     text = JSON.stringify({
-      kind: "edit",
-      anchor: "if (items.length === 0)",
-      occurrence: 0,
-      replacement: "if (count === 0)",
+      edit: {
+        kind: "edit",
+        anchor: "if (items.length === 0)",
+        occurrence: 0,
+        replacement: "if (count === 0)",
+      },
     });
   else if (scenario.id === "cal-distant-01")
     text = JSON.stringify({
-      kind: "edit",
-      anchor: "const mode = 'compact';",
-      occurrence: 0,
-      replacement: "const mode = 'compact';",
+      edit: {
+        kind: "edit",
+        anchor: "const mode = 'compact';",
+        occurrence: 0,
+        replacement: "const mode = 'compact';",
+      },
     });
-  else text = JSON.stringify({ kind: "no_edit" });
+  else text = JSON.stringify({ edit: null });
   return Response.json({
     status: "completed",
     output: [

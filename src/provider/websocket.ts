@@ -15,12 +15,14 @@ export function createResponsesSocket() {
   let socket: WebSocket | undefined;
   let socketKey: string | undefined;
   let seenResponses = new Set<string>();
+  let seenItems = new Set<string>();
 
   function close() {
     const previous = socket;
     socket = undefined;
     socketKey = undefined;
     seenResponses = new Set();
+    seenItems = new Set();
     if (previous) previous.close();
   }
 
@@ -29,6 +31,7 @@ export function createResponsesSocket() {
     payload: Record<string, unknown>,
     signal: AbortSignal,
     onSend: () => void,
+    onTextDelta?: (delta: string) => void,
   ): Promise<SocketResult> {
     if (signal.aborted) return { kind: "error" };
     if (socketKey !== key) close();
@@ -48,6 +51,11 @@ export function createResponsesSocket() {
     return new Promise((resolve) => {
       let sent = false;
       let responseId: string | undefined;
+      let messageItem: { id: string; index: number } | undefined;
+      let textIdentity: string | undefined;
+      let text = "";
+      let textDone = false;
+      let sawDelta = false;
       const finish = (result: SocketResult, discard: boolean) => {
         current.removeEventListener("open", open);
         current.removeEventListener("message", message);
@@ -113,6 +121,96 @@ export function createResponsesSocket() {
           }
           return;
         }
+        if (onTextDelta && envelope.type === "response.output_item.added" && responseId) {
+          if (envelope.response_id !== undefined && envelope.response_id !== responseId) return;
+          const item = envelope.item;
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            finish({ kind: "malformed" }, true);
+            return;
+          }
+          const record = item as Record<string, unknown>;
+          if (record.type !== "message") return;
+          if (
+            typeof record.id !== "string" ||
+            !Number.isSafeInteger(envelope.output_index) ||
+            (envelope.output_index as number) < 0 ||
+            record.role !== "assistant"
+          ) {
+            finish({ kind: "malformed" }, true);
+            return;
+          }
+          if (seenItems.has(record.id)) return;
+          if (messageItem) {
+            finish({ kind: "malformed" }, true);
+            return;
+          }
+          seenItems.add(record.id);
+          messageItem = { id: record.id, index: envelope.output_index as number };
+          return;
+        }
+        if (
+          onTextDelta &&
+          (envelope.type === "response.output_text.delta" ||
+            envelope.type === "response.output_text.done")
+        ) {
+          if (
+            !responseId ||
+            (envelope.response_id !== undefined && envelope.response_id !== responseId)
+          )
+            return;
+          if (
+            typeof envelope.item_id === "string" &&
+            seenItems.has(envelope.item_id) &&
+            envelope.item_id !== messageItem?.id
+          )
+            return;
+          if (
+            !messageItem ||
+            envelope.item_id !== messageItem.id ||
+            envelope.output_index !== messageItem.index
+          ) {
+            finish({ kind: "malformed" }, true);
+            return;
+          }
+          if (
+            !Number.isSafeInteger(envelope.content_index) ||
+            (envelope.content_index as number) < 0
+          ) {
+            finish({ kind: "malformed" }, true);
+            return;
+          }
+          const identity = JSON.stringify([
+            envelope.item_id,
+            envelope.output_index,
+            envelope.content_index,
+          ]);
+          if ((textIdentity && identity !== textIdentity) || textDone) {
+            finish({ kind: "malformed" }, true);
+            return;
+          }
+          textIdentity = identity;
+          if (envelope.type === "response.output_text.delta") {
+            if (typeof envelope.delta !== "string") {
+              finish({ kind: "malformed" }, true);
+              return;
+            }
+            sawDelta = true;
+            text += envelope.delta;
+            try {
+              onTextDelta(envelope.delta);
+            } catch {
+              /* Observers cannot affect requests. */
+            }
+          } else {
+            if (typeof envelope.text !== "string" || (sawDelta && envelope.text !== text)) {
+              finish({ kind: "malformed" }, true);
+              return;
+            }
+            text = envelope.text;
+            textDone = true;
+          }
+          return;
+        }
         if (
           envelope.type === "response.completed" ||
           envelope.type === "response.incomplete" ||
@@ -123,6 +221,38 @@ export function createResponsesSocket() {
             return;
           }
           if (id !== responseId) return;
+          if (textIdentity && !textDone && envelope.type === "response.completed") {
+            finish({ kind: "malformed" }, true);
+            return;
+          }
+          if (textIdentity && envelope.type === "response.completed") {
+            const output = (response as Record<string, unknown>).output;
+            const item =
+              Array.isArray(output) && messageItem ? output[messageItem.index] : undefined;
+            const content =
+              item && typeof item === "object"
+                ? (item as Record<string, unknown>).content
+                : undefined;
+            const identity = JSON.parse(textIdentity) as [string, number, number];
+            const part = Array.isArray(content) ? content[identity[2]] : undefined;
+            if (
+              !Array.isArray(output) ||
+              output.filter(
+                (entry) => entry && typeof entry === "object" && entry.type === "message",
+              ).length !== 1 ||
+              !item ||
+              (item as Record<string, unknown>).id !== messageItem?.id ||
+              !Array.isArray(content) ||
+              content.length !== 1 ||
+              !part ||
+              typeof part !== "object" ||
+              (part as Record<string, unknown>).type !== "output_text" ||
+              (part as Record<string, unknown>).text !== text
+            ) {
+              finish({ kind: "malformed" }, true);
+              return;
+            }
+          }
           if (envelope.type !== "response.failed") {
             finish({ kind: "response", data: response }, false);
             return;

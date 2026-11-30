@@ -6,8 +6,12 @@ cursor completion and `gpt-6.1-terra` for next edits, including anticipated
 requests. Both use Fast mode (`service_tier: "fast"`). A request can select a
 model; a `model` passed when creating the provider overrides request selection.
 Selected models must support reasoning effort `none` and Fast mode.
-The request disables streaming and response storage. The provider reads
-the complete response before returning any text.
+Response storage is disabled. Foreground next edits can consume incremental
+output from the Responses WebSocket, so a complete validated edit can reach the
+editor before the response finishes. The final provider outcome includes the
+complete response. Both next-edit routes use Responses API Structured Outputs
+with a strict schema in `text.format`. Cursor completion uses plain text.
+Cursor completion and the HTTPS fallback consume completed responses.
 
 The extension supplies a credential getter backed by its configured settings or
 the inherited environment. The provider reads the credential when a request
@@ -28,6 +32,13 @@ recognizing a valid no-edit result. Provider outcomes expose token and cache
 counts when available. Failure outcomes expose a typed category and, where
 applicable, the HTTP status. Avoid logging the returned text, prompt, credential,
 or upstream error body.
+
+The optional fourth argument to `request(input, signal, observer, onTextDelta)`
+receives fragments of the assistant's output text over the WebSocket. A fragment
+can end inside a JSON string. Next-edit callers assemble and validate a whole
+edit before offering it, then retire any outstanding previews if the stream
+fails. The terminal response remains authoritative. Callers also handle a
+completed response with no preceding deltas, including an HTTPS fallback.
 
 Live project access and effective service tier require verification with an
 authorized API credential.

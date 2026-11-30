@@ -28,7 +28,7 @@ import {
   type DiagnosticScope,
   type DiagnosticReason,
 } from "../diagnostics";
-import { generateNextEdit } from "../edits";
+import { generateNextEdit, generateNextEdits, minimalChange, type NextEdit } from "../edits";
 import {
   HistoryTracker,
   type HistoryRecord,
@@ -135,7 +135,12 @@ export function createSession(
   }
   let scope: DiagnosticScope | undefined;
   let pendingTrigger:
-    | { snapshot: EditorSnapshot; scope: DiagnosticScope; promise: Promise<void> }
+    | {
+        snapshot: EditorSnapshot;
+        scope: DiagnosticScope;
+        promise: Promise<void>;
+        sequence?: Sequence;
+      }
     | undefined;
   let previewScope: DiagnosticScope | undefined;
   let publicationScope: DiagnosticScope | undefined;
@@ -593,28 +598,33 @@ export function createSession(
   const providerFor = (
     diagnostic?: DiagnosticScope,
   ): Pick<ReturnType<typeof createModelProvider>, "request"> => ({
-    request: async (request, signal) => {
+    request: async (request, signal, _observer, onTextDelta) => {
       const credential = credentials.acquire();
       if (!credential) return { status: "authentication" };
-      const result = await transport!.request(request, signal, (observation) => {
-        if (observation.dispatchAttempts > 0) {
-          const recorded =
-            observation.dispatchedAtMs !== undefined &&
-            diagnostic?.recordAt("request-start", observation.dispatchedAtMs, {
-              requestCount: observation.dispatchAttempts,
-            });
-          if (!recorded)
-            diagnostic?.record("validation", { requestCount: observation.dispatchAttempts });
-          if (observation.status === "completed") {
-            diagnostic?.record("response-usable", observation.usage);
-          } else if (observation.usage) {
-            diagnostic?.record("validation", {
-              reason: providerReason(observation.status),
-              ...observation.usage,
-            });
+      const result = await transport!.request(
+        request,
+        signal,
+        (observation) => {
+          if (observation.dispatchAttempts > 0) {
+            const recorded =
+              observation.dispatchedAtMs !== undefined &&
+              diagnostic?.recordAt("request-start", observation.dispatchedAtMs, {
+                requestCount: observation.dispatchAttempts,
+              });
+            if (!recorded)
+              diagnostic?.record("validation", { requestCount: observation.dispatchAttempts });
+            if (observation.status === "completed") {
+              diagnostic?.record("response-usable", observation.usage);
+            } else if (observation.usage) {
+              diagnostic?.record("validation", {
+                reason: providerReason(observation.status),
+                ...observation.usage,
+              });
+            }
           }
-        }
-      });
+        },
+        onTextDelta,
+      );
       if (result.status === "authentication")
         credentials.reportAuthenticationFailure(credential.revision);
       return result;
@@ -650,6 +660,90 @@ export function createSession(
     return result;
   }
   let acceptance: ReturnType<typeof createAcceptanceController>;
+  type Sequence = {
+    controller: AbortController;
+    origin: ForegroundSnapshot;
+    steps: { before: string; edit: NextEdit }[];
+    accepted: number;
+    completed: boolean;
+    publishing: boolean;
+    firstPresented: boolean;
+    firstDelivered: boolean;
+    predecessor?: ForegroundSnapshot;
+    resolveFirst?: (value: ForegroundEdit | undefined) => void;
+    stamps: readonly ClosedStamp[] | undefined;
+  };
+  let sequence: Sequence | undefined;
+  function discardSequence(owner?: Sequence) {
+    if (owner && sequence !== owner) return;
+    const previous = sequence;
+    sequence = undefined;
+    previous?.controller.abort();
+    previous?.resolveFirst?.(undefined);
+  }
+  function invalidateSequence(owner: Sequence) {
+    if (sequence === owner) acceptance.invalidate();
+  }
+  function discardOwnedSequence(owner: Sequence | undefined) {
+    if (owner) discardSequence(owner);
+  }
+  function publishSequenceStep(owner: Sequence) {
+    if (sequence !== owner || owner.accepted === 0 || current || owner.publishing) return;
+    if (!freshClosed(owner.stamps)) {
+      discardSequence();
+      return;
+    }
+    const step = owner.steps[owner.accepted];
+    if (!step) {
+      if (owner.completed) {
+        sequence = undefined;
+        const accepted = owner.predecessor!;
+        const epoch = invalidationEpoch;
+        setTimeout(() => {
+          if (
+            epoch === invalidationEpoch &&
+            !sequence &&
+            isSameForegroundSnapshot(accepted, snapshot())
+          )
+            void anticipation.speculate();
+        }, 0);
+      }
+      return;
+    }
+    const live = snapshot();
+    if (
+      !live ||
+      !isSameForegroundSnapshot(owner.predecessor!, live) ||
+      live.uri !== step.edit.uri ||
+      live.version !== step.edit.version ||
+      live.text !== step.before
+    ) {
+      discardSequence();
+      return;
+    }
+    owner.publishing = true;
+    void recognizeMissingImport(live, step.edit, owner.controller.signal)
+      .then((edit) => {
+        owner.publishing = false;
+        if (sequence !== owner) return;
+        const change = minimalChange(edit.start, live.text.slice(edit.start, edit.end), edit.text);
+        const changed = {
+          start: change.start,
+          end: change.start + change.removedText.length,
+          text: change.insertedText,
+        };
+        if (
+          !isSameForegroundSnapshot(live, snapshot()) ||
+          !freshClosed(owner.stamps) ||
+          !acceptance.allowsAutomatic(changed, live) ||
+          !publishCandidate(live, edit, undefined, owner.stamps)
+        )
+          discardSequence();
+      })
+      .catch(() => {
+        discardSequence(owner);
+      });
+  }
   let foregroundRequests = 0;
   let speculativeOrigin:
     | { key: string; scope: DiagnosticScope; state: { continuation: boolean } }
@@ -1055,9 +1149,12 @@ export function createSession(
       if (!config().get("retriggerOnContextExit", false)) return "off";
       return config().get<number>("contextExitDelayMs", 1500);
     },
+    contextExitTrigger: () => {
+      void trigger("automatic");
+    },
     context: async (s, signal) => {
-      const attempt = scope ?? beginScope("automatic");
-      if (!scope) attempt.record("eligibility", { reason: "eligible" });
+      const attempt = pendingTrigger?.scope;
+      if (!attempt) return undefined;
       attemptScopes.set(s, attempt);
       signal.addEventListener(
         "abort",
@@ -1097,6 +1194,7 @@ export function createSession(
         intent.diagnostic?.record("anticipation", {
           reason: usableSpeculation ? "reused" : speculative ? "suppressed" : "cache-miss",
         });
+      if (signal.aborted) return undefined;
       if (speculative && !usableSpeculation) return undefined;
       if (usableSpeculation) {
         let edit: ForegroundEdit | undefined;
@@ -1115,6 +1213,7 @@ export function createSession(
       foregroundRequests++;
       anticipation.foregroundStarted();
       let failed = false;
+      let requestSequence: Sequence | undefined;
       try {
         let edit: ForegroundEdit | undefined;
         let reason: DiagnosticReason = "no-edit";
@@ -1144,7 +1243,37 @@ export function createSession(
             if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
           }
         } else {
-          const result = await generateNextEdit(
+          const attempt = pendingTrigger;
+          if (!attempt || signal.aborted || !isSameForegroundSnapshot(attempt.snapshot, s))
+            return undefined;
+          discardSequence();
+          const owner: Sequence = {
+            controller: new AbortController(),
+            origin: s,
+            steps: [],
+            accepted: 0,
+            completed: false,
+            publishing: false,
+            firstPresented: false,
+            firstDelivered: false,
+            stamps: contextStamps.get(intent.context),
+          };
+          sequence = owner;
+          requestSequence = owner;
+          attempt.sequence = owner;
+          let resolveFirst!: (value: ForegroundEdit | undefined) => void;
+          const first = new Promise<ForegroundEdit | undefined>((resolve) => {
+            resolveFirst = resolve;
+          });
+          owner.resolveFirst = resolveFirst;
+          const abort = () => {
+            discardSequence(owner);
+            resolveFirst(undefined);
+          };
+          signal.addEventListener("abort", abort, { once: true });
+          let before = s.text;
+          foregroundRequests++;
+          void generateNextEdits(
             {
               snapshot: {
                 uri: s.uri,
@@ -1157,24 +1286,71 @@ export function createSession(
               history: intent.records,
             },
             providerFor(intent.diagnostic),
-            signal,
-          );
-          if (result.status === "edit") edit = await recognizeMissingImport(s, result.edit, signal);
-          else if (result.status === "provider_failure") {
-            reason = providerReason(result.providerStatus);
-            failed = result.providerStatus !== "cancelled";
-            if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
-          } else if (result.status === "suppressed") reason = "suppressed";
-          else if (result.status === "invalid") reason = "invalid-response";
+            (next) => {
+              if (sequence !== owner) return;
+              owner.steps.push({ before, edit: next });
+              before = before.slice(0, next.start) + next.text + before.slice(next.end);
+              if (owner.steps.length === 1) {
+                void recognizeMissingImport(s, next, owner.controller.signal)
+                  .then((recognized) => {
+                    if (sequence === owner) {
+                      owner.firstDelivered = true;
+                      resolveFirst(recognized);
+                    }
+                  })
+                  .catch(() => {
+                    invalidateSequence(owner);
+                    resolveFirst(undefined);
+                  });
+              } else if (owner.accepted > 0) queueMicrotask(() => publishSequenceStep(owner));
+            },
+            owner.controller.signal,
+            (failure) => {
+              if (sequence === owner) {
+                reason = failure.status === "suppressed" ? "suppressed" : "invalid-response";
+                if (owner.firstDelivered) intent.diagnostic?.record("validation", { reason });
+                acceptance.invalidate();
+              }
+            },
+          )
+            .then((result) => {
+              if (sequence !== owner) return;
+              owner.completed = true;
+              if (result.status !== "completed") {
+                if (result.status === "provider_failure") {
+                  reason = providerReason(result.providerStatus);
+                  failed = result.providerStatus !== "cancelled";
+                  if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
+                } else if (result.status === "suppressed") reason = "suppressed";
+                else if (result.status === "invalid") reason = "invalid-response";
+                if (owner.firstDelivered) intent.diagnostic?.record("validation", { reason });
+                resolveFirst(undefined);
+                if (owner.steps.length) acceptance.invalidate();
+                else discardSequence();
+              }
+            })
+            .catch(() => {
+              invalidateSequence(owner);
+              resolveFirst(undefined);
+            })
+            .finally(() => {
+              signal.removeEventListener("abort", abort);
+              foregroundRequests--;
+              if (sequence === owner && owner.completed && owner.accepted > 0)
+                queueMicrotask(() => publishSequenceStep(owner));
+            });
+          edit = await first;
         }
         const result: SuggestionResult = edit ? { kind: "edit", edit } : { kind: "no-suggestion" };
         const allowed =
           result.kind === "edit" &&
           (intent.kind === "manual" || acceptance.allowsAutomatic(result.edit, s));
+        if (!allowed) discardOwnedSequence(requestSequence);
         intent.diagnostic?.record("validation", {
           reason: result.kind === "edit" ? (allowed ? "success" : "suppressed") : reason,
         });
         if (result.kind === "edit" && allowed && !freshClosed(contextStamps.get(intent.context))) {
+          discardOwnedSequence(requestSequence);
           recordInvalidation(intent.diagnostic, "stale");
           return undefined;
         }
@@ -1228,6 +1404,13 @@ export function createSession(
       void v.commands.executeCommand("setContext", ACCEPTANCE_CONTEXT, true);
       if (edit.start === s.cursor && edit.end === s.cursor) inline.present(edit, s);
       else preview.present(edit, s);
+      if (
+        sequence &&
+        token &&
+        isSameForegroundSnapshot(sequence.origin, s) &&
+        current === presented
+      )
+        sequence.firstPresented = true;
       if (current === presented) previewScope?.record("provider-handoff");
     },
     clear: () => {
@@ -1331,6 +1514,7 @@ export function createSession(
   acceptance = createAcceptanceController({
     snapshot,
     accept: async () => {
+      const sequenceOwner = sequence;
       commandCandidate = nativeCandidate;
       commandStamps = previewStamps;
       commandStampGeneration++;
@@ -1344,13 +1528,20 @@ export function createSession(
           acceptingCommand = false;
         }
         const ok = await pending;
-        if (!ok || appliedVersion === undefined) recordInvalidation(acceptedScope, "stale");
+        if (!ok || appliedVersion === undefined) {
+          discardOwnedSequence(sequenceOwner);
+          recordInvalidation(acceptedScope, "stale");
+        }
         return ok && appliedVersion !== undefined ? { version: appliedVersion } : false;
+      } catch (error) {
+        discardOwnedSequence(sequenceOwner);
+        throw error;
       } finally {
         commandCandidate = undefined;
       }
     },
     invalidate: () => {
+      if (!acknowledgingNative) discardSequence();
       invalidationEpoch++;
       automaticIntent = undefined;
       const pending = pendingTrigger;
@@ -1372,6 +1563,30 @@ export function createSession(
     publishQueued: (candidate) =>
       publishCandidate(candidate.snapshot, candidate.edit, undefined, commandStamps),
     outcome: (outcome) => {
+      if (outcome.kind === "accepted" && sequence) {
+        const owner = sequence;
+        const step = owner.steps[owner.accepted];
+        const change = outcome.record.changes[0];
+        if (
+          !step ||
+          outcome.record.fileId !== step.edit.uri ||
+          outcome.record.beforeText !== step.before ||
+          change.offset !== step.edit.start ||
+          change.removedText !== step.edit.expectedText ||
+          change.insertedText !== step.edit.text
+        ) {
+          discardSequence();
+          return;
+        }
+        owner.accepted++;
+        owner.predecessor = snapshot();
+        if (!owner.predecessor) {
+          discardSequence();
+          return;
+        }
+        queueMicrotask(() => publishSequenceStep(owner));
+        return;
+      }
       if (outcome.kind === "accepted" && !suppressAcceptanceSpeculation) {
         const epoch = invalidationEpoch;
         const accepted = snapshot();
@@ -1498,6 +1713,7 @@ export function createSession(
       return;
     }
     const acceptedScope = evidence.diagnostic;
+    const sequenceOwner = sequence;
     const after = snapshot();
     nativeEvidence = undefined;
     nativeItem = undefined;
@@ -1520,7 +1736,10 @@ export function createSession(
         suppressAcceptanceSpeculation = false;
         if (commandStampGeneration === stampGeneration) commandStamps = previousStamps;
       }
-      if (!accepted) recordInvalidation(acceptedScope, "stale");
+      if (!accepted || staleContext) {
+        discardOwnedSequence(sequenceOwner);
+        if (!accepted) recordInvalidation(acceptedScope, "stale");
+      }
       if (accepted && evidence.receipt && evidence.tracker.classifyAssistant(evidence.receipt)) {
         historyRevision++;
       }
@@ -1543,7 +1762,11 @@ export function createSession(
         if (owner !== undefined && commandStampGeneration === owner) commandStamps = undefined;
       }
     }),
-    v.commands.registerCommand(ACCEPTANCE_COMMANDS.dismiss, () => acceptance.dismiss()),
+    v.commands.registerCommand(ACCEPTANCE_COMMANDS.dismiss, async () => {
+      const dismissed = acceptance.dismiss();
+      if (dismissed) await v.commands.executeCommand("editor.action.inlineSuggest.hide");
+      return dismissed;
+    }),
     v.commands.registerCommand("openaiNextEdit.navigateSuggestion", () => {
       return preview.navigate();
     }),
@@ -2070,14 +2293,7 @@ export function createSession(
     }, delay);
   }
   function trigger(kind: TriggerKind) {
-    if (kind === "manual") {
-      invalidationEpoch++;
-      automaticIntent = undefined;
-      clearTimeout(debounce);
-      debounce = undefined;
-      documentSelectionPending = undefined;
-      pendingReuse = undefined;
-    }
+    if (kind === "automatic" && sequence) return Promise.resolve();
     if (nativeEvidence) acceptance.invalidate();
     if (
       v.window.activeTextEditor &&
@@ -2092,6 +2308,22 @@ export function createSession(
       isSameForegroundSnapshot(currentSnapshot, pendingTrigger.snapshot)
     )
       return pendingTrigger.promise;
+    if (
+      kind === "manual" &&
+      eligible &&
+      current &&
+      isSameForegroundSnapshot(currentSnapshot, current.snapshot)
+    )
+      return Promise.resolve();
+    if (kind === "manual") {
+      discardSequence();
+      invalidationEpoch++;
+      automaticIntent = undefined;
+      clearTimeout(debounce);
+      debounce = undefined;
+      documentSelectionPending = undefined;
+      pendingReuse = undefined;
+    }
     if (pendingTrigger) recordInvalidation(pendingTrigger.scope, "cancelled");
     scope = beginScope(kind);
     if (!eligible) {
@@ -2105,7 +2337,11 @@ export function createSession(
       resolveAttempt = resolve;
       rejectAttempt = reject;
     });
-    const attempt = { snapshot: currentSnapshot, scope, promise };
+    const attempt: NonNullable<typeof pendingTrigger> = {
+      snapshot: currentSnapshot,
+      scope,
+      promise,
+    };
     pendingTrigger = attempt;
     attempt.scope.record("eligibility", { reason: "eligible" });
     if (pendingTrigger !== attempt) {
@@ -2116,6 +2352,19 @@ export function createSession(
     anticipation.foregroundStarted();
     const started = performance.now();
     const work = coordinator.trigger(kind).finally(() => {
+      const owner = attempt.sequence;
+      if (
+        owner &&
+        sequence === owner &&
+        owner.accepted === 0 &&
+        (!owner.firstPresented ||
+          !current ||
+          !isSameForegroundSnapshot(current.snapshot, owner.origin) ||
+          current.edit.start !== owner.steps[0].edit.start ||
+          current.edit.end !== owner.steps[0].edit.end ||
+          current.edit.text !== owner.steps[0].edit.text)
+      )
+        discardSequence();
       if (pendingTrigger === attempt) pendingTrigger = undefined;
       foregroundRequests--;
       anticipation.recordForegroundWait(performance.now() - started);

@@ -64,6 +64,8 @@ export interface ForegroundHost<Context, History, Intent> {
   reveal(offset: number): void;
   /** Off by default; true uses 1500 ms. */
   contextExitDelay?: "off" | true | number;
+  /** Hosts with their own request ownership can route the delayed retrigger through it. */
+  contextExitTrigger?(): void;
 }
 
 function capture(snapshot: ForegroundSnapshot | undefined): ForegroundSnapshot | undefined {
@@ -518,7 +520,10 @@ export function createForegroundCoordinator<Context, History, Intent>(
     if (!eligible(snapshot)) return;
     timer = setTimeout(() => {
       timer = undefined;
-      if (!disposed && isSameEligibleSnapshot(snapshot, host.snapshot())) void trigger("automatic");
+      if (!disposed && isSameEligibleSnapshot(snapshot, host.snapshot())) {
+        if (host.contextExitTrigger) host.contextExitTrigger();
+        else void trigger("automatic");
+      }
     }, delay);
   }
 

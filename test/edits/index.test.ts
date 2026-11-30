@@ -34,10 +34,14 @@ function promptData(input: string | PromptPartition) {
   return { ...JSON.parse(stablePrefix), ...JSON.parse(liveSuffix) };
 }
 function provider(value: unknown) {
+  const response =
+    typeof value === "object" && value !== null && "edit" in value
+      ? value
+      : { edit: JSON.stringify(value) === '{"kind":"no_edit"}' ? null : value };
   return {
     request: vi.fn(async (_input: { input: string | PromptPartition }) => ({
       status: "completed" as const,
-      text: JSON.stringify(value),
+      text: JSON.stringify(response),
     })),
   };
 }
@@ -49,6 +53,48 @@ function inputAt(service: ReturnType<typeof provider>, index = 0): string | Prom
 }
 
 describe("generateNextEdit", () => {
+  it("requests a strict schema for a single next edit", async () => {
+    const service = provider({ kind: "no_edit" });
+    await generateNextEdit(fixture("x"), service);
+    expect(service.request.mock.calls[0]![0]).toMatchObject({
+      responseSchema: {
+        name: "next_edit",
+        strict: true,
+        schema: { type: "object", required: ["edit"], additionalProperties: false },
+      },
+    });
+  });
+  it("accepts the strict single-edit envelope and its null abstention", async () => {
+    expect(await generateNextEdit(fixture("x"), provider({ edit: null }))).toEqual({
+      status: "no_edit",
+    });
+    expect(
+      await generateNextEdit(
+        fixture("x"),
+        provider({ edit: { kind: "edit", anchor: "x", occurrence: 0, replacement: "y" } }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { expectedText: "x", text: "y" } });
+  });
+
+  it("rejects legacy raw single-edit responses", async () => {
+    const service = {
+      request: vi
+        .fn()
+        .mockResolvedValue({ status: "completed", text: JSON.stringify({ kind: "no_edit" }) }),
+    };
+    expect(await generateNextEdit(fixture("x"), service)).toEqual({ status: "invalid" });
+  });
+
+  it("rejects a no_edit object inside the strict envelope", async () => {
+    expect(await generateNextEdit(fixture("x"), provider({ edit: { kind: "no_edit" } }))).toEqual({
+      status: "invalid",
+    });
+  });
+
+  it.each([42, []])("rejects a non-object edit member in the strict envelope", async (edit) => {
+    expect(await generateNextEdit(fixture("x"), provider({ edit }))).toEqual({ status: "invalid" });
+  });
+
   it.each([
     ["const x = 1;", "1", 0, "2", 10, 11],
     ["hello", "hello", 0, "hello!", 0, 5],

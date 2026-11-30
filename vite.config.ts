@@ -4,7 +4,7 @@ export default defineConfig({
   pack: {
     entry: ["src/extension.ts"],
     format: "cjs",
-    deps: { neverBundle: ["vscode"] },
+    deps: { neverBundle: ["vscode"], alwaysBundle: ["@streamparser/json"] },
   },
   test: {
     globalSetup: ["test/fixtures/faker-setup.ts"],

@@ -637,16 +637,20 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
       editorScenarios.snippetText.replace("example", "modified"),
     );
 
-    const requestTransport = async (route: "continuation" | "next-edit") => {
+    const requestTransport = async (route: "continuation" | "next-edit" | "sequence") => {
       const response = await sandbox.fetch("https://api.openai.com/v1/responses", {
         method: "POST",
         headers: { Authorization: "Bearer fixture-only-no-network" },
         body: JSON.stringify({
-          model: modelForRoute(route),
-          instructions:
-            route === "continuation"
-              ? "<|no_completion|>"
-              : JSON.stringify({ kind: "no_edit", anchor: "synthetic" }),
+          model: modelForRoute(route === "sequence" ? "next-edit" : route),
+          instructions: route === "continuation" ? "<|no_completion|>" : "synthetic",
+          ...(route !== "continuation"
+            ? {
+                text: {
+                  format: { name: route === "sequence" ? "next_edit_sequence" : "next_edit" },
+                },
+              }
+            : {}),
           input: "synthetic fixture request",
         }),
       });
@@ -664,7 +668,11 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
     await commands.get("nextEditMatrix.prepare")!();
     assert.equal(
       await requestTransport("next-edit"),
-      JSON.stringify(transportFixtures.texts.deletion),
+      JSON.stringify({ edit: transportFixtures.texts.deletion }),
+    );
+    assert.equal(
+      await requestTransport("sequence"),
+      JSON.stringify({ edits: [transportFixtures.texts.deletion] }),
     );
     assert.equal(
       await requestTransport("continuation"),
@@ -687,7 +695,7 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
     await commands.get("nextEditMatrix.prepare")!();
     assert.equal(
       await requestTransport("next-edit"),
-      JSON.stringify(transportFixtures.texts.deletion),
+      JSON.stringify({ edit: transportFixtures.texts.deletion }),
     );
     await commands.get("nextEditMatrix.dispose")!();
     process.stdout.write("prepare defaults and overrides; transport defaults; exclusions\n");

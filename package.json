@@ -22,12 +22,15 @@
     "prepare": "husky",
     "duplication": "jscpd --config .jscpd.json --baseline-from-ref main --reporters console",
     "build": "vp pack",
-    "build:fixture": "vp pack fixtures/editor/extension.ts fixtures/editor/run.ts --format cjs --out-dir fixtures/editor/dist --clean",
+    "build:fixture": "vp pack fixtures/editor/extension.ts fixtures/editor/run.ts fixtures/editor/stream-run.ts --format cjs --out-dir fixtures/editor/dist --clean",
     "build:acceptance-fixtures": "vp pack acceptance/experiments/installed-matrix/extension.ts --format cjs --out-dir acceptance/experiments/installed-matrix/dist --clean && cp LICENSE acceptance/experiments/installed-matrix/",
     "typecheck": "tsc --noEmit",
     "package:vsix": "vp run build && vsce package --no-dependencies --out openai-next-edit.vsix && node scripts/check-package.ts openai-next-edit.vsix",
     "test:acceptance-fixtures": "vp run build:acceptance-fixtures && vp pack acceptance/experiments/installed-matrix/configuration-check.ts acceptance/experiments/installed-matrix/parser-check.ts acceptance/experiments/installed-matrix/widget-check.ts --format cjs --out-dir acceptance/experiments/installed-matrix/dist-checks --clean && node acceptance/experiments/installed-matrix/dist-checks/configuration-check.cjs && node acceptance/experiments/installed-matrix/dist-checks/parser-check.cjs && node acceptance/experiments/installed-matrix/dist-checks/widget-check.cjs",
     "test:editor": "vp run build:fixture && node scripts/verify-editor.ts"
+  },
+  "dependencies": {
+    "@streamparser/json": "^0.0.26"
   },
   "devDependencies": {
     "@faker-js/faker": "10.6.0",

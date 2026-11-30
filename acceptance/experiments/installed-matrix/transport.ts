@@ -65,8 +65,8 @@ export function install(
     const input = JSON.stringify(body.input);
     const instructions = typeof body.instructions === "string" ? body.instructions : "";
     const continuationContract = instructions.includes("<|no_completion|>");
-    const nextEditContract =
-      instructions.includes('"kind":"no_edit"') && instructions.includes('"anchor"');
+    const formatName = body.text?.format?.name;
+    const nextEditContract = formatName === "next_edit" || formatName === "next_edit_sequence";
     const sequence = count;
     const selected = variant;
     const selectedMatchRoute = matchRoute;
@@ -107,6 +107,11 @@ export function install(
         ? fixtures.texts.noEdit
         : fixtures.noSuggestionContinuation;
     };
+    const formatPayload = (payload: string | Record<string, unknown>) => {
+      if (!nextEditContract || typeof payload === "string") return payload;
+      const edit = payload.kind === "no_edit" ? null : payload;
+      return formatName === "next_edit_sequence" ? { edits: edit ? [edit] : [] } : { edit };
+    };
     if (selected === "timeout")
       return new Promise((resolve, reject) => {
         const entry = { reject };
@@ -124,7 +129,7 @@ export function install(
         const heldPayload = matchDefaultPayload(
           selected === "callThenFollowupHold" ? fixtures.nextEditFollowup : ", 2",
         );
-        const content = [{ type: "output_text", text: outputText(heldPayload) }];
+        const content = [{ type: "output_text", text: outputText(formatPayload(heldPayload)) }];
         const entry = {
           reject,
           release: () => {
@@ -166,7 +171,7 @@ export function install(
                 }
               : "calculate()"
             : (Object.entries(fixtures.texts).find(([name]) => name === selected)?.[1] ?? ", 2");
-    const text = outputText(matchDefaultPayload(payload));
+    const text = outputText(formatPayload(matchDefaultPayload(payload)));
     const content =
       selected === "refusal"
         ? [{ type: "refusal", refusal: "Controlled refusal" }]

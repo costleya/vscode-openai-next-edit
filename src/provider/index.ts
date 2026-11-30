@@ -34,6 +34,7 @@ export type ProviderObservation = Readonly<{
   usage?: Readonly<ProviderUsage>;
 }>;
 export type ProviderObserver = (observation: ProviderObservation) => void | Promise<void>;
+export type ProviderTextDeltaObserver = (delta: string) => void;
 
 function notify(
   observer: ProviderObserver | undefined,
@@ -73,6 +74,7 @@ type Request = {
   instructions?: string;
   maxOutputTokens?: number;
   model?: string;
+  responseSchema?: { name: string; schema: Record<string, unknown>; strict: true };
 };
 type Options = {
   getApiKey: () => string | undefined;
@@ -86,6 +88,7 @@ export type ModelProvider = {
     input: Request,
     signal?: AbortSignal,
     observer?: ProviderObserver,
+    onTextDelta?: ProviderTextDeltaObserver,
   ): Promise<ProviderOutcome>;
 };
 
@@ -168,6 +171,7 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
     input: Request,
     signal?: AbortSignal,
     observer?: ProviderObserver,
+    onTextDelta?: ProviderTextDeltaObserver,
   ): Promise<ProviderOutcome> {
     if (disposed || signal?.aborted || (active && queued)) {
       const outcome: ProviderOutcome = {
@@ -239,7 +243,12 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
                 max_output_tokens: input.maxOutputTokens,
                 store: false,
                 reasoning: { effort: "none" },
-                text: { verbosity: "low" },
+                text: {
+                  verbosity: "low",
+                  ...(input.responseSchema
+                    ? { format: { type: "json_schema", ...input.responseSchema } }
+                    : {}),
+                },
                 service_tier: "fast",
               };
               const markDispatch = () => {
@@ -247,7 +256,13 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
                 dispatchAttempts++;
               };
               if (!options.fetch) {
-                const result = await socket.request(key, payload, controller.signal, markDispatch);
+                const result = await socket.request(
+                  key,
+                  payload,
+                  controller.signal,
+                  markDispatch,
+                  onTextDelta,
+                );
                 if (settled) return;
                 if (result.kind === "response") {
                   finish(parse(result.data));

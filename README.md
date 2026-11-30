@@ -27,6 +27,12 @@ edit suggestions. Native inline suggestions also support the editor's inline
 acceptance controls. The status bar menu provides enable, pause, resume, setup,
 and log actions.
 
+A next-edit request can suggest up to three related edits. The first preview
+can appear while the model is still generating later edits. Press **Tab** to
+accept the visible edit. If another edit is ready, its preview appears against
+the updated document. Press **Escape** to dismiss a preview and discard the
+remaining suggestions. Typing a different change also discards the sequence.
+
 Use this build in ordinary writable editors outside active snippets. VS Code's
 extension API does not expose active snippet or per-editor read-only state to
 the automatic request path. The contributed commands and keyboard shortcuts
@@ -46,11 +52,14 @@ vp fmt --check
 vp run duplication
 vp run package:vsix
 vp run test:editor openai-next-edit.vsix
+NEXT_EDIT_STREAM_EDITOR=1 vp run test:editor openai-next-edit.vsix
 ```
 
 The editor fixture installs the VSIX into a temporary isolated profile and uses
 controlled results to exercise actual editor APIs. It requires the supported
-desktop editor and a graphical session. Packaging checks require `unzip`.
+desktop editor and a graphical session. The streaming scenario holds a
+controlled response open while the fixture accepts and dismisses next edits
+using the editor's keyboard shortcuts. Packaging checks require `unzip`.
 Production code under `src/` requires 100% line and branch coverage per file.
 
 See [extension foundation](docs/extension-foundation.md) for host contracts and

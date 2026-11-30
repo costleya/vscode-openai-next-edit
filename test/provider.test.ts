@@ -78,10 +78,36 @@ describe("model provider", () => {
       service_tier: "fast",
       text: { verbosity: "low" },
     });
+    expect(JSON.parse(String(init?.body)).text).toEqual({ verbosity: "low" });
     expect(new Headers(fetch.mock.calls[1]![1]?.headers).get("authorization")).toBe(
       `Bearer ${secondKey}`,
     );
     expect(JSON.parse(String(fetch.mock.calls[1]![1]?.body))).toMatchObject({ input: secondInput });
+  });
+
+  it("maps a strict response schema to the HTTP JSON schema text format", async () => {
+    const schema = {
+      type: "object",
+      properties: { answer: { type: "string" } },
+      required: ["answer"],
+      additionalProperties: false,
+    };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValue(response(completed('{"answer":"ok"}')));
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+
+    await provider.request({
+      input: "prompt",
+      responseSchema: { name: "answer_schema", schema, strict: true },
+    });
+
+    const body = JSON.parse(String(fetch.mock.calls[0]![1]?.body));
+    expect(body.text).toEqual({
+      verbosity: "low",
+      format: { type: "json_schema", name: "answer_schema", schema, strict: true },
+    });
+    expect(body.stream).toBe(false);
   });
 
   it("sends the model supplied at provider creation", async () => {

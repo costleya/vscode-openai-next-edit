@@ -66,6 +66,77 @@ class FakeSocket extends EventTarget {
   }
 }
 
+type EventEmitter = (value: unknown) => void;
+
+const emitSocketEvent =
+  (socket: FakeSocket): EventEmitter =>
+  (value) =>
+    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) }));
+
+const emitCreated = (emit: EventEmitter, responseId = "current") =>
+  emit({ type: "response.created", response: { id: responseId } });
+
+const emitAssistantItem = (
+  emit: EventEmitter,
+  itemId = "item",
+  outputIndex = 0,
+  responseId?: string,
+) =>
+  emit({
+    type: "response.output_item.added",
+    ...(responseId ? { response_id: responseId } : {}),
+    output_index: outputIndex,
+    item: { id: itemId, type: "message", role: "assistant" },
+  });
+
+const emitTextDelta = (
+  emit: EventEmitter,
+  delta: unknown,
+  itemId = "item",
+  outputIndex = 0,
+  contentIndex = 0,
+  responseId?: string,
+) =>
+  emit({
+    type: "response.output_text.delta",
+    ...(responseId ? { response_id: responseId } : {}),
+    item_id: itemId,
+    output_index: outputIndex,
+    content_index: contentIndex,
+    delta,
+  });
+
+const emitTextDone = (
+  emit: EventEmitter,
+  text: unknown,
+  itemId = "item",
+  outputIndex = 0,
+  contentIndex = 0,
+) =>
+  emit({
+    type: "response.output_text.done",
+    item_id: itemId,
+    output_index: outputIndex,
+    content_index: contentIndex,
+    text,
+  });
+
+const beginStream = async (
+  provider: ReturnType<typeof createModelProvider>,
+  observer: (delta: string) => void = vi.fn(),
+  input = "x",
+  responseId = "current",
+) => {
+  const previousSocket = FakeSocket.instances.at(-1);
+  const previousSent = previousSocket?.sent.length ?? 0;
+  const pending = provider.request({ input }, undefined, undefined, observer);
+  const socket = FakeSocket.instances.at(-1)!;
+  await socket.untilSent(socket === previousSocket ? previousSent + 1 : 1);
+  const emit = emitSocketEvent(socket);
+  emitCreated(emit, responseId);
+  return { pending, socket, emit, observer };
+};
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -73,6 +144,431 @@ afterEach(() => {
 });
 
 describe("Responses WebSocket transport", () => {
+  it("delivers only matching text fragments before the authoritative terminal response", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const delta = vi.fn();
+    const { pending, emit } = await beginStream(provider, delta);
+    emitAssistantItem(emit, "stale-item", 0, "stale");
+    emitAssistantItem(emit);
+    emitTextDelta(emit, "stale", "item", 0, 0, "stale");
+    emitTextDelta(emit, "hello");
+    expect(delta).toHaveBeenCalledExactlyOnceWith("hello");
+    emitTextDone(emit, "hello");
+    emit({
+      type: "response.completed",
+      response: {
+        ...completed("hello"),
+        id: "current",
+        output: [{ ...completed("hello").output[0], id: "item" }],
+      },
+    });
+    expect(await pending).toMatchObject({ status: "completed", text: "hello" });
+    provider.dispose();
+  });
+
+  it("isolates reused item IDs and delivers the next response's text", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const emit = (value: unknown) =>
+      FakeSocket.instances[0]!.dispatchEvent(
+        new MessageEvent("message", { data: JSON.stringify(value) }),
+      );
+    const first = provider.request({ input: "first" }, undefined, undefined, vi.fn());
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    emit({ type: "response.created", response: { id: "first-response" } });
+    emit({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { id: "reused-item", type: "message", role: "assistant" },
+    });
+    emit({ type: "response.completed", response: { ...completed(""), id: "first-response" } });
+    expect(await first).toMatchObject({ status: "completed" });
+
+    const delta = vi.fn();
+    const second = provider.request({ input: "second" }, undefined, undefined, delta);
+    await socket.untilSent(2);
+    emit({ type: "response.created", response: { id: "second-response" } });
+    emit({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { id: "reused-item", type: "message", role: "assistant" },
+    });
+    emit({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { id: "fresh-item", type: "message", role: "assistant" },
+    });
+    emit({
+      type: "response.output_text.delta",
+      item_id: "reused-item",
+      output_index: 0,
+      content_index: 0,
+      delta: "stale",
+    });
+    emit({
+      type: "response.output_text.delta",
+      item_id: "fresh-item",
+      output_index: 0,
+      content_index: 0,
+      delta: "fresh",
+    });
+    emit({
+      type: "response.output_text.done",
+      item_id: "fresh-item",
+      output_index: 0,
+      content_index: 0,
+      text: "fresh",
+    });
+    emit({
+      type: "response.completed",
+      response: {
+        ...completed("fresh"),
+        id: "second-response",
+        output: [{ ...completed("fresh").output[0], id: "fresh-item" }],
+      },
+    });
+    expect(delta).toHaveBeenCalledExactlyOnceWith("fresh");
+    expect(await second).toMatchObject({ status: "completed", text: "fresh" });
+    provider.dispose();
+  });
+
+  it("ignores non-message output items before streaming the assistant message", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const delta = vi.fn();
+    const { pending, emit } = await beginStream(provider, delta);
+    emit({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { id: "reasoning", type: "reasoning" },
+    });
+    emitAssistantItem(emit, "item", 1);
+    emitTextDelta(emit, "hello", "item", 1);
+    emitTextDone(emit, "hello", "item", 1);
+    emit({
+      type: "response.completed",
+      response: {
+        ...completed("hello"),
+        id: "current",
+        output: [
+          { id: "reasoning", type: "reasoning" },
+          { ...completed("hello").output[0], id: "item" },
+        ],
+      },
+    });
+    expect(delta).toHaveBeenCalledExactlyOnceWith("hello");
+    expect(await pending).toMatchObject({ status: "completed", text: "hello" });
+    provider.dispose();
+  });
+
+  it("does not let a throwing text observer affect the terminal result", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const observer = vi.fn(() => {
+      throw new Error("observer failed");
+    });
+    const { pending, emit } = await beginStream(provider, observer);
+    emitAssistantItem(emit);
+    emitTextDelta(emit, "hello");
+    emitTextDone(emit, "hello");
+    emit({
+      type: "response.completed",
+      response: {
+        ...completed("hello"),
+        id: "current",
+        output: [{ ...completed("hello").output[0], id: "item" }],
+      },
+    });
+    expect(observer).toHaveBeenCalledExactlyOnceWith("hello");
+    expect(await pending).toMatchObject({ status: "completed", text: "hello" });
+    provider.dispose();
+  });
+
+  it("contains observer exceptions at the socket boundary", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const transport = createResponsesSocket();
+    const observer = vi.fn(() => {
+      throw new Error("observer failed");
+    });
+    const pending = transport.request("key", {}, new AbortController().signal, vi.fn(), observer);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    const emit = emitSocketEvent(socket);
+    emitCreated(emit);
+    emitAssistantItem(emit);
+    expect(() =>
+      emit({
+        type: "response.output_text.delta",
+        item_id: "item",
+        output_index: 0,
+        content_index: 0,
+        delta: "hello",
+      }),
+    ).not.toThrow();
+    emitTextDone(emit, "hello");
+    emit({
+      type: "response.completed",
+      response: {
+        ...completed("hello"),
+        id: "current",
+        output: [{ ...completed("hello").output[0], id: "item" }],
+      },
+    });
+    expect(observer).toHaveBeenCalledExactlyOnceWith("hello");
+    expect(await pending).toMatchObject({ kind: "response" });
+    transport.close();
+  });
+
+  it.each([
+    {
+      label: "invalid assistant item",
+      addItem: false,
+      event: {
+        type: "response.output_item.added",
+        output_index: 0,
+        item: { id: "item", type: "message", role: "user" },
+      },
+    },
+    {
+      label: "null output item",
+      addItem: false,
+      event: { type: "response.output_item.added", output_index: 0, item: null },
+    },
+    {
+      label: "array output item",
+      addItem: false,
+      event: { type: "response.output_item.added", output_index: 0, item: [] },
+    },
+    {
+      label: "text without an item",
+      addItem: false,
+      event: {
+        type: "response.output_text.delta",
+        item_id: "item",
+        output_index: 0,
+        content_index: 0,
+        delta: "x",
+      },
+    },
+    {
+      label: "invalid content index",
+      addItem: true,
+      event: {
+        type: "response.output_text.delta",
+        item_id: "item",
+        output_index: 0,
+        content_index: -1,
+        delta: "x",
+      },
+    },
+    {
+      label: "non-text delta",
+      addItem: true,
+      event: {
+        type: "response.output_text.delta",
+        item_id: "item",
+        output_index: 0,
+        content_index: 0,
+        delta: 42,
+      },
+    },
+  ])("rejects malformed streamed $label", async ({ addItem, event }) => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const { pending, socket, emit } = await beginStream(provider);
+    if (addItem) {
+      emitAssistantItem(emit);
+    }
+    emit(event);
+    expect(await pending).toMatchObject({ status: "malformed" });
+    expect(socket.close).toHaveBeenCalledOnce();
+    provider.dispose();
+  });
+
+  it("rejects a completed streamed response that omits the text-done event", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const { pending, emit } = await beginStream(provider);
+    emitAssistantItem(emit);
+    emitTextDelta(emit, "partial");
+    emit({
+      type: "response.completed",
+      response: {
+        ...completed("partial"),
+        id: "current",
+        output: [{ ...completed("partial").output[0], id: "item" }],
+      },
+    });
+    expect(await pending).toMatchObject({ status: "malformed" });
+    provider.dispose();
+  });
+
+  it.each([
+    {
+      label: "a changed content identity",
+      events: [
+        {
+          type: "response.output_text.delta",
+          item_id: "item",
+          output_index: 0,
+          content_index: 0,
+          delta: "hello",
+        },
+        {
+          type: "response.output_text.delta",
+          item_id: "item",
+          output_index: 0,
+          content_index: 1,
+          delta: "!",
+        },
+      ],
+    },
+    {
+      label: "a delta after text is done",
+      events: [
+        {
+          type: "response.output_text.done",
+          item_id: "item",
+          output_index: 0,
+          content_index: 0,
+          text: "hello",
+        },
+        {
+          type: "response.output_text.delta",
+          item_id: "item",
+          output_index: 0,
+          content_index: 0,
+          delta: "!",
+        },
+      ],
+    },
+    {
+      label: "a text-done value that differs from its deltas",
+      events: [
+        {
+          type: "response.output_text.delta",
+          item_id: "item",
+          output_index: 0,
+          content_index: 0,
+          delta: "hello",
+        },
+        {
+          type: "response.output_text.done",
+          item_id: "item",
+          output_index: 0,
+          content_index: 0,
+          text: "different",
+        },
+      ],
+    },
+  ])("rejects streamed responses with $label", async ({ events }) => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const { pending, emit } = await beginStream(provider);
+    emitAssistantItem(emit);
+    events.forEach(emit);
+    expect(await pending).toMatchObject({ status: "malformed" });
+    provider.dispose();
+  });
+
+  it("rejects a second assistant message item in the same response", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const { pending, emit } = await beginStream(provider);
+    emitAssistantItem(emit, "first");
+    emit({
+      type: "response.output_item.added",
+      output_index: 1,
+      item: { id: "second", type: "message", role: "assistant" },
+    });
+    expect(await pending).toMatchObject({ status: "malformed" });
+    provider.dispose();
+  });
+
+  it.each([
+    ["a non-object message item", null],
+    ["missing content array", { id: "item", type: "message" }],
+    ["missing text part", { id: "item", type: "message", content: [] }],
+    [
+      "different final text",
+      { id: "item", type: "message", content: [{ type: "output_text", text: "different" }] },
+    ],
+    [
+      "an extra terminal text part",
+      {
+        id: "item",
+        type: "message",
+        content: [
+          { type: "output_text", text: "hello" },
+          { type: "output_text", text: "extra" },
+        ],
+      },
+    ],
+  ])("rejects a streamed response with %s in its terminal output", async (_label, item) => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const { pending, emit } = await beginStream(provider);
+    emitAssistantItem(emit);
+    emitTextDelta(emit, "hello");
+    emitTextDone(emit, "hello");
+    emit({
+      type: "response.completed",
+      response: {
+        ...completed("hello"),
+        id: "current",
+        output: [item],
+      },
+    });
+    expect(await pending).toMatchObject({ status: "malformed" });
+    provider.dispose();
+  });
+
+  it("rejects a streamed response with a non-array terminal output", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const { pending, emit } = await beginStream(provider);
+    emitAssistantItem(emit);
+    emitTextDelta(emit, "hello");
+    emitTextDone(emit, "hello");
+    emit({
+      type: "response.completed",
+      response: { ...completed("hello"), id: "current", output: "invalid" },
+    });
+    expect(await pending).toMatchObject({ status: "malformed" });
+    provider.dispose();
+  });
+
+  it("stops delivering fragments after cancellation", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const controller = new AbortController();
+    const delta = vi.fn();
+    const pending = provider.request({ input: "x" }, controller.signal, undefined, delta);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    const emit = (value: unknown) =>
+      socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) }));
+    emit({ type: "response.created", response: { id: "current" } });
+    emit({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { id: "item", type: "message", role: "assistant" },
+    });
+    controller.abort();
+    emit({
+      type: "response.output_text.delta",
+      item_id: "item",
+      output_index: 0,
+      content_index: 0,
+      delta: "late",
+    });
+    expect(await pending).toMatchObject({ status: "cancelled" });
+    expect(delta).not.toHaveBeenCalled();
+    provider.dispose();
+  });
+
   it("sends the direct completion and next-edit route models over the production transport", async () => {
     vi.stubGlobal("WebSocket", FakeSocket);
     const provider = createModelProvider({ getApiKey: () => "key" });
@@ -95,6 +591,8 @@ describe("Responses WebSocket transport", () => {
       const socket = FakeSocket.instances[0]!;
       await socket.untilSent(1);
       expect(socket.sent[0]).toMatchObject({ model: "gpt-6-luna", service_tier: "fast" });
+      expect(socket.sent[0].text).toEqual({ verbosity: "low" });
+      expect(socket.sent[0].text).not.toHaveProperty("format");
       socket.message({ type: "response.completed", response: completed("<|no_completion|>") });
       await completion;
       const edit = generateNextEdit({ snapshot, context, history: [] }, provider);
@@ -105,6 +603,30 @@ describe("Responses WebSocket transport", () => {
     } finally {
       provider.dispose();
     }
+  });
+
+  it("sends a strict JSON schema as the WebSocket text format", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const schema = {
+      type: "object",
+      properties: { kind: { type: "string", enum: ["no_edit"] } },
+      required: ["kind"],
+      additionalProperties: false,
+    };
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const pending = provider.request({
+      input: "prompt",
+      responseSchema: { name: "next_edit", schema, strict: true },
+    });
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    expect(socket.sent[0]!.text).toEqual({
+      verbosity: "low",
+      format: { type: "json_schema", name: "next_edit", schema, strict: true },
+    });
+    socket.message({ type: "response.completed", response: completed('{"kind":"no_edit"}') });
+    expect(await pending).toMatchObject({ status: "completed", text: '{"kind":"no_edit"}' });
+    provider.dispose();
   });
 
   it("waits for the terminal response rather than returning text deltas", async () => {

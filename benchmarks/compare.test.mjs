@@ -169,7 +169,7 @@ test("injected transport sees the serialized variants and inherited credential",
           bodies.push(body);
           assert.equal(init.headers.Authorization, "Bearer " + process.env.OPENAI_API_KEY);
           seen.push({ model: body.model, promptRevision: "sha256:" + createHash("sha256").update(body.instructions).digest("hex") });
-          return Response.json({ status: "completed", output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: JSON.stringify({ kind: "no_edit" }) }] }] });
+          return Response.json({ status: "completed", output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: JSON.stringify({ edit: null }) }] }] });
         }});
         assert.equal(seen.length, report.cases.length * 2);
         assert.deepEqual(seen, report.cases.flatMap(pair => pair.order.map(key => pair[key].request)));
