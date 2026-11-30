@@ -113,6 +113,20 @@ describe("intent routing", () => {
     expect(doc.intent(doc.text.length)).toBe("continuation");
   });
 
+  it.each([
+    ["const stream = process", "process"],
+    ["const stream = process;", "process"],
+    ["consume(process)", "process"],
+    ["const streams = [process];", "process"],
+    ["const stream = 処理;", "処理"],
+    ["const stream = $  ", "$"],
+  ])("continues after typing a member dot in %j", (before, receiver) => {
+    const doc = editor(before);
+    const offset = before.indexOf(receiver) + receiver.length;
+    doc.edit(offset, 0, ".");
+    expect(doc.intent(offset + 1)).toBe("continuation");
+  });
+
   it("routes an insertion within an existing declaration to dependent edits", () => {
     const doc = editor("function load() {}\nload();");
     const offset = doc.text.indexOf("load") + 4;

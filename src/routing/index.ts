@@ -67,6 +67,14 @@ export function chooseIntent(input: IntentInput): EditIntent {
   const oldPrefix = recent.beforeText.slice(oldLineStart, change.offset);
   const oldSuffix = recent.beforeText.slice(change.offset, oldLineEnd < 0 ? undefined : oldLineEnd);
   const writingAtEnd = !oldSuffix.trim() || /^\s*[)\]}]/.test(oldSuffix);
+  // Starting member access at the end of a declaration initializer is an
+  // unfinished expression, even though the line contains a declaration.
+  if (
+    /^(?:[)}\]]\s*)*;?$/.test(oldSuffix.trim()) &&
+    change.insertedText.endsWith(".") &&
+    /(?:[\p{ID_Continue}$]|[)\]])\.$/u.test(beforeCursor)
+  )
+    return "continuation";
   const declaration =
     /\b(?:function|class|interface|type|const|let|var|def|fn)\b/.test(oldLine) ||
     /^\s*(?:async\s+)?[\w$]+\s*\([^)]*\)\s*(?::[^{}]+)?\s*\{/.test(oldLine);

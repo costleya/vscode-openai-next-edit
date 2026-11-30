@@ -188,6 +188,7 @@ export function createSession(
   );
   let current: CompletedInsertion | undefined;
   let nativeItem: object | undefined;
+  let inlineBlockedByWidget = false;
   let presentationGeneration = 0;
   let displayedGeneration: number | undefined;
   const nativeItems = new WeakMap<object, number>();
@@ -1081,9 +1082,15 @@ export function createSession(
             text: context.selectedCompletionInfo.text,
           };
           const items = callback(document, position, token, selected);
-          nativeItem = items[0];
-          if (nativeItem) nativeItems.set(nativeItem, presentationGeneration);
-          else if (selected && current) acceptance.invalidate();
+          const item = items[0];
+          if (item) {
+            nativeItem = item;
+            nativeItems.set(item, presentationGeneration);
+            if (inlineBlockedByWidget) {
+              inlineBlockedByWidget = false;
+              void v.commands.executeCommand("setContext", ACCEPTANCE_CONTEXT, true);
+            }
+          }
           return items;
         },
         handleDidShowCompletionItem(item: object) {
@@ -1111,6 +1118,17 @@ export function createSession(
           }
         },
       } as VSCode.InlineCompletionItemProvider),
+    onSelectedCompletionConflict: () => {
+      if (inlineBlockedByWidget) return;
+      // Keep the candidate for VS Code to ask for again when its selection
+      // changes, but retire the previously advertised edit and its callbacks.
+      inlineBlockedByWidget = true;
+      presentationGeneration++;
+      nativeCandidate = undefined;
+      nativeToken = undefined;
+      nativeItem = undefined;
+      void v.commands.executeCommand("setContext", ACCEPTANCE_CONTEXT, false);
+    },
     nativeCommit: {
       command: "openaiNextEdit.acknowledgeInline",
       prepare: (candidate) => (isCurrent) => {
@@ -1397,6 +1415,7 @@ export function createSession(
       previewContinuation = continuationAttempts.has(s) || publicationContinuation;
       remainderContinuation = remainderAttempts.has(s) || publicationRemainder;
       invalidatedScopes.delete(presentedScope);
+      inlineBlockedByWidget = false;
       presentationGeneration++;
       const editor = v.window.activeTextEditor;
       const nativeEdit = edit.start !== s.cursor || edit.end !== s.cursor;
@@ -1436,6 +1455,7 @@ export function createSession(
     },
     clear: () => {
       presentationGeneration++;
+      inlineBlockedByWidget = false;
       current = undefined;
       previewContinuation = false;
       remainderContinuation = false;
@@ -1770,6 +1790,7 @@ export function createSession(
   subscriptions.push(
     v.commands.registerCommand("openaiNextEdit.acknowledgeInline", acknowledgeInline),
     v.commands.registerCommand(ACCEPTANCE_COMMANDS.accept, async () => {
+      if (inlineBlockedByWidget) return false;
       const acceptedScope = previewScope;
       const previousGeneration = commandStampGeneration;
       const pending = acceptance.accept();

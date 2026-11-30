@@ -37,6 +37,7 @@ interface InlineHost<Position, Range, Document extends InlineDocument<Position>>
   range(start: Position, end: Position): Range;
   show(): void;
   hide(editor: ForegroundSnapshot["editor"]): void;
+  onSelectedCompletionConflict?(): void;
   nativeCommit?: {
     command: string;
     /** Prepare without changing acceptance state. The returned callback must check
@@ -76,6 +77,7 @@ export function registerInlinePresentation<
 
     const edit = reconcileInlineSuggestion(value, selected);
     if (!edit) {
+      host.onSelectedCompletionConflict?.();
       return [];
     }
 

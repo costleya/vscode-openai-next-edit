@@ -2441,25 +2441,52 @@ describe("extension editor boundary", () => {
     session.dispose();
   });
 
-  it("does not accept a hidden inline suggestion after an incompatible completion widget item", async () => {
-    const h = setup();
-    const position = { line: 0, character: 3 };
-    h.editor.selection = { active: position, start: position, end: position };
-    const session = createExtensionSession(h.api, h.context, {
-      request: async () => ({ start: 3, end: 3, text: "next" }),
-    });
-    await session.trigger("manual");
-    const items = h.inlineProvider.provideInlineCompletionItems(
-      h.document,
-      position,
-      { selectedCompletionInfo: { range: { start: position, end: position }, text: "other" } },
-      { isCancellationRequested: false },
-    );
-    expect(items).toEqual([]);
-    await h.commands.get("openaiNextEdit.acceptSuggestion")!();
-    expect(h.document.text).toBe("a😀bc");
-    session.dispose();
-  });
+  it.each(["accept", "reject"] as const)(
+    "parks an inline suggestion behind an incompatible widget and restores it to %s",
+    async (outcome) => {
+      const h = setup();
+      const position = { line: 0, character: 3 };
+      h.editor.selection = { active: position, start: position, end: position };
+      const request = vi.fn(async () => ({ start: 3, end: 3, text: "next" }));
+      const session = createExtensionSession(h.api, h.context, { request });
+      await session.trigger("manual");
+      const provide = () =>
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          position,
+          {},
+          { isCancellationRequested: false },
+        );
+      const [first] = provide();
+      expect(first).toBeDefined();
+      const provideConflict = () =>
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          position,
+          { selectedCompletionInfo: { range: { start: position, end: position }, text: "other" } },
+          { isCancellationRequested: false },
+        );
+      expect(provideConflict()).toEqual([]);
+      expect(provideConflict()).toEqual([]);
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+      await h.commands.get(first.command.command)!(...first.command.arguments);
+      expect(h.document.text).toBe("a😀bc");
+      h.inlineProvider.handleEndOfLifetime(first, { kind: 1 });
+      const [restored] = provide();
+      expect(restored).toBeDefined();
+      expect(request).toHaveBeenCalledTimes(1);
+      if (outcome === "accept") {
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        expect(h.document.text).toBe("a😀nextbc");
+      } else {
+        h.inlineProvider.handleEndOfLifetime(restored, { kind: 1 });
+        expect(provide()).toEqual([]);
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+        expect(h.document.text).toBe("a😀bc");
+      }
+      session.dispose();
+    },
+  );
 
   it("retains a navigated edit when the expected selection event arrives asynchronously", async () => {
     const h = setup();
@@ -7231,6 +7258,48 @@ describe("extension editor boundary", () => {
       }
     },
   );
+
+  it("automatically previews a continuation after typing a member dot in an initializer", async () => {
+    vi.useFakeTimers();
+    const prefix = "const stream = process";
+    const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(prefix);
+    try {
+      h.document.text += ".";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "." }],
+      });
+      const position = h.document.positionAt(offset + 1);
+      h.editor.selection = { active: position, start: position, end: position };
+      h.selection.fire({ textEditor: h.editor });
+      await vi.advanceTimersByTimeAsync(300);
+      await started;
+      finish("stdout.write(value);");
+      await vi.advanceTimersByTimeAsync(0);
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items.map((item: { insertText: string }) => item.insertText)).toEqual([
+        "stdout.write(value);",
+      ]);
+      expect(h.appendOutputLine.mock.calls.map(([line]) => line)).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/^request=\d+ stage=routing route=continuation elapsedMs=\d+$/),
+        ]),
+      );
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+      expect(h.document.text).toBe(prefix + ".stdout.write(value);");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 
   it("previews and accepts a fresh completion after an existing member dot", async () => {
     const prefix =
