@@ -275,9 +275,9 @@ function setup() {
   };
 }
 
-function delayedCompletionFixture() {
+function delayedCompletionFixture(prefix = "const value = ", seedHistory = false) {
   const h = setup();
-  h.document.text = "const value = ";
+  h.document.text = seedHistory ? "" : prefix;
   const offset = h.document.text.length;
   const initial = { line: 0, character: offset };
   h.editor.selection = { active: initial, start: initial, end: initial };
@@ -311,9 +311,20 @@ function delayedCompletionFixture() {
     .mockResolvedValue(response("fresh;"));
   vi.stubGlobal("fetch", fetch);
   const session = createExtensionSession(h.api, h.context);
+  if (seedHistory) {
+    h.document.text = prefix;
+    h.document.version++;
+    h.changes.fire({
+      document: h.document,
+      contentChanges: [{ rangeOffset: 0, rangeLength: 0, text: prefix }],
+    });
+    const position = h.document.positionAt(prefix.length);
+    h.editor.selection = { active: position, start: position, end: position };
+    h.selection.fire({ textEditor: h.editor });
+  }
   return {
     h,
-    offset,
+    offset: prefix.length,
     initial,
     started,
     fetch,
@@ -7151,6 +7162,68 @@ describe("extension editor boundary", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each([
+    ["typescript", "  process.stdout", ".", ".write(value);", "write(value);"],
+    ["typescript", "  process.stdout", ".", "..write(value);", "write(value);"],
+    ["typescript", "  process.stdout", ".", "..process.stdout.write(value);", "write(value);"],
+    ["typescript", "  process.stdout", ".", "..process.stdout.", ""],
+    [
+      "typescript",
+      "  process.stdout",
+      ".",
+      ".process.stdout.write(value);",
+      "process.stdout.write(value);",
+    ],
+    ["typescript", "  process.stdout", ".wr", "..write(value);", "ite(value);"],
+    ["typescript", "  process.stdout", ".wr", ".process.stdout.write(value);", "ite(value);"],
+    ["typescript", "  process.stdout", ".", "...values", "..values"],
+    ["typescript", "  node", ".", ".node.child", "node.child"],
+    ["typescript", "  42", ".", "..toString()", ".toString()"],
+    ["rust", "  start", ".", "..end", ".end"],
+    ["typescript", "const text = `\nprocess.stdout", ".", "..example", ".example"],
+    ["typescript", "const text = `done`;\nprocess.stdout", ".", "..write(value);", "write(value);"],
+  ])(
+    "reconciles delayed %s completion %s after typing %s with response %s",
+    async (language, prefix, typed, response, remainder) => {
+      vi.useFakeTimers();
+      const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(prefix, true);
+      h.document.languageId = language;
+      try {
+        const work = session.trigger("manual");
+        await started;
+        h.document.text += typed;
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: typed }],
+        });
+        const moved = h.document.positionAt(offset + typed.length);
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+        finish(response);
+        await vi.advanceTimersByTimeAsync(0);
+        await work;
+        const items = h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          moved,
+          {},
+          { isCancellationRequested: false },
+        );
+        expect(items.map((item: { insertText: string }) => item.insertText)).toEqual(
+          remainder ? [remainder] : [],
+        );
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(fetch).toHaveBeenCalledOnce();
+        if (remainder) await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe(prefix + typed + remainder);
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["selection", "configuration"] as const)(
     "observes queued cancellation before context starts from %s",

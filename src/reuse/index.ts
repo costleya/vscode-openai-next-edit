@@ -79,7 +79,7 @@ export function insertedAtCursor(
   return change.text;
 }
 
-export function completionAfterTyping(
+function completionAfterTyping(
   edit: ForegroundEdit,
   previous: ForegroundSnapshot,
   next: ForegroundSnapshot,
@@ -101,6 +101,55 @@ export function completionAfterTyping(
       edit: { ...edit, start: next.cursor, end: next.cursor, text: edit.text.slice(text.length) },
     },
   };
+}
+
+export function inFlightCompletionAfterTyping(
+  edit: ForegroundEdit,
+  previous: ForegroundSnapshot,
+  next: ForegroundSnapshot,
+  typed: string,
+): ReturnType<typeof completionAfterTyping> {
+  const reused = completionAfterTyping(edit, previous, next, typed);
+  const duplicateDot = edit.text.startsWith("..");
+  if (
+    (!duplicateDot && reused) ||
+    edit.postApplyCursor !== undefined ||
+    !/^\.(?:[$_\p{ID_Start}][$\p{ID_Continue}]*)?$/u.test(typed) ||
+    !/^(?:java|type)script$/.test(next.languageId)
+  )
+    return reused;
+
+  const lineStart = previous.text.lastIndexOf("\n", previous.cursor - 1) + 1;
+  const receiver = previous.text.slice(lineStart, previous.cursor).trimStart();
+  // A bare identifier or dotted member path lets us distinguish a repeated dot
+  // from valid continuations such as numeric literal access and spread syntax.
+  if (
+    !/^[$_\p{ID_Start}][$\p{ID_Continue}]*(?:\.[$_\p{ID_Start}][$\p{ID_Continue}]*)*$/u.test(
+      receiver,
+    )
+  )
+    return reused;
+
+  const afterDot = duplicateDot ? edit.text.slice(1) : edit.text;
+  const echo = `.${receiver}.`;
+  const stripEcho =
+    receiver.includes(".") &&
+    afterDot.startsWith(echo) &&
+    (typed === "." || !afterDot.startsWith(typed));
+  const repaired = stripEcho ? afterDot.slice(echo.length - 1) : afterDot;
+  if (repaired === edit.text || !/^\.(?:[$_\p{ID_Start}]|$)/u.test(repaired)) return reused;
+
+  // Only repair in source we can scan to the current line without crossing an
+  // ambiguous delimiter or an open string, template, or comment.
+  const prefix = previous.text.slice(0, lineStart).replace(/^#![^\r\n\u2028\u2029]*/, "");
+  if (/<!--|-->/.test(prefix)) return reused;
+  const token =
+    /[^"'`/\\]+|\/\/[^\r\n\u2028\u2029]*|\/\*[^]*?\*\/|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|`(?:[^`\\$\r\n]|\\[^\r\n]|\$\{[^{}"'`/\\\r\n]*\})*`/y;
+  while (token.lastIndex < prefix.length) {
+    if (!token.test(prefix)) return reused;
+  }
+
+  return completionAfterTyping({ ...edit, text: repaired }, previous, next, typed) ?? reused;
 }
 
 export function reuseCompletion(

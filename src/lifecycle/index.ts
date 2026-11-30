@@ -1,5 +1,5 @@
 import type { TextRange } from "../context/index";
-import { completionAfterTyping, insertedAtCursor } from "../reuse";
+import { inFlightCompletionAfterTyping, insertedAtCursor } from "../reuse";
 
 /** All offsets are UTF-16 offsets into text. Revision identities must change whenever
  * the corresponding configuration or credential changes, including removal. */
@@ -288,14 +288,13 @@ export function createForegroundCoordinator<Context, History, Intent>(
           }
           const edit = normalizeEdit(result, snapshot);
           const reused =
-            edit && completionAfterTyping(edit, snapshot, typing.snapshot, typing.text);
+            edit && inFlightCompletionAfterTyping(edit, snapshot, typing.snapshot, typing.text);
           if (!reused) {
             host.typing.retry();
             return;
           }
           if (reused.kind === "remainder") {
-            // The remainder produces the same final document and keeps the validated
-            // absolute post-apply cursor from the original edit.
+            // Any explicit post-apply cursor was validated against the same final document.
             host.typing.transfer(snapshot, typing.snapshot);
             present(
               typing.snapshot,

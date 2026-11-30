@@ -4,7 +4,11 @@ import {
   type ForegroundEdit,
   type ForegroundSnapshot,
 } from "../src/lifecycle";
-import { reuseCompletion, type CompletedInsertion } from "../src/reuse";
+import {
+  inFlightCompletionAfterTyping,
+  reuseCompletion,
+  type CompletedInsertion,
+} from "../src/reuse";
 
 const snapshot = (): ForegroundSnapshot => ({
   uri: "file:///a.ts",
@@ -51,6 +55,38 @@ function apply(s: ForegroundSnapshot, edit: ForegroundEdit): string {
 }
 
 describe("completed insertion reuse", () => {
+  it.each([
+    ["// Comment\u2028const text = `\nprocess.stdout", ".", "..write()", ".write()"],
+    ["<!-- /*\nconst text = `\n*/\nprocess.stdout", ".", "..write()", ".write()"],
+    ["#!/usr/bin/env node\nprocess.stdout", ".", "..write()", "write()"],
+    ["process.stdout", ".process", "..process.stdout.write()", ".stdout.write()"],
+    ["process.stdout", ".other", "..write()", undefined],
+  ] as const)(
+    "reconciles an in-flight member response after %j and typing %j",
+    (text, input, response, expected) => {
+      const cursor = text.length;
+      const original: CompletedInsertion = {
+        snapshot: { ...snapshot(), text, cursor, selection: { start: cursor, end: cursor } },
+        edit: { start: cursor, end: cursor, text: response },
+      };
+      const [next] = typed(original, input);
+      const result = inFlightCompletionAfterTyping(original.edit, original.snapshot, next, input);
+      expect(result?.kind === "remainder" ? result.candidate.edit.text : result).toBe(expected);
+    },
+  );
+
+  it("preserves the response bytes when an in-flight edit has an explicit cursor target", () => {
+    const original: CompletedInsertion = {
+      snapshot: { ...snapshot(), text: "output" },
+      edit: { start: 6, end: 6, text: "..write()", postApplyCursor: 15 },
+    };
+    const [next] = typed(original, ".");
+    expect(inFlightCompletionAfterTyping(original.edit, original.snapshot, next, ".")).toEqual({
+      kind: "remainder",
+      candidate: { snapshot: next, edit: { ...original.edit, start: 7, end: 7, text: ".write()" } },
+    });
+  });
+
   it.each([
     { target: 0, valid: true },
     { target: -1, valid: false },
