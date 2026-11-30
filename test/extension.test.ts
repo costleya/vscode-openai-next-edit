@@ -77,6 +77,7 @@ function setup() {
   const folders = event<any>();
   const diagnosticsChanged = event<any>();
   const panelClosed = event<void>();
+  const appendOutputLine = vi.fn<(line: string) => void>();
   const settings: Record<string, unknown> = { apiKey: "test-key" };
   const filesystem = { writable: true };
   const editorEvents = { selectionDuringEdit: false };
@@ -194,7 +195,7 @@ function setup() {
       state: { focused: true },
       showTextDocument: vi.fn(),
       createStatusBarItem: () => ({ ...disposable(), show: vi.fn() }),
-      createOutputChannel: () => ({ ...disposable(), appendLine: vi.fn(), show: vi.fn() }),
+      createOutputChannel: () => ({ ...disposable(), appendLine: appendOutputLine, show: vi.fn() }),
       createTextEditorDecorationType: disposable,
       createWebviewPanel: () => ({
         ...disposable(),
@@ -257,6 +258,7 @@ function setup() {
     folders,
     diagnosticsChanged,
     panelClosed,
+    appendOutputLine,
     settings,
     filesystem,
     editorEvents,
@@ -4119,7 +4121,7 @@ describe("extension editor boundary", () => {
     session.dispose();
   });
 
-  it("records a real provider dispatch, usage and accepted suggestion", async () => {
+  it("records provider dispatch, usage and acceptance in diagnostics and Output", async () => {
     const h = setup();
     h.document.text = "const value = ";
     const cursor = { line: 0, character: h.document.text.length };
@@ -4145,6 +4147,7 @@ describe("extension editor boundary", () => {
     vi.stubGlobal("fetch", fetch);
     const session = createExtensionSession(h.api, h.context);
     try {
+      expect(h.appendOutputLine).toHaveBeenNthCalledWith(1, "Extension active.");
       await session.trigger("manual");
       await h.commands.get("openaiNextEdit.acceptSuggestion")!();
       const entries = h.contentProvider
@@ -4163,6 +4166,17 @@ describe("extension editor boundary", () => {
         }),
       );
       expect(entries).toContainEqual(expect.objectContaining({ stage: "accepted" }));
+      const outputLines = h.appendOutputLine.mock.calls.map(([line]) => line);
+      expect(outputLines).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/^request=\d+ stage=routing route=continuation elapsedMs=\d+$/),
+          expect.stringMatching(/^request=\d+ stage=request-start elapsedMs=\d+ requestCount=1$/),
+          expect.stringMatching(
+            /^request=\d+ stage=response-usable elapsedMs=\d+ inputTokens=12 outputTokens=2 cachedInputTokens=4$/,
+          ),
+          expect.stringMatching(/^request=\d+ stage=accepted\b/),
+        ]),
+      );
       expect(fetch).toHaveBeenCalledOnce();
     } finally {
       session.dispose();

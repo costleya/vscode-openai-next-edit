@@ -85,6 +85,8 @@ export function createSession(
   dependencies: SessionDependencies,
 ): ExtensionSession {
   const subscriptions: VSCode.Disposable[] = [];
+  const logs = v.window.createOutputChannel("OpenAI Next Edit");
+  subscriptions.push(logs);
   let history: HistoryTracker;
   const editorIds = new WeakMap<VSCode.TextEditor, number>();
   const observedDocuments = new WeakMap<VSCode.TextDocument, { version: number; text: string }>();
@@ -104,6 +106,26 @@ export function createSession(
   const scopeMetadata = new WeakMap<DiagnosticScope, ScopeMetadata>();
   const diagnostics = createDiagnostics({
     observe: (event, emittingScope) => {
+      if (!disposed) {
+        const { requestId, stage, route, reason, elapsedMs, ...details } = event;
+        const fields = [
+          `request=${requestId}`,
+          `stage=${stage}`,
+          route && `route=${route}`,
+          reason && `reason=${reason}`,
+          `elapsedMs=${Math.round(elapsedMs)}`,
+        ];
+        for (const key of [
+          "requestCount",
+          "inputTokens",
+          "outputTokens",
+          "cachedInputTokens",
+        ] as const) {
+          const value = details[key];
+          if (value !== undefined) fields.push(`${key}=${value}`);
+        }
+        logs.appendLine(fields.filter(Boolean).join(" "));
+      }
       const metadata = scopeMetadata.get(emittingScope);
       if (!metadata || !dependencies.observeDiagnostic) return;
       try {
@@ -529,8 +551,7 @@ export function createSession(
     });
   }
   const status = v.window.createStatusBarItem(v.StatusBarAlignment.Right);
-  const logs = v.window.createOutputChannel("OpenAI Next Edit");
-  subscriptions.push(status, logs);
+  subscriptions.push(status);
   function snapshot(): EditorSnapshot | undefined {
     const editor = v.window.activeTextEditor;
     if (!editor || isDiagnosticDocument(editor.document.uri.scheme)) return undefined;
@@ -2397,5 +2418,6 @@ export function createSession(
     },
   };
   context.subscriptions.push(result);
+  logs.appendLine("Extension active.");
   return result;
 }
