@@ -74,7 +74,6 @@ type Request = {
   instructions?: string;
   maxOutputTokens?: number;
   model?: string;
-  reasoningEffort?: "none" | "low";
   responseSchema?: { name: string; schema: Record<string, unknown>; strict: true };
 };
 type Options = {
@@ -95,10 +94,6 @@ export type ModelProvider = {
 
 export function modelForRoute(route: "continuation" | "next-edit"): string {
   return route === "continuation" ? "gpt-6-luna" : "gpt-6.1-terra";
-}
-
-export function reasoningEffortForRoute(route: "continuation" | "next-edit"): "none" | "low" {
-  return route === "continuation" ? "low" : "none";
 }
 
 type Job = { run: () => void; cancel: () => void };
@@ -247,7 +242,7 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
                 instructions: input.instructions,
                 max_output_tokens: input.maxOutputTokens,
                 store: false,
-                reasoning: { effort: input.reasoningEffort ?? "none" },
+                reasoning: { effort: "none" },
                 text: {
                   verbosity: "low",
                   ...(input.responseSchema
