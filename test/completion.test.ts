@@ -518,6 +518,14 @@ describe("requestCompletion", () => {
 
   it.each([
     ["typescript", "  console.log", ".log(response.snapshot);", "(response.snapshot);"],
+    ["typescript", "  console.l", "og.log(response.snapshot);", "og(response.snapshot);"],
+    ["typescript", "  console.lo", "g.log(message);", "g(message);"],
+    ["typescript", "  console.lo", ".log(message);", "g(message);"],
+    ["typescript", "  console.", "log.log(message);", "log(message);"],
+    ["typescript", "  console.i", ".log(message);", ".log(message);"],
+    ["typescript", "  console.l", "oger.log(message);", "oger.log(message);"],
+    ["typescript", "  logger.l", "og.log(message);", "og.log(message);"],
+    ["typescript", "  value", ".log(message);", ".log(message);"],
     ["javascript", "  console.warn", ".warn(message);", "(message);"],
     ["typescript", "  logger.log", ".log(message);", ".log(message);"],
     ["typescript", "  console.log", ".logLevel", ".logLevel"],

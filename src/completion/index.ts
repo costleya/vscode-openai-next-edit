@@ -172,6 +172,29 @@ function isValidInsertion(
   return eol === "\r\n" ? !/(?<!\r)\n|\r(?!\n)/.test(text) : !/\r/.test(text);
 }
 
+function trimRepeatedConsoleCall(
+  source: string,
+  cursor: number,
+  insertion: string,
+  languageId: string,
+): string {
+  const call = /^([a-z]*)\.(log|info|warn|error|debug)(?=\()/u.exec(insertion);
+  if (!call) return insertion;
+  const [, fragment, method] = call;
+  const dot = source.lastIndexOf(".", cursor - 1);
+  if (dot < 0) return insertion;
+  const typed = source.slice(dot + 1, cursor);
+  const remaining = method!.slice(typed.length);
+  // Only repair an exact replay of a known console method and its missing fragment.
+  if (
+    !method!.startsWith(typed) ||
+    (fragment && fragment !== remaining) ||
+    memberReceiverInCode(source, dot, languageId) !== "console"
+  )
+    return insertion;
+  return remaining + insertion.slice(call[0].length);
+}
+
 export async function requestCompletionResult(
   context: CompletionContext,
   provider: ModelProvider,
@@ -205,26 +228,17 @@ export async function requestCompletionResult(
   if (typeof result.text !== "string") return { status: "invalid" };
   let { text } = result;
   if (text === "<|no_completion|>") return { status: "no_edit" };
-  if (/^\.[$_\p{ID_Start}]/u.test(text) && active.start === 0) {
+  if (active.start === 0) {
     if (
+      /^\.[$_\p{ID_Start}]/u.test(text) &&
       active.text.charAt(localCursor - 1) === "." &&
       memberReceiverInCode(active.text, localCursor - 1, context.languageId)
-    ) {
+    )
       text = text.slice(1);
-    } else {
-      const loggingCall = /^\.(log|info|warn|error|debug)(?=\()/u.exec(text);
-      // These console methods are callable directly. Arbitrary receivers can
-      // legitimately repeat a member name, so leave those chains intact.
-      if (
-        loggingCall &&
-        memberReceiverInCode(active.text, localCursor, context.languageId) ===
-          `console.${loggingCall[1]}`
-      )
-        text = text.slice(loggingCall[0].length);
-    }
+    text = trimRepeatedConsoleCall(active.text, localCursor, text, context.languageId);
+    if (text.length <= maxCompletionCodeUnits)
+      text = restoreSourceLineBreaks(active.text, localCursor, text, context.languageId, eol);
   }
-  if (active.start === 0 && text.length <= maxCompletionCodeUnits)
-    text = restoreSourceLineBreaks(active.text, localCursor, text, context.languageId, eol);
   if (!isValidInsertion(text, prefix, suffix, eol)) return { status: "invalid" };
   return { status: "edit", edit: { offset: cursor, text } };
 }
