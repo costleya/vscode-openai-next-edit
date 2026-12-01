@@ -6,7 +6,7 @@ import {
 } from "../context/index";
 import type { ModelProvider, ProviderOutcome } from "../provider/index";
 import { partitionPrompt } from "../provider-cache";
-import { memberReceiverInCode } from "./member-prefix";
+import { memberReceiverInCode, restoreSourceLineBreaks } from "./member-prefix";
 
 const maxCompletionCodeUnits = 32_000;
 const cachePrefixBlockCodeUnits = 4_096;
@@ -223,6 +223,8 @@ export async function requestCompletionResult(
         text = text.slice(loggingCall[0].length);
     }
   }
+  if (active.start === 0 && text.length <= maxCompletionCodeUnits)
+    text = restoreSourceLineBreaks(active.text, localCursor, text, context.languageId, eol);
   if (!isValidInsertion(text, prefix, suffix, eol)) return { status: "invalid" };
   return { status: "edit", edit: { offset: cursor, text } };
 }

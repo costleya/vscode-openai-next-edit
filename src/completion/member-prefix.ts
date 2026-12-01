@@ -14,6 +14,43 @@ const sourceTokens = [
   quotedString,
   template,
 ].join("|");
+const escapedLineBreak = /\\(?:r\\n|n)/;
+
+/** Restore serialized line breaks in JS/TS code, leaving literal and comment text alone. */
+export function restoreSourceLineBreaks(
+  text: string,
+  cursor: number,
+  insertion: string,
+  languageId: string,
+  eol: "\n" | "\r\n",
+): string {
+  if (!escapedLineBreak.test(insertion) || !/^(?:java|type)script$/.test(languageId))
+    return insertion;
+
+  const source = text.slice(0, cursor) + insertion;
+  if (/<!--|-->/.test(source)) return insertion;
+  const token = new RegExp(sourceTokens, "y");
+  token.lastIndex = source.match(/^#![^\r\n\u2028\u2029]*/)?.[0].length ?? 0;
+  const code: string[] = [];
+  const repaired: string[] = [];
+  let segmentStart = cursor;
+  while (token.lastIndex < source.length) {
+    const offset = token.lastIndex;
+    const match = token.exec(source);
+    if (match) {
+      code.push(match[1] ?? " ");
+      continue;
+    }
+    const escape = source.slice(offset, offset + 4).match(escapedLineBreak);
+    if (offset < cursor || escape?.index !== 0) break;
+    repaired.push(source.slice(segmentStart, offset), eol);
+    segmentStart = offset + escape[0].length;
+    token.lastIndex = segmentStart;
+    code.push(eol);
+  }
+  if (!repaired.length || jsxOpening.test(code.join(""))) return insertion;
+  return repaired.join("") + source.slice(segmentStart);
+}
 
 /** Recognize a standalone JS/TS member receiver when the preceding source is unambiguous. */
 export function memberReceiverInCode(

@@ -535,6 +535,58 @@ describe("requestCompletion", () => {
     },
   );
 
+  it.each([
+    [
+      "typescript",
+      "#!/usr/bin/env node\nfunction f() {\n  console.",
+      "log(value)}\\n  process.stdout.write(`value\\n`);",
+      "log(value)}\n  process.stdout.write(`value\\n`);",
+    ],
+    [
+      "typescript",
+      "console.",
+      "log(value);\\r\\n  reset();\\n  finish();",
+      "log(value);\n  reset();\n  finish();",
+    ],
+    ["typescript", "console.", "log(value);\n  reset();"],
+    ["typescript", "console.", 'log("value\\n");'],
+    ["typescript", "console.", "log(`value\\n`);"],
+    ["typescript", "console.", "log(value); // display \\n"],
+    ["typescript", 'console.log("', 'value\\n");'],
+    ["javascript", "const matcher = ", "/\\n/;"],
+    ["javascript", "const matcher = /abc/;\nconsole.", "log(value);\\n  reset();"],
+    ["javascript", "const view = ", "<div>\\n</div>;"],
+    ["javascript", "<!-- legacy comment ", "\\n"],
+    ["plaintext", "A literal escape is ", "\\n"],
+  ])(
+    "restores source line breaks in %s after %j",
+    async (languageId, prefix, text, expected = text) => {
+      const ctx = context(prefix, "\n}", languageId);
+      expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+        offset: ctx.cursor,
+        text: expected,
+      });
+    },
+  );
+
+  it("uses the document CRLF and still checks for duplicated suffix after repair", async () => {
+    const ctx = {
+      ...context("function f() {\r\n  console.", "\r\n  finish();\r\n}"),
+      eol: "\r\n" as const,
+    };
+    const repaired = await requestCompletion(
+      ctx,
+      provider({ status: "completed", text: "log(value);\\n  reset();" }),
+    );
+    expect(repaired?.text).toBe("log(value);\r\n  reset();");
+    expect(
+      await requestCompletion(
+        ctx,
+        provider({ status: "completed", text: "log(value);\\n  finish();" }),
+      ),
+    ).toBeUndefined();
+  });
+
   it("rejects a repeated prefix line and partial suffix", async () => {
     const ctx = context("function f() {\n  const value = ", ");\n  return value;\n}");
     expect(
