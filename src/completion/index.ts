@@ -12,8 +12,13 @@ const maxCompletionCodeUnits = 32_000;
 const cachePrefixBlockCodeUnits = 4_096;
 type CompletionContext = OutboundContext & { languageId: string; eol?: "\n" | "\r\n" };
 
-const instructions =
-  "Complete code at the cursor. Return only the raw text to insert, with no markdown fences, explanation, echoed context, or formatting-only changes. Preserve existing indentation and line endings. If no useful insertion is needed, including when the code is already complete, return exactly <|no_completion|>.";
+const instructions = [
+  "Complete code at the cursor. The prefix and suffix are already in the editor, and the cursor may split an identifier. Return only the raw text to insert between them. Keep all existing source in place, including punctuation and closing delimiters. Do not copy nearby code into the answer or add markdown fences, explanation, or formatting-only changes. Preserve existing indentation and line endings. If no useful insertion is needed, return exactly <|no_completion|>.",
+  "Examples (backticks in these examples delimit text and are not part of the output):",
+  "- Prefix ends in `process.st`, suffix is empty, intended result is `process.stdout`. Return `dout`.",
+  "- Prefix ends in `process.`, suffix is empty, intended result is `process.stdout.write(message);`. Return `stdout.write(message);`.",
+  "- Prefix ends in `process.stdout.write(`, suffix starts with `);`, intended result is `process.stdout.write(message);`. Return `message`.",
+].join("\n");
 
 function splitsTextPair(text: string, offset: number): boolean {
   if (offset <= 0 || offset >= text.length) return false;
@@ -101,7 +106,7 @@ function buildCompletionPrompt(context: CompletionContext, localCursor: number) 
     eol,
     request: {
       input,
-      instructions: `${instructions}${reconstruction}${relatedInstructions} Use ${eol === "\r\n" ? "CRLF" : "LF"} line endings.`,
+      instructions: `${instructions}\n${reconstruction}${relatedInstructions} Use ${eol === "\r\n" ? "CRLF" : "LF"} line endings.`,
       maxOutputTokens: 1024,
     },
   };

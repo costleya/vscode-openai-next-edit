@@ -377,7 +377,10 @@ describe("requestCompletion", () => {
       const [request] = firstCall(mock.request.mock.calls);
       if (typeof request.input !== "string") throw new Error("Expected string input");
       expect(JSON.parse(request.input)).toEqual({ languageId, prefix, suffix });
-      expect(request.instructions).toMatch(/insert/i);
+      expect(request.instructions).toContain("cursor may split an identifier");
+      expect(request.instructions).toContain("Return `dout`.");
+      expect(request.instructions).toContain("Return `stdout.write(message);`.");
+      expect(request.instructions).toContain("Return `message`.");
     },
   );
 
