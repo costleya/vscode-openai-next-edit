@@ -236,7 +236,12 @@ export function createSession(
   let commandStamps: readonly ClosedStamp[] | undefined;
   let commandStampGeneration = 0;
   let navigationExpected:
-    | { editor: ForegroundSnapshot["editor"]; cursor: number; version: number }
+    | {
+        editor: ForegroundSnapshot["editor"];
+        cursor: number;
+        version: number;
+        insidePair?: boolean;
+      }
     | undefined;
   type NativeEvidence = {
     before: ForegroundSnapshot;
@@ -288,7 +293,12 @@ export function createSession(
   let automaticIntent: object | undefined;
   let diagnosticProjection: string | undefined;
   let documentSelectionPending:
-    | { editor: ForegroundSnapshot["editor"]; version: number; cursor: number }
+    | {
+        editor: ForegroundSnapshot["editor"];
+        version: number;
+        cursor: number;
+        insidePair?: boolean;
+      }
     | undefined;
   let bulkUntil = 0;
   const config = () => v.workspace.getConfiguration("openaiNextEdit");
@@ -2048,6 +2058,9 @@ export function createSession(
           ? undefined
           : current;
       const change = event.contentChanges.length === 1 ? event.contentChanges[0] : undefined;
+      // VS Code can insert both parentheses in one change, with the caret
+      // between them. Request against the new suffix in that case.
+      const pairedParentheses = change?.rangeLength === 0 && change.text.endsWith("()");
       const liveAfterChange = coordinator.canRetainTyping() ? snapshot() : undefined;
       if (
         !old &&
@@ -2055,6 +2068,10 @@ export function createSession(
         v.window.activeTextEditor?.document === d &&
         change &&
         liveAfterChange &&
+        !(
+          pairedParentheses &&
+          liveAfterChange.cursor === change.rangeOffset + change.text.length - 1
+        ) &&
         coordinator.typing(
           {
             ...liveAfterChange,
@@ -2078,6 +2095,7 @@ export function createSession(
           editor: liveAfterChange.editor,
           version: liveAfterChange.version,
           cursor: change.rangeOffset + change.text.length,
+          insidePair: pairedParentheses,
         };
         return;
       }
@@ -2133,12 +2151,12 @@ export function createSession(
           })),
         };
       }
-      const changed = event.contentChanges.length === 1 ? event.contentChanges[0] : undefined;
-      if (next && changed)
+      if (next && change)
         documentSelectionPending = {
           editor: next.editor,
           version: next.version,
-          cursor: changed.rangeOffset + changed.text.length,
+          cursor: change.rangeOffset + change.text.length,
+          insidePair: pairedParentheses,
         };
       scheduleAutomatic();
     }),
@@ -2168,15 +2186,18 @@ export function createSession(
           }
           invalidateFor("selection-change");
         }
-        const expectedDocument = documentSelectionPending;
+        const expectedDocument =
+          documentSelectionPending ??
+          (navigationExpected?.insidePair ? navigationExpected : undefined);
         const followsDocument =
           !!live &&
           !!expectedDocument &&
           live.editor === expectedDocument.editor &&
           live.version === expectedDocument.version &&
-          live.cursor === expectedDocument.cursor &&
-          live.selection.start === expectedDocument.cursor &&
-          live.selection.end === expectedDocument.cursor;
+          (live.cursor === expectedDocument.cursor ||
+            (expectedDocument.insidePair && live.cursor === expectedDocument.cursor - 1)) &&
+          live.selection.start === live.cursor &&
+          live.selection.end === live.cursor;
         documentSelectionPending = undefined;
         const expected = navigationExpected;
         navigationExpected = undefined;

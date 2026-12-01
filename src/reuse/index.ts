@@ -6,6 +6,9 @@ export type CompletedInsertion = Readonly<{
   edit: ForegroundEdit;
 }>;
 
+// Match the session's bulk-edit threshold for retained local changes.
+const MAX_LOCAL_DELETION = 1000;
+
 function eligible(snapshot: ForegroundSnapshot): boolean {
   return (
     snapshot.enabled &&
@@ -37,23 +40,30 @@ function splitsPair(text: string, offset: number): boolean {
   );
 }
 
+function isLocalChange(
+  previous: ForegroundSnapshot,
+  next: ForegroundSnapshot,
+  changes: readonly ForegroundEdit[],
+): boolean {
+  return (
+    eligible(previous) &&
+    eligible(next) &&
+    previous.uri === next.uri &&
+    previous.editor === next.editor &&
+    previous.languageId === next.languageId &&
+    previous.configurationRevision === next.configurationRevision &&
+    previous.credentialRevision === next.credentialRevision &&
+    next.version === previous.version + 1 &&
+    changes.length === 1
+  );
+}
+
 export function insertedAtCursor(
   previous: ForegroundSnapshot,
   next: ForegroundSnapshot,
   changes: readonly ForegroundEdit[],
 ): string | undefined {
-  if (
-    !eligible(previous) ||
-    !eligible(next) ||
-    previous.uri !== next.uri ||
-    previous.editor !== next.editor ||
-    previous.languageId !== next.languageId ||
-    previous.configurationRevision !== next.configurationRevision ||
-    previous.credentialRevision !== next.credentialRevision ||
-    next.version !== previous.version + 1 ||
-    changes.length !== 1
-  )
-    return undefined;
+  if (!isLocalChange(previous, next, changes)) return undefined;
 
   const change = changes[0];
   if (
@@ -78,6 +88,56 @@ export function insertedAtCursor(
     return undefined;
 
   return change.text;
+}
+
+/** Verify one Backspace-like deletion without crossing a line or a UTF-16 boundary. */
+export function deletedBeforeCursor(
+  previous: ForegroundSnapshot,
+  next: ForegroundSnapshot,
+  changes: readonly ForegroundEdit[],
+): boolean {
+  const change = changes[0];
+  if (
+    !isLocalChange(previous, next, changes) ||
+    !change ||
+    !Number.isSafeInteger(change.start) ||
+    change.start < 0 ||
+    change.start >= previous.cursor ||
+    previous.cursor - change.start > MAX_LOCAL_DELETION ||
+    change.end !== previous.cursor ||
+    change.text !== "" ||
+    /[\r\n\u2028\u2029]/.test(previous.text.slice(change.start, change.end)) ||
+    splitsPair(previous.text, change.start) ||
+    splitsPair(previous.text, change.end) ||
+    next.cursor !== change.start ||
+    splitsPair(next.text, next.cursor)
+  )
+    return false;
+  return next.text === previous.text.slice(0, change.start) + previous.text.slice(previous.cursor);
+}
+
+/** Rebase a proposed insertion onto a verified sequence of edits at the caret. */
+export function inFlightCompletionAfterChanges(
+  edit: ForegroundEdit,
+  original: ForegroundSnapshot,
+  current: ForegroundSnapshot,
+): ReturnType<typeof completionAfterTyping> {
+  if (edit.start !== original.cursor || edit.end !== original.cursor) return undefined;
+  const right = original.text.slice(original.cursor);
+  const originalLeft = original.text.slice(0, original.cursor);
+  const left = current.text.slice(0, current.cursor);
+  if (current.text.slice(current.cursor) !== right) return undefined;
+  if (left.startsWith(originalLeft))
+    return inFlightCompletionAfterTyping(edit, original, current, left.slice(originalLeft.length));
+  if (!originalLeft.startsWith(left) || splitsPair(originalLeft, left.length)) return undefined;
+  const missing = originalLeft.slice(left.length) + edit.text;
+  return {
+    kind: "remainder",
+    candidate: {
+      snapshot: current,
+      edit: { ...edit, start: current.cursor, end: current.cursor, text: missing },
+    },
+  };
 }
 
 function completionAfterTyping(

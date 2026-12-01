@@ -363,6 +363,8 @@ describe("requestCompletion", () => {
     ["python", "if ready:\r\n    ", "\r\nnext_step()\r\n", "run()\r\n    finish()"],
     ["typescript", 'const emoji = "😀";\nconst x = ', ";\n", "42"],
     ["plaintext", "Reply: ", "\n", "I cannot help with that request."],
+    ["typescript", "l", "\n", "list.push(item)"],
+    ["typescript", "state.", "\n", "state.get()"],
   ])(
     "inserts %s text without changing the surrounding document",
     async (languageId, prefix, suffix, text) => {
@@ -428,7 +430,47 @@ describe("requestCompletion", () => {
     expect(
       await requestCompletion(ctx, provider({ status: "completed", text: "42;\nnext();\n" })),
     ).toBeUndefined();
+    expect(
+      await requestCompletion(
+        context("", "tail();\n"),
+        provider({ status: "completed", text: "tail();\n" }),
+      ),
+    ).toBeUndefined();
   });
+
+  it.each([
+    ["typescript", "  process.log", "\n", "process.log(value);", "(value);"],
+    ["typescript", "console.l", "\n", "console.log(value);", "og(value);"],
+    ["typescript", "a.b", "\n", "a.b(value)", "(value)"],
+    ["rust", "values.pu", "\n", "values.push(value);", "sh(value);"],
+    ["typescript", "  process.log", "\n", "  process.log(value);", "(value);"],
+  ])(
+    "recovers a replayed cursor-line member prefix in %s",
+    async (languageId, prefix, suffix, raw, text) => {
+      const ctx = context(prefix, suffix, languageId, 100);
+      const result = await requestCompletion(ctx, provider({ status: "completed", text: raw }));
+      expect(result).toEqual({ offset: ctx.cursor, text });
+      expect(prefix + result?.text + suffix).toBe(prefix + text + suffix);
+    },
+  );
+
+  it.each([
+    ["plaintext", "console.l", "\n", "console.log(value);"],
+    ["typescript", "  process.log", "\n", " process.log(value);"],
+    ["typescript", "console.l", "\n", "console.l"],
+    ["typescript", "report.log(", ");", "report.log(value);"],
+    ["typescript", "report.log(", ");", "report.log(value)"],
+  ])(
+    "keeps existing guards for unsafe cursor-line echoes in %s",
+    async (languageId, prefix, suffix, raw) => {
+      expect(
+        await requestCompletion(
+          context(prefix, suffix, languageId),
+          provider({ status: "completed", text: raw }),
+        ),
+      ).toBeUndefined();
+    },
+  );
 
   it.each(["\n", "\r\n"])(
     "rejects an earlier function replayed into a member name (%j)",

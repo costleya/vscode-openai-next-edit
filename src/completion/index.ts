@@ -10,6 +10,9 @@ import { memberReceiverInCode, restoreSourceLineBreaks } from "./member-prefix";
 
 const maxCompletionCodeUnits = 32_000;
 const cachePrefixBlockCodeUnits = 4_096;
+const memberPath = String.raw`[$_\p{ID_Start}][$_\p{ID_Continue}]*(?:(?:\.|::)[$_\p{ID_Start}][$_\p{ID_Continue}]*)+`;
+const echoedMemberAnchor = new RegExp(`^${memberPath}$`, "u");
+const echoedMemberCall = new RegExp(String.raw`^${memberPath}\(`, "u");
 type CompletionContext = OutboundContext & { languageId: string; eol?: "\n" | "\r\n" };
 
 const instructions = [
@@ -195,6 +198,19 @@ function trimRepeatedConsoleCall(
   return remaining + insertion.slice(call[0].length);
 }
 
+function recoverEchoedCall(text: string, prefix: string, languageId: string): string | undefined {
+  if (languageId === "plaintext") return undefined;
+  const line = prefix.slice(prefix.lastIndexOf("\n") + 1);
+  const anchor = line.trimStart();
+  if (!echoedMemberAnchor.test(anchor)) return undefined;
+  const suggestion = text.startsWith(line) ? text.slice(line.length - anchor.length) : text;
+  // Require a full receiver and call boundary. A repeated individual identifier
+  // can be intentional, and indentation on a separate line is meaningful.
+  const call = echoedMemberCall.exec(suggestion);
+  if (!call?.[0].startsWith(anchor)) return undefined;
+  return suggestion.slice(anchor.length);
+}
+
 export async function requestCompletionResult(
   context: CompletionContext,
   provider: ModelProvider,
@@ -239,6 +255,7 @@ export async function requestCompletionResult(
     if (text.length <= maxCompletionCodeUnits)
       text = restoreSourceLineBreaks(active.text, localCursor, text, context.languageId, eol);
   }
+  text = recoverEchoedCall(text, prefix, context.languageId) ?? text;
   if (!isValidInsertion(text, prefix, suffix, eol)) return { status: "invalid" };
   return { status: "edit", edit: { offset: cursor, text } };
 }

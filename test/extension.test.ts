@@ -8349,7 +8349,7 @@ describe("extension editor boundary", () => {
   );
 
   it.each(["pending", "displayed"] as const)(
-    "requests a fresh FIM completion after Backspace with a %s completion",
+    "handles Backspace with a %s FIM completion",
     async (state) => {
       vi.useFakeTimers();
       const prefix = "process.stdout";
@@ -8381,17 +8381,22 @@ describe("extension editor boundary", () => {
         h.editor.selection = { active: position, start: position, end: position };
         h.selection.fire({ textEditor: h.editor });
         if (state === "pending") {
-          expect(fetch.mock.calls[0]![1].signal.aborted).toBe(true);
+          expect(fetch.mock.calls[0]![1].signal.aborted).toBe(false);
           finish(".write(message);");
           await work;
+          expect(items()[0]?.insertText).toBe("t.write(message);");
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(fetch).toHaveBeenCalledOnce();
+          await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+          expect(h.document.text).toBe("process.stdout.write(message);");
+        } else {
+          expect(items()).toEqual([]);
+          await vi.advanceTimersByTimeAsync(1000);
+          expect(fetch).toHaveBeenCalledTimes(2);
+          const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
+          expect(JSON.parse(request.input).prefix).toBe(shortened);
+          expect(items()[0]?.insertText).toBe("fresh;");
         }
-        expect(items()).toEqual([]);
-
-        await vi.advanceTimersByTimeAsync(1000);
-        expect(fetch).toHaveBeenCalledTimes(2);
-        const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-        expect(JSON.parse(request.input).prefix).toBe(shortened);
-        expect(items()[0]?.insertText).toBe("fresh;");
       } finally {
         session.dispose();
         vi.unstubAllGlobals();
@@ -8399,6 +8404,246 @@ describe("extension editor boundary", () => {
       }
     },
   );
+
+  it("reuses an in-flight completion after typing an opening parenthesis", async () => {
+    vi.useFakeTimers();
+    const prefix = "process.stdout.write";
+    const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(prefix, true);
+    try {
+      const work = session.trigger("manual");
+      await started;
+      h.document.text += "(";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "(" }],
+      });
+      const position = h.document.positionAt(offset + 1);
+      h.editor.selection = { active: position, start: position, end: position };
+      h.selection.fire({ textEditor: h.editor });
+      finish("(message);");
+      await work;
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items.map((item: { insertText: string }) => item.insertText)).toEqual(["message);"]);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledOnce();
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe("process.stdout.write(message);");
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["immediate", "deferred", "response-before-selection"] as const)(
+    "requests a fresh snapshot after auto-closing parentheses with %s caret update",
+    async (ordering) => {
+      vi.useFakeTimers();
+      const prefix = "console.log";
+      const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(prefix, true);
+      try {
+        const work = session.trigger("manual");
+        await started;
+        fetch.mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  status: "completed",
+                  content: [{ type: "output_text", text: "message" }],
+                },
+              ],
+            }),
+          ),
+        );
+        h.document.text += "()";
+        h.document.version++;
+        const position = h.document.positionAt(offset + 1);
+        if (ordering === "immediate")
+          h.editor.selection = { active: position, start: position, end: position };
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "()" }],
+        });
+        if (ordering === "response-before-selection") {
+          finish("(old);");
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        h.editor.selection = { active: position, start: position, end: position };
+        h.selection.fire({ textEditor: h.editor });
+        if (ordering === "response-before-selection") {
+          expect(
+            h.inlineProvider.provideInlineCompletionItems(
+              h.document,
+              position,
+              {},
+              { isCancellationRequested: false },
+            ),
+          ).toEqual([]);
+        } else {
+          expect(fetch.mock.calls[0]![1].signal.aborted).toBe(true);
+        }
+        if (ordering !== "response-before-selection") finish("(old);");
+        await work;
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
+        const input = JSON.parse(request.input);
+        expect(input.prefix).toBe("console.log(");
+        expect(input.suffix).toBe(")");
+        const items = h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          position,
+          {},
+          { isCancellationRequested: false },
+        );
+        expect(items.map((item: { insertText: string }) => item.insertText)).toEqual(["message"]);
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("console.log(message)");
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("reuses a matching in-flight completion after pasting parentheses", async () => {
+    vi.useFakeTimers();
+    const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(
+      "console.log",
+      true,
+    );
+    try {
+      const work = session.trigger("manual");
+      await started;
+      h.document.text += "()";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "()" }],
+      });
+      const position = h.document.positionAt(offset + 2);
+      h.editor.selection = { active: position, start: position, end: position };
+      h.selection.fire({ textEditor: h.editor });
+      finish("();");
+      await work;
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items.map((item: { insertText: string }) => item.insertText)).toEqual([";"]);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("requests the current snapshot when typing diverges after a pending Backspace", async () => {
+    vi.useFakeTimers();
+    const prefix = "process.stdout";
+    const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(prefix, true);
+    try {
+      const work = session.trigger("manual");
+      await started;
+      h.document.text = prefix.slice(0, -1);
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset - 1, rangeLength: 1, text: "" }],
+      });
+      let position = h.document.positionAt(offset - 1);
+      h.editor.selection = { active: position, start: position, end: position };
+      h.selection.fire({ textEditor: h.editor });
+      h.document.text += "x";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset - 1, rangeLength: 0, text: "x" }],
+      });
+      position = h.document.positionAt(offset);
+      h.editor.selection = { active: position, start: position, end: position };
+      h.selection.fire({ textEditor: h.editor });
+      finish(".write(message);");
+      await work;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
+      expect(JSON.parse(request.input).prefix).toBe("process.stdoux");
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items.map((item: { insertText: string }) => item.insertText)).toEqual(["fresh;"]);
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reuses a repaired member completion after typing and correcting a character", async () => {
+    vi.useFakeTimers();
+    const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(
+      "process.stdout",
+      true,
+    );
+    try {
+      const work = session.trigger("manual");
+      await started;
+      for (const [text, rangeOffset, rangeLength] of [
+        [".", offset, 0],
+        ["x", offset + 1, 0],
+        ["", offset + 1, 1],
+      ] as const) {
+        h.document.text =
+          h.document.text.slice(0, rangeOffset) +
+          text +
+          h.document.text.slice(rangeOffset + rangeLength);
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset, rangeLength, text }],
+        });
+        const position = h.document.positionAt(rangeOffset + text.length);
+        h.editor.selection = { active: position, start: position, end: position };
+        h.selection.fire({ textEditor: h.editor });
+      }
+      finish("..write(message);");
+      await work;
+      const items = h.inlineProvider.provideInlineCompletionItems(
+        h.document,
+        h.editor.selection.active,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(items.map((item: { insertText: string }) => item.insertText)).toEqual([
+        "write(message);",
+      ]);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 
   it.each(["selection", "configuration"] as const)(
     "discards an in-flight completion after typing and %s invalidation",

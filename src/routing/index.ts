@@ -57,6 +57,12 @@ export function chooseIntent(input: IntentInput): EditIntent {
   }
   if (recent.changes.length !== 1) return "next-edit";
   const change = recent.changes[0]!;
+  if (
+    recent.kind === "insertion" &&
+    change.insertedText.endsWith("()") &&
+    change.offset + change.insertedText.length === cursor + 1
+  )
+    return "continuation";
   if (change.offset + change.insertedText.length !== cursor) return "next-edit";
 
   // Typing or backspacing a standalone member name can be split into several

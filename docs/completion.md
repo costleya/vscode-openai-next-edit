@@ -8,7 +8,9 @@ each at 8,000 UTF-16 units. An approved short file can be included in full.
 This applies across languages. See [editor context](editor-context.md) for
 the workspace and exclusion rules.
 
-Only completed text responses are considered. Structured refusals and other provider failures produce no suggestion. Empty or whitespace-only responses, fences, control characters, invalid surrogate pairs, obvious context echoes, and incompatible line endings are rejected. Text that passes these checks is inserted verbatim without rewriting surrounding content. The checks can reject legitimate text and do not establish syntactic correctness.
+Only completed text responses are considered. Structured refusals and other provider failures produce no suggestion. Empty or whitespace-only responses, fences, control characters, invalid surrogate pairs, obvious context echoes, and incompatible line endings are rejected. If a reply repeats an exact member-call prefix at the cursor, the extension can validate and insert the remaining text. The checks can reject legitimate text and do not establish syntactic correctness.
+
+A pending completion can survive matching typing and a verified same-line deletion immediately before the caret. The extension compares the proposed source with the latest editor text and offers only the missing insertion at the current caret. If the prefix diverges or the text after the caret changes, it requests a fresh completion when eligible.
 
 Hosts should supply the optional `eol` value (`"\n"` or `"\r\n"`) from the editor, especially when the bounded snapshot has no line ending. Without it, line endings are inferred from the snapshot, defaulting to LF. The prompt and response validation use the selected convention.
 

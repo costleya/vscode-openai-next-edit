@@ -5,6 +5,8 @@ import {
   type ForegroundSnapshot,
 } from "../src/lifecycle";
 import {
+  deletedBeforeCursor,
+  inFlightCompletionAfterChanges,
   inFlightCompletionAfterTyping,
   reuseCompletion,
   type CompletedInsertion,
@@ -53,6 +55,175 @@ function typed(c: CompletedInsertion, text: string): [ForegroundSnapshot, [Foreg
 function apply(s: ForegroundSnapshot, edit: ForegroundEdit): string {
   return s.text.slice(0, edit.start) + edit.text + s.text.slice(edit.end);
 }
+
+function afterDeletion(s: ForegroundSnapshot, start: number): ForegroundSnapshot {
+  return {
+    ...s,
+    version: s.version + 1,
+    text: s.text.slice(0, start) + s.text.slice(s.cursor),
+    cursor: start,
+    selection: { start, end: start },
+  };
+}
+
+describe("in-flight completion after edits", () => {
+  it("preserves a response when mixed edits restore the original cursor context", () => {
+    const original = candidate("hello");
+    const current = { ...original.snapshot, version: original.snapshot.version + 2 };
+    expect(inFlightCompletionAfterChanges(original.edit, original.snapshot, current)).toEqual({
+      kind: "remainder",
+      candidate: { snapshot: current, edit: original.edit },
+    });
+  });
+
+  it("repairs a duplicate dot after mixed edits leave a typed dot", () => {
+    const text = "process.stdout";
+    const cursor = text.length;
+    const original = {
+      ...snapshot(),
+      text,
+      cursor,
+      selection: { start: cursor, end: cursor },
+    };
+    const current = {
+      ...original,
+      version: original.version + 3,
+      text: `${text}.`,
+      cursor: cursor + 1,
+      selection: { start: cursor + 1, end: cursor + 1 },
+    };
+    expect(
+      inFlightCompletionAfterChanges(
+        { start: cursor, end: cursor, text: "..write()" },
+        original,
+        current,
+      ),
+    ).toEqual({
+      kind: "remainder",
+      candidate: {
+        snapshot: current,
+        edit: { start: cursor + 1, end: cursor + 1, text: "write()" },
+      },
+    });
+  });
+
+  it("accepts successive local deletions and rebases the eventual response", () => {
+    const original = candidate("hello");
+    const first = afterDeletion(original.snapshot, 5);
+    const second = afterDeletion(first, 4);
+    expect(deletedBeforeCursor(original.snapshot, first, [{ start: 5, end: 6, text: "" }])).toBe(
+      true,
+    );
+    expect(deletedBeforeCursor(first, second, [{ start: 4, end: 5, text: "" }])).toBe(true);
+    expect(inFlightCompletionAfterChanges(original.edit, original.snapshot, second)).toEqual({
+      kind: "remainder",
+      candidate: { snapshot: second, edit: { start: 4, end: 4, text: "rehello" } },
+    });
+    const restored = {
+      ...second,
+      text: "beforehello;after",
+      cursor: 11,
+      selection: { start: 11, end: 11 },
+    };
+    expect(inFlightCompletionAfterChanges(original.edit, original.snapshot, restored)).toEqual({
+      kind: "consumed",
+    });
+    expect(
+      inFlightCompletionAfterChanges(original.edit, original.snapshot, {
+        ...restored,
+        text: "beforehelp;after",
+        cursor: 10,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("rejects deletions with changed identity, eligibility, revision, cursor, or document", () => {
+    const previous = snapshot();
+    const next = afterDeletion(previous, 5);
+    const change = [{ start: 5, end: 6, text: "" }];
+    for (const invalid of [
+      { uri: "file:///b.ts" },
+      { editor: 2 },
+      { languageId: "rust" },
+      { configurationRevision: 2 },
+      { credentialRevision: 2 },
+      { version: 3 },
+      { enabled: false },
+      { cursor: 4, selection: { start: 4, end: 4 } },
+      { text: "befor;changed" },
+    ]) {
+      expect(deletedBeforeCursor(previous, { ...next, ...invalid }, change)).toBe(false);
+    }
+    expect(deletedBeforeCursor({ ...previous, focused: false }, next, change)).toBe(false);
+  });
+
+  it("rejects forward, replacement, nonlocal, malformed and multiple changes", () => {
+    const previous = snapshot();
+    const next = afterDeletion(previous, 5);
+    for (const changes of [
+      [],
+      [{ start: 6, end: 7, text: "" }],
+      [{ start: 5, end: 6, text: "x" }],
+      [{ start: 4, end: 5, text: "" }],
+      [{ start: -1, end: 6, text: "" }],
+      [{ start: 5.5, end: 6, text: "" }],
+      [
+        { start: 5, end: 6, text: "" },
+        { start: 4, end: 5, text: "" },
+      ],
+    ])
+      expect(deletedBeforeCursor(previous, next, changes)).toBe(false);
+    const long = {
+      ...previous,
+      text: "x".repeat(10000),
+      cursor: 10000,
+      selection: { start: 10000, end: 10000 },
+    };
+    expect(
+      deletedBeforeCursor(long, afterDeletion(long, 0), [{ start: 0, end: 10000, text: "" }]),
+    ).toBe(false);
+  });
+
+  it.each(["😀", "\r\n"])("rejects deletions splitting %j", (pair) => {
+    const previous = {
+      ...snapshot(),
+      text: `a${pair}b`,
+      cursor: 3,
+      selection: { start: 3, end: 3 },
+    };
+    const next = afterDeletion(previous, 2);
+    expect(deletedBeforeCursor(previous, next, [{ start: 2, end: 3, text: "" }])).toBe(false);
+  });
+
+  it.each(["😀", "\r\n"])("rejects a projected completion split inside %j", (pair) => {
+    const original = candidate(pair + "tail");
+    const [current] = typed(original, pair.slice(0, 1));
+    expect(
+      inFlightCompletionAfterChanges(original.edit, original.snapshot, current),
+    ).toBeUndefined();
+  });
+
+  it("rejects non-insertion responses and changed suffixes", () => {
+    const original = candidate("hello");
+    const [current] = typed(original, "he");
+    expect(
+      inFlightCompletionAfterChanges({ ...original.edit, start: 5 }, original.snapshot, current),
+    ).toBeUndefined();
+    expect(
+      inFlightCompletionAfterChanges(original.edit, original.snapshot, {
+        ...current,
+        text: "beforehe;other",
+      }),
+    ).toBeUndefined();
+    expect(
+      inFlightCompletionAfterChanges(original.edit, original.snapshot, {
+        ...current,
+        text: "beforehelloo;after",
+        cursor: 12,
+      }),
+    ).toBeUndefined();
+  });
+});
 
 describe("completed insertion reuse", () => {
   it.each([

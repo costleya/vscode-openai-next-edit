@@ -1,5 +1,10 @@
 import type { TextRange } from "../context/index";
-import { inFlightCompletionAfterTyping, insertedAtCursor } from "../reuse";
+import {
+  deletedBeforeCursor,
+  inFlightCompletionAfterChanges,
+  inFlightCompletionAfterTyping,
+  insertedAtCursor,
+} from "../reuse";
 
 /** All offsets are UTF-16 offsets into text. Revision identities must change whenever
  * the corresponding configuration or credential changes, including removal. */
@@ -178,6 +183,8 @@ export function createForegroundCoordinator<Context, History, Intent>(
           snapshot: ForegroundSnapshot;
           observed: ForegroundSnapshot;
           text: string;
+          changed: boolean;
+          deleted: boolean;
           ready: Promise<void>;
           resolve: () => void;
         };
@@ -253,13 +260,15 @@ export function createForegroundCoordinator<Context, History, Intent>(
             snapshot,
             observed: snapshot,
             text: "",
+            changed: false,
+            deleted: false,
             ready: Promise.resolve(),
             resolve: () => {},
           };
         }
         const result = await host.request(intent, snapshot, controller.signal);
         const typing = active?.controller === controller ? active.typing : undefined;
-        if (typing?.text) {
+        if (typing?.changed) {
           let ready: Promise<void>;
           do {
             if (isSameEligibleSnapshot(typing.snapshot, host.snapshot())) break;
@@ -279,7 +288,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
             }
           } while (ready !== typing.ready && !controller.signal.aborted);
         }
-        if (typing?.text && active?.controller === controller && !controller.signal.aborted) {
+        if (typing?.changed && active?.controller === controller && !controller.signal.aborted) {
           if (!isSameEligibleSnapshot(typing.snapshot, host.snapshot())) return;
           if (!host.typing?.current(snapshot)) return;
           if (!result) {
@@ -288,7 +297,10 @@ export function createForegroundCoordinator<Context, History, Intent>(
           }
           const edit = normalizeEdit(result, snapshot);
           const reused =
-            edit && inFlightCompletionAfterTyping(edit, snapshot, typing.snapshot, typing.text);
+            edit &&
+            (typing.deleted
+              ? inFlightCompletionAfterChanges(edit, snapshot, typing.snapshot)
+              : inFlightCompletionAfterTyping(edit, snapshot, typing.snapshot, typing.text));
           if (!reused) {
             host.typing.retry();
             return;
@@ -319,7 +331,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
     active = { snapshot, controller, promise };
     return promise;
   }
-  /** Advance an in-flight continuation only for a verified insertion at its current cursor. */
+  /** Advance an in-flight continuation only for a verified local caret edit. */
   function typing(
     next: ForegroundSnapshot,
     changes: readonly ForegroundEdit[],
@@ -328,11 +340,14 @@ export function createForegroundCoordinator<Context, History, Intent>(
     const state = active?.typing;
     if (!state) return false;
     const text = insertedAtCursor(state.snapshot, next, changes);
-    if (text === undefined) return false;
+    const deleted = text === undefined && deletedBeforeCursor(state.snapshot, next, changes);
+    if (text === undefined && !deleted) return false;
     state.resolve();
     state.snapshot = capture(next)!;
     state.observed = capture(live)!;
-    state.text += text;
+    state.text += text ?? "";
+    state.changed = true;
+    state.deleted ||= deleted;
     state.ready = new Promise<void>((resolve) => {
       state.resolve = resolve;
     });
@@ -341,7 +356,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
   }
   function typingSelection(): boolean {
     const state = active?.typing;
-    if (!state?.text || !isSameEligibleSnapshot(state.snapshot, host.snapshot())) return false;
+    if (!state?.changed || !isSameEligibleSnapshot(state.snapshot, host.snapshot())) return false;
     state.resolve();
     return true;
   }
