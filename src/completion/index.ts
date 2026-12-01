@@ -4,7 +4,11 @@ import {
   defaultActiveSuffixCodeUnits,
   type OutboundContext,
 } from "../context/index";
-import type { ModelProvider, ProviderOutcome } from "../provider/index";
+import {
+  reasoningEffortForRoute,
+  type ModelProvider,
+  type ProviderOutcome,
+} from "../provider/index";
 import { partitionPrompt } from "../provider-cache";
 import { memberReceiverInCode, restoreSourceLineBreaks } from "./member-prefix";
 
@@ -123,6 +127,7 @@ function buildCompletionPrompt(context: CompletionContext, localCursor: number) 
     eol,
     request: {
       input,
+      reasoningEffort: reasoningEffortForRoute("continuation"),
       instructions: `${instructions}\n${reconstruction}${relatedInstructions} Use ${eol === "\r\n" ? "CRLF" : "LF"} line endings.`,
       maxOutputTokens: 1024,
     },

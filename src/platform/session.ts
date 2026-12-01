@@ -46,7 +46,12 @@ import {
 } from "../lifecycle";
 import { registerInlinePresentation } from "../presentation/inline";
 import { createVSCodeEditPreview } from "../presentation/edits";
-import { createModelProvider, modelForRoute, type ProviderOutcome } from "../provider";
+import {
+  createModelProvider,
+  modelForRoute,
+  reasoningEffortForRoute,
+  type ProviderOutcome,
+} from "../provider";
 import { reuseCompletion, type CompletedInsertion } from "../reuse";
 import { chooseIntent } from "../routing";
 import type {
@@ -944,7 +949,7 @@ export function createSession(
       JSON.stringify([
         modelForRoute(request.route),
         "fast",
-        "none",
+        reasoningEffortForRoute(request.route),
         s.configurationRevision,
         s.credentialRevision,
         request.context,

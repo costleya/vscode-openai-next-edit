@@ -5,7 +5,8 @@ The provider sends a single foreground request to the OpenAI Responses API.
 cursor completion and `gpt-6.1-terra` for next edits, including anticipated
 requests. Both use Fast mode (`service_tier: "fast"`). A request can select a
 model; a `model` passed when creating the provider overrides request selection.
-Selected models must support reasoning effort `none` and Fast mode.
+Cursor completion requests use reasoning effort `low`. Next-edit requests use
+`none`. Selected models must support the requested effort and Fast mode.
 Response storage is disabled. Foreground next edits can consume incremental
 output from the Responses WebSocket, so a complete validated edit can reach the
 editor before the response finishes. The final provider outcome includes the
