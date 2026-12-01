@@ -18,6 +18,8 @@ const instructions = [
   "- Prefix ends in `process.st`, suffix is empty, intended result is `process.stdout`. Return `dout`.",
   "- Prefix ends in `process.`, suffix is empty, intended result is `process.stdout.write(message);`. Return `stdout.write(message);`.",
   "- Prefix ends in `process.stdout.write(`, suffix starts with `);`, intended result is `process.stdout.write(message);`. Return `message`.",
+  "- Prefix ends in `console.lo`, suffix is empty, intended result is `console.log(message);`. Invalid outputs: `.log(message);` and `g.log(message);`. Return `g(message);`.",
+  "- Prefix ends in `process.stdou` inside a function, suffix starts with a newline and `}`, intended statement is `process.stdout.write(message);`. Invalid outputs: `write(message);`, `(cursor after process.stdou, need to finish the call) t.write(message);`, and `t.write(message);` followed by another `}`. Return `t.write(message);`.",
 ].join("\n");
 
 function splitsTextPair(text: string, offset: number): boolean {

@@ -381,6 +381,13 @@ describe("requestCompletion", () => {
       expect(request.instructions).toContain("Return `dout`.");
       expect(request.instructions).toContain("Return `stdout.write(message);`.");
       expect(request.instructions).toContain("Return `message`.");
+      expect(request.instructions).toContain(
+        "Invalid outputs: `.log(message);` and `g.log(message);`.",
+      );
+      expect(request.instructions).toContain(
+        "(cursor after process.stdou, need to finish the call)",
+      );
+      expect(request.instructions).toContain("Return `t.write(message);`.");
     },
   );
 
