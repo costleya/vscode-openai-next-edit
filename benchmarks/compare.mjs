@@ -97,12 +97,7 @@ function offlineResponse(scenario, intent) {
   if (scenario.id === "cal-nearby-02") return new Response("", { status: 500 });
   let text;
   if (intent === "continuation")
-    text = JSON.stringify({
-      edit:
-        scenario.id === "cal-continuation-01"
-          ? { before: "Math.min(value,", replacement: "Math.min(value, max);" }
-          : null,
-    });
+    text = scenario.id === "cal-continuation-01" ? " max);" : "<|no_completion|>";
   else if (scenario.id === "cal-nearby-01")
     text = JSON.stringify({
       edit: {

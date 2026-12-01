@@ -643,18 +643,15 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
         headers: { Authorization: "Bearer fixture-only-no-network" },
         body: JSON.stringify({
           model: modelForRoute(route === "sequence" ? "next-edit" : route),
-          instructions: "synthetic",
-          text: {
-            format: {
-              name:
-                route === "continuation"
-                  ? "anchored_completion"
-                  : route === "sequence"
-                    ? "next_edit_sequence"
-                    : "next_edit",
-            },
-          },
-          input: JSON.stringify({ prefix: "fixture" }),
+          instructions: route === "continuation" ? "<|no_completion|>" : "synthetic",
+          ...(route !== "continuation"
+            ? {
+                text: {
+                  format: { name: route === "sequence" ? "next_edit_sequence" : "next_edit" },
+                },
+              }
+            : {}),
+          input: "synthetic fixture request",
         }),
       });
       const body = (await response.json()) as {
@@ -691,15 +688,9 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
     await commands.get("nextEditMatrix.transport")!();
     choice = undefined;
     await commands.get("nextEditMatrix.prepare")!();
-    assert.equal(
-      await requestTransport("continuation"),
-      JSON.stringify({ edit: { before: "e", replacement: "e, 2" } }),
-    );
+    assert.equal(await requestTransport("continuation"), transportFixtures.texts.continuation);
     await commands.get("nextEditMatrix.transport")!();
-    assert.equal(
-      await requestTransport("continuation"),
-      JSON.stringify({ edit: { before: "e", replacement: "e, 2" } }),
-    );
+    assert.equal(await requestTransport("continuation"), transportFixtures.texts.continuation);
     choice = "deletion";
     await commands.get("nextEditMatrix.prepare")!();
     assert.equal(

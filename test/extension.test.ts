@@ -275,10 +275,6 @@ function setup() {
   };
 }
 
-function anchoredCompletion(before: string, insertion: string) {
-  return JSON.stringify({ edit: { before, replacement: before + insertion } });
-}
-
 function delayedCompletionFixture(prefix = "const value = ", seedHistory = false) {
   const h = setup();
   h.document.text = seedHistory ? "" : prefix;
@@ -304,24 +300,15 @@ function delayedCompletionFixture(prefix = "const value = ", seedHistory = false
         ],
       }),
     );
-  let before = "";
   const fetch = vi
     .fn()
     .mockImplementationOnce(() => {
-      before = h.document.text.slice(0, h.document.offsetAt(h.editor.selection.active)).slice(-1);
       entered();
       return new Promise<Response>((resolve) => {
         finish = resolve;
       });
     })
-    .mockImplementation(() =>
-      response(
-        anchoredCompletion(
-          h.document.text.slice(0, h.document.offsetAt(h.editor.selection.active)).slice(-1),
-          "fresh;",
-        ),
-      ),
-    );
+    .mockResolvedValue(response("fresh;"));
   vi.stubGlobal("fetch", fetch);
   const session = createExtensionSession(h.api, h.context);
   if (seedHistory) {
@@ -342,10 +329,7 @@ function delayedCompletionFixture(prefix = "const value = ", seedHistory = false
     started,
     fetch,
     session,
-    finish: (text = "a+b;") =>
-      finish(
-        response(text === "<|no_completion|>" ? '{"edit":null}' : anchoredCompletion(before, text)),
-      ),
+    finish: (text = "a+b;") => finish(response(text)),
   };
 }
 
@@ -2159,7 +2143,7 @@ describe("extension editor boundary", () => {
       };
       const output =
         route === "continuation"
-          ? anchoredCompletion(" ", "42")
+          ? "42"
           : JSON.stringify({
               edits: [{ kind: "edit", anchor: "old", occurrence: 0, replacement: "new" }],
             });
@@ -2227,7 +2211,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: anchoredCompletion(" ", "42") }],
+                content: [{ type: "output_text", text: "42" }],
               },
             ],
           }),
@@ -2978,7 +2962,7 @@ describe("extension editor boundary", () => {
   });
 
   it.each([
-    ['{"edit":null}', 200, "no-edit"],
+    ["<|no_completion|>", 200, "no-edit"],
     ["<|no_completion|> extra", 200, "invalid-response"],
     ["unused", 401, "authentication-error"],
   ] as const)("reports completion outcome %s as %s", async (output, status, reason) => {
@@ -4271,7 +4255,7 @@ describe("extension editor boundary", () => {
           type: "message",
           role: "assistant",
           status: "completed",
-          content: [{ type: "output_text", text: anchoredCompletion(" ", "42") }],
+          content: [{ type: "output_text", text: "42" }],
         },
       ],
       usage: {
@@ -4399,7 +4383,7 @@ describe("extension editor boundary", () => {
       )
       .mockImplementationOnce(async () => {
         started();
-        return envelope(anchoredCompletion("\n", "value"));
+        return envelope("value");
       });
     vi.stubGlobal("fetch", fetch);
     const session = createExtensionSession(h.api, h.context);
@@ -5009,7 +4993,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: anchoredCompletion(" ", "42") }],
+                content: [{ type: "output_text", text: "42" }],
               },
             ],
           }),
@@ -5518,9 +5502,7 @@ describe("extension editor boundary", () => {
         dispose: vi.fn(),
         request: async (_input, _signal, observer) => {
           observer?.({ status, dispatchAttempts: 1 });
-          return status === "completed"
-            ? { status, text: anchoredCompletion(" ", "42") }
-            : { status };
+          return status === "completed" ? { status, text: "42" } : { status };
         },
       }));
       const session = createExtensionSession(h.api, h.context);
@@ -5859,9 +5841,9 @@ describe("extension editor boundary", () => {
       )
       .mockImplementationOnce(async () => {
         entered();
-        return envelope('{"edit":null}');
+        return envelope("<|no_completion|>");
       })
-      .mockResolvedValue(envelope('{"edit":null}'));
+      .mockResolvedValue(envelope("<|no_completion|>"));
     vi.stubGlobal("fetch", fetch);
     const session = createExtensionSession(h.api, h.context);
     try {
@@ -6721,7 +6703,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: anchoredCompletion(" ", "42") }],
+                content: [{ type: "output_text", text: "42" }],
               },
             ],
           }),
@@ -8530,7 +8512,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: anchoredCompletion(" ", "a+b;") }],
+                content: [{ type: "output_text", text: "a+b;" }],
               },
             ],
           }),
@@ -8600,7 +8582,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: anchoredCompletion(" ", "a+b;") }],
+                content: [{ type: "output_text", text: "a+b;" }],
               },
             ],
           }),
@@ -8849,7 +8831,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: anchoredCompletion(" ", "a+b;") }],
+                content: [{ type: "output_text", text: "a+b;" }],
               },
             ],
           }),
@@ -8965,7 +8947,7 @@ describe("extension editor boundary", () => {
         )
         .mockImplementationOnce(async () => {
           ready();
-          return envelope(anchoredCompletion("\n", "a+b;"));
+          return envelope("a+b;");
         });
       vi.stubGlobal("fetch", fetch);
       const session = createExtensionSession(h.api, h.context);
@@ -9045,7 +9027,7 @@ describe("extension editor boundary", () => {
           }),
         ),
       )
-      .mockResolvedValueOnce(envelope(anchoredCompletion("\n", "a+b;")));
+      .mockResolvedValueOnce(envelope("a+b;"));
     vi.stubGlobal("fetch", fetch);
     const session = createExtensionSession(h.api, h.context, {
       observeDiagnostic: (event) => {

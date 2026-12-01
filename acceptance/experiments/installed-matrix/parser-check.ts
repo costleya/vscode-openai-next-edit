@@ -86,26 +86,7 @@ import { generateNextEdit } from "../../../src/edits/index";
     assert.equal(completionRequests[0].variant, noSuggestionVariant);
     assert.equal(completionRequests[0].routeContract, "continuation");
     assert.equal(completionRequests[0].modelExpected, true);
-    assert.equal(transportFixtures.noSuggestionContinuation, '{"edit":null}');
-
-    transport.select("empty");
-    assert.equal((await requestCompletionResult(neutralContext, provider)).status, "invalid");
-    transport.select("continuation");
-    for (const [prefix, before] of [
-      ["const value = 😀", "😀"],
-      ["first\r\n", ""],
-      ["first\r\n    ", ""],
-    ]) {
-      const result = await provider.request({
-        input: JSON.stringify({ prefix }),
-        responseSchema: { name: "anchored_completion", strict: true, schema: {} },
-      });
-      assert.equal(result.status, "completed");
-      assert.ok(typeof result.text === "string");
-      assert.deepEqual(JSON.parse(result.text), {
-        edit: { before, replacement: before + transportFixtures.texts.continuation },
-      });
-    }
+    assert.equal(transportFixtures.noSuggestionContinuation, "<|no_completion|>");
 
     transport.select(noSuggestionVariant, { matchRoute: true });
     const nextEditEventStart = events.length;
@@ -247,14 +228,14 @@ import { generateNextEdit } from "../../../src/edits/index";
     transport.select("callThenFollowup");
     const followResponse = await provider.request({
       input: "synthetic",
-      instructions: "synthetic",
+      instructions: "<|no_completion|>",
     });
     assert.equal(followResponse.status, "completed");
     assert.equal(followResponse.text, "calculate()");
     transport.select("callThenRewrite");
     const callResponse = await provider.request({
       input: "synthetic",
-      instructions: "synthetic",
+      instructions: "<|no_completion|>",
     });
     assert.equal(callResponse.status, "completed");
     assert.equal(callResponse.text, "calculate()");
@@ -262,7 +243,7 @@ import { generateNextEdit } from "../../../src/edits/index";
     transport.select("callThenFollowupHold");
     const heldContinuation = await provider.request({
       input: "synthetic",
-      instructions: "synthetic",
+      instructions: "<|no_completion|>",
     });
     assert.equal(heldContinuation.text, "calculate()");
     const heldText = "function double(value: number) {\n    calculate()\n}\nconst follow = old;\n";
