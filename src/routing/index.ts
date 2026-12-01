@@ -9,6 +9,12 @@ export interface IntentInput {
   readonly history: readonly HistoryRecord[];
 }
 
+const expressionEnd = /^(?:[)}\]]\s*)*;?$/;
+const memberExpression =
+  /^\s*[$_\p{ID_Start}][$\p{ID_Continue}]*(?:\.[$_\p{ID_Start}][$\p{ID_Continue}]*)+$/u;
+const identifierCharacters = /^[$\p{ID_Continue}]+$/u;
+const memberSuffix = /^[$\p{ID_Continue}]+(?:\.[$\p{ID_Continue}]+)*$/u;
+
 /** Choose a request type using the current cursor context and recent edits. */
 export function chooseIntent(input: IntentInput): EditIntent {
   const { text, selection } = input;
@@ -49,9 +55,20 @@ export function chooseIntent(input: IntentInput): EditIntent {
   if (!recent || recent.afterText !== text) {
     return /(?:[([{.,:=+\-*/]|\breturn)\s*$/.test(beforeCursor) ? "continuation" : "next-edit";
   }
-  if (recent.kind !== "insertion" || recent.changes.length !== 1) return "next-edit";
+  if (recent.changes.length !== 1) return "next-edit";
   const change = recent.changes[0]!;
   if (change.offset + change.insertedText.length !== cursor) return "next-edit";
+
+  // Typing or backspacing a standalone member name can be split into several
+  // history records. Continue the expression even if this edit has no dot.
+  if (
+    memberExpression.test(beforeCursor) &&
+    expressionEnd.test(afterCursor.trim()) &&
+    ((recent.kind === "insertion" && identifierCharacters.test(change.insertedText)) ||
+      (recent.kind === "deletion" && memberSuffix.test(change.removedText)))
+  )
+    return "continuation";
+  if (recent.kind !== "insertion") return "next-edit";
 
   const oldLineStart =
     change.offset === 0 ? 0 : recent.beforeText.lastIndexOf("\n", change.offset - 1) + 1;
@@ -70,7 +87,7 @@ export function chooseIntent(input: IntentInput): EditIntent {
   // Starting member access at the end of a declaration initializer is an
   // unfinished expression, even though the line contains a declaration.
   if (
-    /^(?:[)}\]]\s*)*;?$/.test(oldSuffix.trim()) &&
+    expressionEnd.test(oldSuffix.trim()) &&
     change.insertedText.endsWith(".") &&
     /(?:[\p{ID_Continue}$]|[)\]])\.$/u.test(beforeCursor)
   )

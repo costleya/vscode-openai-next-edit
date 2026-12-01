@@ -134,6 +134,42 @@ describe("intent routing", () => {
     expect(doc.intent(offset + 5)).toBe("next-edit");
   });
 
+  it.each([
+    ["  process.st", "  process.st", 0, "d", "continuation"],
+    ["  process.st;", "  process.st", 0, "d", "continuation"],
+    ["  process.stdout.write", "  process.std", "out.write".length, "", "continuation"],
+    ["  process.stout", "  process.st", 0, "d", "next-edit"],
+    ["  process.stdout.write", "  process.stdout", ".write".length, "", "next-edit"],
+    ["  process.stale", "  process.st", "ale".length, "d", "next-edit"],
+  ])("routes a member-name edit in %j at the end of %j", (before, prefix, length, text, route) => {
+    const doc = editor(before);
+    doc.edit(prefix.length, length, text);
+    expect(doc.intent(prefix.length + text.length)).toBe(route);
+  });
+
+  it("keeps a member-name edit made with a second document change on the next-edit route", () => {
+    const history = new HistoryTracker();
+    const text = "process.std\nvalue()";
+    history.open(fileId, "process.st\nvalue");
+    history.record({
+      fileId,
+      afterText: text,
+      changes: [
+        { offset: "process.st".length, length: 0, text: "d" },
+        { offset: "process.st\nvalue".length, length: 0, text: "()" },
+      ],
+    });
+    const cursor = "process.std".length;
+    expect(
+      chooseIntent({
+        fileId,
+        text,
+        selection: { anchor: cursor, active: cursor },
+        history: history.getRecords(),
+      }),
+    ).toBe("next-edit");
+  });
+
   it("continues inside an inline empty body after deletion", () => {
     const doc = editor("function f() {return 1;}");
     const offset = doc.text.indexOf("return 1;");
