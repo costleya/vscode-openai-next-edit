@@ -452,6 +452,29 @@ describe("requestCompletion", () => {
     },
   );
 
+  it.each(['message");', "onsole.log(message);", "(message);"])(
+    "rejects a copied block after the leading fragment %j",
+    async (leading) => {
+      const earlier = [
+        "  const response = await loadSnapshot(name);",
+        "  if (!response) throw new Error('Missing snapshot');",
+        "  process.stdout.write(JSON.stringify(response));",
+      ].join("\n");
+      const ctx = context(`function snapshot() {\n${earlier}\n  console.log(message);\n  c`, "\n}");
+      const copied = `${leading}\n  console.log(message);\n${earlier}`;
+      const unique = "onsole.log(message);\n  reportResult(response);\n  finishSnapshot();";
+      expect(
+        await requestCompletion(ctx, provider({ status: "completed", text: copied })),
+      ).toBeUndefined();
+      expect(await requestCompletion(ctx, provider({ status: "completed", text: unique }))).toEqual(
+        {
+          offset: ctx.cursor,
+          text: unique,
+        },
+      );
+    },
+  );
+
   it.each([
     ["typescript", "  process.", 0, "stdout.write(value);\n"],
     ["javascript", "  process.", 0, "stdout.write(value);\n"],

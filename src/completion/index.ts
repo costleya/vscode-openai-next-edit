@@ -38,10 +38,13 @@ function echoes(text: string, prefix: string): boolean {
 }
 
 function splicesCopiedLinesIntoWord(text: string, prefix: string): boolean {
-  if (!/[$\p{ID_Continue}]$/u.test(prefix) || !/^[$_\p{ID_Start}]/u.test(text)) return false;
+  if (!/[$\p{ID_Continue}]$/u.test(prefix)) return false;
 
-  const lines = text.split(/\r?\n/, 3).map((line) => line.trim());
-  if (lines.length < 3 || lines.some((line) => line.length < 8)) return false;
+  const lines = text.split(/\r?\n/).map((line) => line.trim());
+  // The first line can be a fragment at the cursor. Later lines are independent
+  // of that fragment and can replay source even after otherwise plausible code.
+  const firstLine = /^[$_\p{ID_Start}]/u.test(text) ? 0 : 1;
+  if (lines.length - firstLine < 3) return false;
 
   // Require several whole lines so an ordinary identifier or a common line
   // such as a closing brace cannot be mistaken for a replay.
@@ -49,7 +52,16 @@ function splicesCopiedLinesIntoWord(text: string, prefix: string): boolean {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .join("\n");
-  return ("\n" + source + "\n").includes("\n" + lines.join("\n") + "\n");
+  const sourceLines = "\n" + source + "\n";
+  for (let start = firstLine; start <= lines.length - 3; start++) {
+    const block = lines.slice(start, start + 3);
+    if (
+      block.every((line) => line.length >= 8) &&
+      sourceLines.includes("\n" + block.join("\n") + "\n")
+    )
+      return true;
+  }
+  return false;
 }
 
 export type CompletionResult =
