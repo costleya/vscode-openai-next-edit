@@ -516,6 +516,25 @@ describe("requestCompletion", () => {
     },
   );
 
+  it.each([
+    ["typescript", "  console.log", ".log(response.snapshot);", "(response.snapshot);"],
+    ["javascript", "  console.warn", ".warn(message);", "(message);"],
+    ["typescript", "  logger.log", ".log(message);", ".log(message);"],
+    ["typescript", "  console.log", ".logLevel", ".logLevel"],
+    ["typescript", "  console.log", ".call(console, message);", ".call(console, message);"],
+    ["typescript", "`template\n  console.log", ".log(message);", ".log(message);"],
+    ["plaintext", "  console.log", ".log(message);", ".log(message);"],
+  ])(
+    "normalizes a repeated console call in %s after %j",
+    async (languageId, prefix, text, expected) => {
+      const ctx = context(prefix, "\n}", languageId);
+      expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+        offset: ctx.cursor,
+        text: expected,
+      });
+    },
+  );
+
   it("rejects a repeated prefix line and partial suffix", async () => {
     const ctx = context("function f() {\n  const value = ", ");\n  return value;\n}");
     expect(

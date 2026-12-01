@@ -205,13 +205,24 @@ export async function requestCompletionResult(
   if (typeof result.text !== "string") return { status: "invalid" };
   let { text } = result;
   if (text === "<|no_completion|>") return { status: "no_edit" };
-  if (
-    /^\.[$_\p{ID_Start}]/u.test(text) &&
-    active.start === 0 &&
-    active.text.charAt(localCursor - 1) === "." &&
-    memberReceiverInCode(active.text, localCursor - 1, context.languageId)
-  )
-    text = text.slice(1);
+  if (/^\.[$_\p{ID_Start}]/u.test(text) && active.start === 0) {
+    if (
+      active.text.charAt(localCursor - 1) === "." &&
+      memberReceiverInCode(active.text, localCursor - 1, context.languageId)
+    ) {
+      text = text.slice(1);
+    } else {
+      const loggingCall = /^\.(log|info|warn|error|debug)(?=\()/u.exec(text);
+      // These console methods are callable directly. Arbitrary receivers can
+      // legitimately repeat a member name, so leave those chains intact.
+      if (
+        loggingCall &&
+        memberReceiverInCode(active.text, localCursor, context.languageId) ===
+          `console.${loggingCall[1]}`
+      )
+        text = text.slice(loggingCall[0].length);
+    }
+  }
   if (!isValidInsertion(text, prefix, suffix, eol)) return { status: "invalid" };
   return { status: "edit", edit: { offset: cursor, text } };
 }
