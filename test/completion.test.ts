@@ -26,9 +26,23 @@ function context(
   };
 }
 
-function provider(outcome: ProviderOutcome) {
+function provider(outcome: ProviderOutcome, raw = false) {
   return {
-    request: vi.fn<ModelProvider["request"]>().mockResolvedValue(outcome),
+    request: vi.fn<ModelProvider["request"]>().mockImplementation(async ({ input }) => {
+      if (raw || outcome.status !== "completed" || outcome.text === undefined) return outcome;
+      if (outcome.text === "<|no_completion|>")
+        return { status: "completed", text: JSON.stringify({ edit: null }) };
+      const data = typeof input === "string" ? JSON.parse(input) : undefined;
+      const stable = typeof input === "string" ? undefined : JSON.parse(input.stablePrefix);
+      const live = typeof input === "string" ? undefined : JSON.parse(input.liveSuffix);
+      const prefix: string =
+        data?.prefix ?? live!.prefixBeforeStable + stable!.stablePrefix + live!.prefixAfterStable;
+      const before = prefix.split(/\r?\n/).pop() ?? "";
+      return {
+        status: "completed",
+        text: JSON.stringify({ edit: { before, replacement: before + outcome.text } }),
+      };
+    }),
   };
 }
 
@@ -45,6 +59,93 @@ function firstCall<T extends unknown[]>(calls: T[]): T {
 }
 
 describe("requestCompletionResult", () => {
+  it("requests a strict anchored schema and inserts only the replacement delta", async () => {
+    const ctx = context("first\n😀 process.st", "();");
+    const mock = provider(
+      {
+        status: "completed",
+        text: JSON.stringify({ edit: { before: "process.st", replacement: "process.stdout" } }),
+      },
+      true,
+    );
+    expect(await requestCompletionResult(ctx, mock)).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text: "dout" },
+    });
+    const request = firstCall(mock.request.mock.calls)[0];
+    expect(request.responseSchema).toMatchObject({ name: "anchored_completion", strict: true });
+    expect(JSON.parse(request.input as string).cursor).toEqual({ line: 1, column: 13 });
+  });
+
+  it.each([
+    ['{"edit":null}', "no_edit"],
+    ['{"edit":{"before":"x = ","replacement":"x = "}}', "no_edit"],
+    ['{"edit":{"before":"x = ","replacement":"x = 42"}}', "edit"],
+    ['{"edit":{"before":"","replacement":"42"}}', "invalid"],
+    ['{"edit":{"before":"wrong","replacement":"wrong42"}}', "invalid"],
+    ['{"edit":{"before":"x = ","replacement":"42"}}', "invalid"],
+    ['{"edit":{"before":"x = ","replacement":"x = <|no_completion|>"}}', "invalid"],
+    ['{"edit":{"before":"x = ","replacement":"x = 42","extra":1}}', "invalid"],
+    ['{"edit":null,"extra":1}', "invalid"],
+    ['{"edit":{}}', "invalid"],
+    ['{"edit":42}', "invalid"],
+    ["null", "invalid"],
+    ["true", "invalid"],
+    ["[]", "invalid"],
+    ["not json", "invalid"],
+  ])("validates wire payload %s", async (text, status) => {
+    const result = await requestCompletionResult(
+      context("x = ", ";"),
+      provider({ status: "completed", text }, true),
+    );
+    expect(result.status).toBe(status);
+  });
+
+  it.each(["", "  "])("accepts an empty anchor on an indentation-only line %j", async (prefix) => {
+    const ctx = context(prefix, "\n");
+    expect(
+      await requestCompletionResult(
+        ctx,
+        provider(
+          {
+            status: "completed",
+            text: '{"edit":{"before":"","replacement":"value"}}',
+          },
+          true,
+        ),
+      ),
+    ).toEqual({ status: "edit", edit: { offset: ctx.cursor, text: "value" } });
+  });
+
+  it("accepts an empty anchor at the start of a line with code after the cursor", async () => {
+    const ctx = context("previous();\n", "existing();\n");
+    expect(
+      await requestCompletionResult(
+        ctx,
+        provider(
+          {
+            status: "completed",
+            text: JSON.stringify({ edit: { before: "", replacement: "inserted();\n" } }),
+          },
+          true,
+        ),
+      ),
+    ).toEqual({ status: "edit", edit: { offset: ctx.cursor, text: "inserted();\n" } });
+  });
+
+  it.each([
+    ["😀", "\ude00"],
+    ["\r\n", "\n"],
+  ])("rejects an anchor starting inside a text pair", async (prefix, before) => {
+    const text = JSON.stringify({ edit: { before, replacement: before + "value" } });
+    expect(
+      await requestCompletionResult(
+        context(prefix, ""),
+        provider({ status: "completed", text }, true),
+      ),
+    ).toEqual({ status: "invalid" });
+  });
+
   it("propagates an unexpected provider rejection through both APIs", async () => {
     const error = new Error("provider rejected");
     const mock = { request: vi.fn().mockRejectedValue(error) };
@@ -71,6 +172,7 @@ describe("requestCompletionResult", () => {
         languageId,
         prefix,
         suffix: "",
+        cursor: { line: prefix.split("\n").length - 1, column: 0 },
       });
     },
   );
@@ -131,6 +233,7 @@ describe("requestCompletionResult", () => {
       languageId: "python",
       prefix,
       suffix: "\n",
+      cursor: { line: 1, column: 11 },
       related: nextEditExcerpts,
     });
     expect(nextEditExcerpts).toEqual([
@@ -153,7 +256,7 @@ describe("requestCompletionResult", () => {
     expect(
       await requestCompletionResult(
         context("const x = ", ";"),
-        provider({ status: "completed", text }),
+        provider({ status: "completed", text }, true),
       ),
     ).toEqual({ status: "invalid" });
   });
@@ -230,6 +333,7 @@ describe("requestCompletionResult", () => {
       prefix.slice(-24000),
     );
     expect(live.suffix).toBe("suffix");
+    expect(live.cursor).toEqual({ line: 0, column: 24000 });
   });
 
   it("keeps related excerpts in the live portion of a partitioned completion", async () => {
@@ -284,6 +388,7 @@ describe("requestCompletion", () => {
       prefixBeforeStable: prefix.slice(2000, 4096),
       prefixAfterStable: prefix.slice(20480),
       suffix,
+      cursor: { line: 0, column: 24000 },
     });
     expect(live.prefixBeforeStable + stable.stablePrefix + live.prefixAfterStable).toBe(
       prefix.slice(-24000),
@@ -376,18 +481,13 @@ describe("requestCompletion", () => {
       );
       const [request] = firstCall(mock.request.mock.calls);
       if (typeof request.input !== "string") throw new Error("Expected string input");
-      expect(JSON.parse(request.input)).toEqual({ languageId, prefix, suffix });
-      expect(request.instructions).toContain("cursor may split an identifier");
-      expect(request.instructions).toContain("Return `dout`.");
-      expect(request.instructions).toContain("Return `stdout.write(message);`.");
-      expect(request.instructions).toContain("Return `message`.");
-      expect(request.instructions).toContain(
-        "Invalid outputs: `.log(message);` and `g.log(message);`.",
-      );
-      expect(request.instructions).toContain(
-        "(cursor after process.stdou, need to finish the call)",
-      );
-      expect(request.instructions).toContain("Return `t.write(message);`.");
+      const lines = prefix.split(/\r?\n/);
+      expect(JSON.parse(request.input)).toEqual({
+        languageId,
+        prefix,
+        suffix,
+        cursor: { line: lines.length - 1, column: lines.at(-1)!.length },
+      });
     },
   );
 

@@ -63,9 +63,8 @@ export function install(
       throw Error("Invalid request body");
     }
     const input = JSON.stringify(body.input);
-    const instructions = typeof body.instructions === "string" ? body.instructions : "";
-    const continuationContract = instructions.includes("<|no_completion|>");
     const formatName = body.text?.format?.name;
+    const continuationContract = formatName === "anchored_completion";
     const nextEditContract = formatName === "next_edit" || formatName === "next_edit_sequence";
     const sequence = count;
     const selected = variant;
@@ -108,6 +107,22 @@ export function install(
         : fixtures.noSuggestionContinuation;
     };
     const formatPayload = (payload: string | Record<string, unknown>) => {
+      if (continuationContract && typeof payload === "string") {
+        if (payload === fixtures.noSuggestionContinuation) return { edit: null };
+        if (selected === "empty") return payload;
+        const parts =
+          typeof body.input === "string"
+            ? [body.input]
+            : body.input[0].content.map((part: { text: string }) => part.text);
+        const prompt = parts.map((part: string) => JSON.parse(part));
+        const prefix =
+          prompt.length === 1
+            ? prompt[0].prefix
+            : prompt[1].prefixBeforeStable + prompt[0].stablePrefix + prompt[1].prefixAfterStable;
+        const line = prefix.split(/\r\n|\r|\n/).at(-1) ?? "";
+        const before = line.trim() ? (Array.from(line).at(-1) ?? "") : "";
+        return { edit: { before, replacement: before + payload } };
+      }
       if (!nextEditContract || typeof payload === "string") return payload;
       const edit = payload.kind === "no_edit" ? null : payload;
       return formatName === "next_edit_sequence" ? { edits: edit ? [edit] : [] } : { edit };

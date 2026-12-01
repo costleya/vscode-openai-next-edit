@@ -9,8 +9,8 @@ Selected models must support reasoning effort `none` and Fast mode.
 Response storage is disabled. Foreground next edits can consume incremental
 output from the Responses WebSocket, so a complete validated edit can reach the
 editor before the response finishes. The final provider outcome includes the
-complete response. Both next-edit routes use Responses API Structured Outputs
-with a strict schema in `text.format`. Cursor completion uses plain text.
+complete response. Cursor completion and both next-edit routes use Responses
+API Structured Outputs with a strict schema in `text.format`.
 Cursor completion and the HTTPS fallback consume completed responses.
 
 The extension supplies a credential getter backed by its configured settings or

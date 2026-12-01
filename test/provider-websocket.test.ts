@@ -591,15 +591,20 @@ describe("Responses WebSocket transport", () => {
       const socket = FakeSocket.instances[0]!;
       await socket.untilSent(1);
       expect(socket.sent[0]).toMatchObject({ model: "gpt-6-luna", service_tier: "fast" });
-      expect(socket.sent[0].text).toEqual({ verbosity: "low" });
-      expect(socket.sent[0].text).not.toHaveProperty("format");
-      socket.message({ type: "response.completed", response: completed("<|no_completion|>") });
-      await completion;
+      expect(socket.sent[0].text).toMatchObject({
+        verbosity: "low",
+        format: { type: "json_schema", name: "anchored_completion", strict: true },
+      });
+      socket.message({
+        type: "response.completed",
+        response: completed('{"edit":{"before":"x = ","replacement":"x = 42"}}'),
+      });
+      expect(await completion).toEqual({ status: "edit", edit: { offset: cursor, text: "42" } });
       const edit = generateNextEdit({ snapshot, context, history: [] }, provider);
       await socket.untilSent(2);
       expect(socket.sent[1]).toMatchObject({ model: "gpt-6.1-terra", service_tier: "fast" });
-      socket.message({ type: "response.completed", response: completed('{"kind":"no_edit"}') });
-      await edit;
+      socket.message({ type: "response.completed", response: completed('{"edit":null}') });
+      expect(await edit).toEqual({ status: "no_edit" });
     } finally {
       provider.dispose();
     }
