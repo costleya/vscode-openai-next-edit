@@ -1213,7 +1213,9 @@ export function createSession(
       },
       current: (original) => freshClosed(attemptStamps.get(original)),
       transfer: (original, next) => {
-        attemptScopes.set(next, attemptScopes.get(original)!);
+        const scope = attemptScopes.get(original)!;
+        scope.record("reuse", { reason: "reused" });
+        attemptScopes.set(next, scope);
         attemptStamps.set(next, attemptStamps.get(original)!);
         continuationAttempts.add(next);
         remainderAttempts.add(next);

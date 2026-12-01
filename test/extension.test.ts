@@ -8320,6 +8320,8 @@ describe("extension editor boundary", () => {
         expect(items.map((item: { insertText: string }) => item.insertText)).toEqual(
           remainder ? [remainder] : [],
         );
+        const lines = h.appendOutputLine.mock.calls.map(([line]) => line);
+        expect(lines.some((line) => line.includes("stage=reuse reason=reused"))).toBe(!!remainder);
         if (remainder) {
           vi.mocked(h.api.languages.getDiagnostics).mockReturnValue([
             { range: { start: initial, end: initial }, severity: 0 },
@@ -8338,6 +8340,58 @@ describe("extension editor boundary", () => {
         expect(fetch).toHaveBeenCalledOnce();
         if (remainder) await h.commands.get("openaiNextEdit.acceptSuggestion")!();
         expect(h.document.text).toBe("const value = a+b;");
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["pending", "displayed"] as const)(
+    "requests a fresh FIM completion after Backspace with a %s completion",
+    async (state) => {
+      vi.useFakeTimers();
+      const prefix = "process.stdout";
+      const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(prefix, true);
+      const items = () =>
+        h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          h.editor.selection.active,
+          {},
+          { isCancellationRequested: false },
+        );
+      try {
+        const work = session.trigger("manual");
+        await started;
+        if (state === "displayed") {
+          finish(".write(message);");
+          await work;
+          expect(items()[0]?.insertText).toBe(".write(message);");
+        }
+
+        const shortened = prefix.slice(0, -1);
+        h.document.text = shortened;
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: offset - 1, rangeLength: 1, text: "" }],
+        });
+        const position = h.document.positionAt(shortened.length);
+        h.editor.selection = { active: position, start: position, end: position };
+        h.selection.fire({ textEditor: h.editor });
+        if (state === "pending") {
+          expect(fetch.mock.calls[0]![1].signal.aborted).toBe(true);
+          finish(".write(message);");
+          await work;
+        }
+        expect(items()).toEqual([]);
+
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
+        expect(JSON.parse(request.input).prefix).toBe(shortened);
+        expect(items()[0]?.insertText).toBe("fresh;");
       } finally {
         session.dispose();
         vi.unstubAllGlobals();
