@@ -420,6 +420,28 @@ describe("requestCompletion", () => {
     ).toBeUndefined();
   });
 
+  it.each(["\n", "\r\n"])(
+    "rejects an earlier function replayed into a member name (%j)",
+    async (eol) => {
+      const opening = [
+        "async function snapshot(command: ParsedCommand) {",
+        "  const name = validateName(command.name);",
+        "  const response = await loadSnapshot(name);",
+      ].join(eol);
+      const prefix = [opening, "  process.st"].join(eol);
+      const suffix = ["", "}", "export const tail = 0;", ""].join(eol);
+      const ctx = context(prefix, suffix);
+
+      expect(
+        await requestCompletion(ctx, provider({ status: "completed", text: opening })),
+      ).toBeUndefined();
+      const continuation = "dout.write(response.snapshot);";
+      expect(
+        await requestCompletion(ctx, provider({ status: "completed", text: continuation })),
+      ).toEqual({ offset: ctx.cursor, text: continuation });
+    },
+  );
+
   it.each([
     ["typescript", "  process.", 0, "stdout.write(value);\n"],
     ["javascript", "  process.", 0, "stdout.write(value);\n"],

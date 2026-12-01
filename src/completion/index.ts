@@ -30,6 +30,21 @@ function echoes(text: string, prefix: string): boolean {
   );
 }
 
+function splicesCopiedLinesIntoWord(text: string, prefix: string): boolean {
+  if (!/[$\p{ID_Continue}]$/u.test(prefix) || !/^[$_\p{ID_Start}]/u.test(text)) return false;
+
+  const lines = text.split(/\r?\n/, 3).map((line) => line.trim());
+  if (lines.length < 3 || lines.some((line) => line.length < 8)) return false;
+
+  // Require several whole lines so an ordinary identifier or a common line
+  // such as a closing brace cannot be mistaken for a replay.
+  const source = prefix
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .join("\n");
+  return ("\n" + source + "\n").includes("\n" + lines.join("\n") + "\n");
+}
+
 export type CompletionResult =
   | { status: "edit"; edit: { offset: number; text: string } }
   | { status: "no_edit" }
@@ -122,6 +137,7 @@ function isValidInsertion(
     }) ||
     /(^|\n)\s*```/.test(text) ||
     (prefix.length >= 8 && echoes(text, prefix)) ||
+    splicesCopiedLinesIntoWord(text, prefix) ||
     (suffix.length > 0 && text.endsWith(suffix)) ||
     (!!lastPrefixLine && lastPrefixLine.length >= 8 && echoesPrefixLine) ||
     (!!lastPrefixLine &&
