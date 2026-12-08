@@ -1073,4 +1073,163 @@ describe("Responses WebSocket transport", () => {
     expect(JSON.stringify(outcome)).not.toContain("secret");
     provider.dispose();
   });
+
+  it("observes WebSocket API error details without exposing the event payload", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const observe = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const pending = provider.request({ input: "private prompt" }, undefined, observe);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    socket.message({
+      type: "error",
+      status: 429,
+      headers: { "x-request-id": "req_ws_123" },
+      error: { code: "rate_limit_exceeded", message: "private message" },
+      private: "private payload",
+    });
+    await pending;
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        status: "rate_limited",
+        httpStatus: 429,
+        errorCode: "rate_limit_exceeded",
+        requestId: "req_ws_123",
+      }),
+    );
+    expect(JSON.stringify(observe.mock.calls)).not.toMatch(/private/);
+    provider.dispose();
+  });
+
+  it("does not report an inferred HTTP status when a WebSocket error omits it", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const observe = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const pending = provider.request({ input: "x" }, undefined, observe);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    socket.message({ type: "error", error: { code: "invalid_api_key" } });
+    await pending;
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: "authentication", errorCode: "invalid_api_key" }),
+    );
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("httpStatus");
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("requestId");
+    provider.dispose();
+  });
+
+  it("notifies an API failure when a WebSocket error has no metadata", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const observe = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const pending = provider.request({ input: "x" }, undefined, observe);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    socket.message({ type: "error" });
+    expect(await pending).toMatchObject({ status: "api_error" });
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: "api_error" }),
+    );
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("httpStatus");
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("errorCode");
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("requestId");
+    provider.dispose();
+  });
+
+  it("observes status_code and a mixed-case request ID header on a nested WebSocket error", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const observe = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const pending = provider.request({ input: "x" }, undefined, observe);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    socket.message({
+      type: "error",
+      error: {
+        code: "rate_limit_exceeded",
+        status_code: 429,
+        headers: { "X-Request-Id": "req_nested_123" },
+      },
+    });
+    await pending;
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        status: "rate_limited",
+        httpStatus: 429,
+        errorCode: "rate_limit_exceeded",
+        requestId: "req_nested_123",
+      }),
+    );
+    provider.dispose();
+  });
+
+  it("uses explicit request_id fields before falling back to error headers", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const observe = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const pending = provider.request({ input: "x" }, undefined, observe);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    socket.message({
+      type: "error",
+      request_id: "req_explicit_123",
+      headers: { "x-request-id": "req_header_456" },
+      error: { request_id: "req_error_789" },
+    });
+
+    expect(await pending).toMatchObject({ status: "api_error" });
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: "api_error", requestId: "req_error_789" }),
+    );
+    provider.dispose();
+  });
+
+  it("does not attach an error code to a failed socket response without one", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const observe = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const pending = provider.request({ input: "x" }, undefined, observe);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    socket.message({
+      type: "response.completed",
+      response: {
+        status: "failed",
+        error: { message: "private failure detail" },
+        output: [],
+      },
+    });
+
+    expect(await pending).toMatchObject({ status: "malformed" });
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: "malformed" }),
+    );
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("errorCode");
+    expect(JSON.stringify(observe.mock.calls)).not.toContain("private failure detail");
+    provider.dispose();
+  });
+
+  it("observes the error code on a failed socket response", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const observe = vi.fn();
+    const provider = createModelProvider({ getApiKey: () => "key" });
+    const pending = provider.request({ input: "x" }, undefined, observe);
+    const socket = FakeSocket.instances[0]!;
+    await socket.untilSent(1);
+    socket.message({
+      type: "response.completed",
+      response: {
+        status: "failed",
+        error: { code: "server_error", message: "private failure detail" },
+        output: [],
+      },
+    });
+
+    expect(await pending).toMatchObject({ status: "malformed" });
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: "malformed", errorCode: "server_error" }),
+    );
+    expect(JSON.stringify(observe.mock.calls)).not.toContain("private failure detail");
+    provider.dispose();
+  });
 });

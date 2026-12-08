@@ -32,7 +32,11 @@ export type ProviderObservation = Readonly<{
   /** Monotonic performance.now() timestamp in this process. */
   dispatchedAtMs?: number;
   usage?: Readonly<ProviderUsage>;
+  errorCode?: string;
+  httpStatus?: number;
+  requestId?: string;
 }>;
+type ErrorDetails = Pick<ProviderObservation, "errorCode" | "httpStatus" | "requestId">;
 export type ProviderObserver = (observation: ProviderObservation) => void | Promise<void>;
 export type ProviderTextDeltaObserver = (delta: string) => void;
 
@@ -41,6 +45,7 @@ function notify(
   outcome: ProviderOutcome,
   dispatchAttempts: number,
   dispatchedAtMs?: number,
+  errorDetails?: ErrorDetails,
 ) {
   try {
     const result = observer?.({
@@ -48,6 +53,7 @@ function notify(
       dispatchAttempts,
       ...(dispatchedAtMs === undefined ? {} : { dispatchedAtMs }),
       ...(outcome.usage ? { usage: { ...outcome.usage } } : {}),
+      ...errorDetails,
     });
     if (result) void Promise.resolve(result).catch(() => {});
   } catch {
@@ -102,6 +108,48 @@ function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function errorCode(data: unknown): string | undefined {
+  const code = object(object(data)?.error)?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+async function readErrorCode(response: Response, remainingMs: number): Promise<string | undefined> {
+  if (!response.body) return undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const maxBytes = 64 * 1024;
+  let timer: number | undefined;
+  try {
+    reader = response.body.getReader();
+    const activeReader = reader;
+    const read = async () => {
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      while (true) {
+        const part = await activeReader.read();
+        if (part.done) break;
+        size += part.value.byteLength;
+        if (size > maxBytes) return undefined;
+        chunks.push(part.value);
+      }
+      const decoder = new TextDecoder();
+      const text =
+        chunks.map((chunk) => decoder.decode(chunk, { stream: true })).join("") + decoder.decode();
+      return errorCode(JSON.parse(text));
+    };
+    return await Promise.race([
+      read(),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, Math.min(100, remainingMs)));
+      }),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (reader) void reader.cancel().catch(() => {});
+  }
 }
 
 function parse(data: unknown): ProviderOutcome {
@@ -187,10 +235,17 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
       let settled = false;
       let dispatchAttempts = 0;
       let dispatchedAtMs: number | undefined;
-      const finish = (outcome: ProviderOutcome) => {
+      let receivedHttpFailure: ErrorDetails | undefined;
+      let receivedHttpOutcome: ProviderOutcome | undefined;
+      const finish = (
+        outcome: ProviderOutcome,
+        errorDetails?: ErrorDetails,
+        headersReceived = false,
+      ) => {
         if (settled) return;
-        if (outcome.status !== "cancelled" && performance.now() >= deadline) {
+        if (!headersReceived && outcome.status !== "cancelled" && performance.now() >= deadline) {
           outcome = { status: "timeout" };
+          errorDetails = receivedHttpFailure;
         }
         settled = true;
         clearTimeout(timer);
@@ -198,10 +253,17 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
         if (outcome.status === "cancelled" || outcome.status === "timeout") controller.abort();
         advance(job);
         resolve(outcome);
-        notify(observer, outcome, dispatchAttempts, dispatchedAtMs);
+        notify(observer, outcome, dispatchAttempts, dispatchedAtMs, errorDetails);
       };
       const cancel = () => finish({ status: "cancelled" });
-      const timer = setTimeout(() => finish({ status: "timeout" }), options.timeoutMs ?? 30_000);
+      const timer = setTimeout(() => {
+        if (receivedHttpOutcome) {
+          controller.abort();
+          finish(receivedHttpOutcome, receivedHttpFailure, true);
+        } else {
+          finish({ status: "timeout" });
+        }
+      }, options.timeoutMs ?? 30_000);
       const job: Job = {
         cancel,
         run: () => {
@@ -265,7 +327,13 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
                 );
                 if (settled) return;
                 if (result.kind === "response") {
-                  finish(parse(result.data));
+                  const code = errorCode(result.data);
+                  finish(
+                    parse(result.data),
+                    object(result.data)?.status === "failed" && code !== undefined
+                      ? { errorCode: code }
+                      : undefined,
+                  );
                   return;
                 }
                 if (result.kind === "error") {
@@ -277,7 +345,11 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
                   return;
                 }
                 if (result.kind === "api_error") {
-                  finish(apiError(result.status));
+                  finish(apiError(result.status), {
+                    ...(result.errorCode === undefined ? {} : { errorCode: result.errorCode }),
+                    ...(result.httpStatus === undefined ? {} : { httpStatus: result.httpStatus }),
+                    ...(result.requestId === undefined ? {} : { requestId: result.requestId }),
+                  });
                   return;
                 }
               }
@@ -291,22 +363,64 @@ export function createModelProvider(options: Options): ModelProvider & { dispose
               if (settled) return;
               markDispatch();
               const response = await dispatch("https://api.openai.com/v1/responses", init);
-              if (settled || !response.ok) {
+              if (settled) {
                 void response.body?.cancel().catch(() => {});
               }
               if (settled) return;
+              const requestId = response.headers?.get("x-request-id") ?? undefined;
               if (!response.ok) {
-                finish(apiError(response.status));
+                if (performance.now() >= deadline) {
+                  void response.body?.cancel().catch(() => {});
+                  finish({ status: "timeout" });
+                  return;
+                }
+                receivedHttpFailure = {
+                  httpStatus: response.status,
+                  ...(requestId === undefined ? {} : { requestId }),
+                };
+                receivedHttpOutcome = apiError(response.status);
+                if (!observer) {
+                  void response.body?.cancel().catch(() => {});
+                  finish(receivedHttpOutcome, receivedHttpFailure, true);
+                  return;
+                }
+                const code = await readErrorCode(response, deadline - performance.now());
+                finish(
+                  receivedHttpOutcome,
+                  {
+                    httpStatus: response.status,
+                    ...(code === undefined ? {} : { errorCode: code }),
+                    ...(requestId === undefined ? {} : { requestId }),
+                  },
+                  true,
+                );
                 return;
               }
               let data: unknown;
               try {
                 data = await response.json();
               } catch (error) {
-                finish({ status: error instanceof SyntaxError ? "malformed" : "transport_error" });
+                finish(
+                  { status: error instanceof SyntaxError ? "malformed" : "transport_error" },
+                  {
+                    httpStatus: response.status,
+                    ...(requestId === undefined ? {} : { requestId }),
+                  },
+                );
                 return;
               }
-              finish(parse(data));
+              const code = errorCode(data);
+              const outcome = parse(data);
+              finish(
+                outcome,
+                outcome.status === "malformed" || object(data)?.status === "failed"
+                  ? {
+                      httpStatus: response.status,
+                      ...(code === undefined ? {} : { errorCode: code }),
+                      ...(requestId === undefined ? {} : { requestId }),
+                    }
+                  : undefined,
+              );
             } catch {
               finish({ status: "transport_error" });
             }

@@ -3000,6 +3000,38 @@ describe("extension editor boundary", () => {
     }
   });
 
+  it("writes API error details to Output without logging the response payload", async () => {
+    const h = setup();
+    h.document.text = "const value = ";
+    const cursor = { line: 0, character: h.document.text.length };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: { code: "quota limit/unsafe", message: "private message" },
+            private: "private payload",
+          }),
+          { status: 429, headers: { "x-request-id": "req/unsafe id" } },
+        ),
+      ),
+    );
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const lines = h.appendOutputLine.mock.calls.map(([line]) => line);
+      expect(lines).toContainEqual(expect.stringMatching(/\bhttpStatus=429\b/));
+      const line = lines.find((value) => value.includes("httpStatus=429"))!;
+      expect(line).toContain('errorCode="quota limit/unsafe"');
+      expect(line).toContain('requestId="req/unsafe id"');
+      expect(lines.join("\n")).not.toMatch(/private message|private payload/);
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     ['{"edits":[]}', 200, "no-edit"],
     ["unused", 500, "transport-error"],
@@ -11847,5 +11879,71 @@ describe("extension editor boundary", () => {
       record.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+
+  describe("anticipated session request coverage", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("logs a WebSocket API error without an HTTP status for safe identifiers", async () => {
+      class ApiErrorSocket extends EventTarget {
+        static readonly OPEN = 1;
+        readyState = 0;
+
+        constructor() {
+          super();
+          queueMicrotask(() => {
+            this.readyState = ApiErrorSocket.OPEN;
+            this.dispatchEvent(new Event("open"));
+          });
+        }
+
+        send() {
+          queueMicrotask(() => {
+            this.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({
+                  type: "error",
+                  error: {
+                    code: "invalid_request_error",
+                    request_id: "req_safe_123",
+                    message: "private detail",
+                  },
+                }),
+              }),
+            );
+          });
+        }
+
+        close() {
+          this.readyState = 3;
+          this.dispatchEvent(new Event("close"));
+        }
+      }
+
+      vi.stubGlobal("WebSocket", ApiErrorSocket);
+      const h = setup();
+      h.document.text = "old value";
+      h.editor.selection = {
+        active: { line: 0, character: 3 },
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: 3 },
+      };
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await session.trigger("manual");
+        const lines = h.appendOutputLine.mock.calls.map(([line]) => line);
+        const errorLine = lines.find((line) => line.startsWith("API error "));
+        expect(errorLine).toMatch(
+          /providerStatus=api_error request=\d+ errorCode=invalid_request_error requestId=req_safe_123/,
+        );
+        expect(errorLine).not.toContain("httpStatus=");
+        expect(lines.join("\n")).not.toContain("private detail");
+      } finally {
+        session.dispose();
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });

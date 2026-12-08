@@ -80,6 +80,10 @@ function providerReason(status: Exclude<ProviderOutcome["status"], "completed">)
   }
 }
 
+function logIdentifier(value: string): string {
+  return /^[A-Za-z0-9_.:-]+$/.test(value) ? value : JSON.stringify(value);
+}
+
 export function createSession(
   v: typeof VSCode,
   context: Pick<VSCode.ExtensionContext, "subscriptions" | "workspaceState">,
@@ -650,7 +654,7 @@ export function createSession(
   }
   transport = newTransport();
   const providerFor = (
-    diagnostic?: DiagnosticScope,
+    diagnostic: DiagnosticScope,
   ): Pick<ReturnType<typeof createModelProvider>, "request"> => ({
     request: async (request, signal, _observer, onTextDelta) => {
       const credential = credentials.acquire();
@@ -662,15 +666,29 @@ export function createSession(
           if (observation.dispatchAttempts > 0) {
             const recorded =
               observation.dispatchedAtMs !== undefined &&
-              diagnostic?.recordAt("request-start", observation.dispatchedAtMs, {
+              diagnostic.recordAt("request-start", observation.dispatchedAtMs, {
                 requestCount: observation.dispatchAttempts,
               });
             if (!recorded)
-              diagnostic?.record("validation", { requestCount: observation.dispatchAttempts });
+              diagnostic.record("validation", { requestCount: observation.dispatchAttempts });
+            const { errorCode, httpStatus, requestId } = observation;
+            if (
+              observation.status === "api_error" ||
+              errorCode !== undefined ||
+              httpStatus !== undefined ||
+              requestId !== undefined
+            ) {
+              const fields = [`providerStatus=${observation.status}`];
+              fields.push(`request=${diagnostic.requestId}`);
+              if (httpStatus !== undefined) fields.push(`httpStatus=${httpStatus}`);
+              if (errorCode !== undefined) fields.push(`errorCode=${logIdentifier(errorCode)}`);
+              if (requestId !== undefined) fields.push(`requestId=${logIdentifier(requestId)}`);
+              logs.appendLine(`API error ${fields.join(" ")}`);
+            }
             if (observation.status === "completed") {
-              diagnostic?.record("response-usable", observation.usage);
+              diagnostic.record("response-usable", observation.usage);
             } else if (observation.usage) {
-              diagnostic?.record("validation", {
+              diagnostic.record("validation", {
                 reason: providerReason(observation.status),
                 ...observation.usage,
               });
@@ -1210,7 +1228,7 @@ export function createSession(
       records: readonly HistoryRecord[];
       kind: TriggerKind;
       route: "continuation" | "next-edit";
-      diagnostic?: DiagnosticScope;
+      diagnostic: DiagnosticScope;
     }
   >({
     snapshot,
@@ -1261,8 +1279,8 @@ export function createSession(
     intent: async (outbound, records, s, kind) => {
       if (historyRevisions.get(records) !== historyRevision) return undefined;
       const route = prepare(s, outbound, records).route;
-      const diagnostic = attemptScopes.get(s);
-      diagnostic?.record("routing", { route });
+      const diagnostic = attemptScopes.get(s)!;
+      diagnostic.record("routing", { route });
       return { context: outbound, records, kind, diagnostic, route };
     },
     request: async (intent, s, signal) => {

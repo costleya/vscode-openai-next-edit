@@ -6,7 +6,13 @@ type SocketConstructor = new (
 export type SocketResult =
   | { kind: "response"; data: unknown }
   | { kind: "open_failed" }
-  | { kind: "api_error"; status?: number }
+  | {
+      kind: "api_error";
+      status?: number;
+      httpStatus?: number;
+      errorCode?: string;
+      requestId?: string;
+    }
   | { kind: "malformed" }
   | { kind: "error" };
 
@@ -102,7 +108,7 @@ export function createResponsesSocket() {
             error && typeof error === "object"
               ? ((error as Record<string, unknown>).code ?? envelope.code)
               : envelope.code;
-          finish(apiError(envelope.status, code), true);
+          finish(apiError(envelope, error, code), true);
           return;
         }
         const response = envelope.response;
@@ -262,7 +268,7 @@ export function createResponsesSocket() {
             error && typeof error === "object"
               ? (error as Record<string, unknown>).code
               : undefined;
-          finish(apiError(envelope.status, code), true);
+          finish(apiError(envelope, error, code), true);
         }
       };
       current.addEventListener("open", open);
@@ -277,7 +283,20 @@ export function createResponsesSocket() {
   return { request, close };
 }
 
-function apiError(status: unknown, code: unknown): SocketResult {
+function apiError(envelope: Record<string, unknown>, error: unknown, code: unknown): SocketResult {
+  const detail = error && typeof error === "object" ? (error as Record<string, unknown>) : {};
+  const status = [envelope.status, envelope.status_code, detail.status, detail.status_code].find(
+    (value) => typeof value === "number",
+  );
+  const requestId = [detail.request_id, envelope.request_id].find(
+    (value) => typeof value === "string",
+  );
+  const headerRequestId = [detail.headers, envelope.headers]
+    .filter((value): value is Record<string, unknown> => !!value && typeof value === "object")
+    .flatMap((headers) => Object.entries(headers))
+    .find(
+      ([name, value]) => name.toLowerCase() === "x-request-id" && typeof value === "string",
+    )?.[1];
   const result =
     typeof status === "number"
       ? status
@@ -286,5 +305,15 @@ function apiError(status: unknown, code: unknown): SocketResult {
         : code === "rate_limit_exceeded"
           ? 429
           : undefined;
-  return { kind: "api_error", status: result };
+  return {
+    kind: "api_error",
+    status: result,
+    ...(typeof status === "number" ? { httpStatus: status } : {}),
+    ...(typeof code === "string" ? { errorCode: code } : {}),
+    ...(typeof requestId === "string"
+      ? { requestId }
+      : typeof headerRequestId === "string"
+        ? { requestId: headerRequestId }
+        : {}),
+  };
 }

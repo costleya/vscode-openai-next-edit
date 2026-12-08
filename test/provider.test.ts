@@ -135,6 +135,292 @@ describe("model provider", () => {
     expect(JSON.stringify(result)).not.toContain("secret");
   });
 
+  it("observes HTTP error details without exposing the response payload", async () => {
+    const observe = vi.fn();
+    const provider = createModelProvider({
+      getApiKey: () => "key",
+      fetch: vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: { code: "insufficient_quota", message: "private message" },
+            private: "private payload",
+          }),
+          {
+            status: 429,
+            headers: { "x-request-id": "req_http_123" },
+          },
+        ),
+      ),
+    });
+    await provider.request({ input: "private prompt" }, undefined, observe);
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        status: "rate_limited",
+        httpStatus: 429,
+        errorCode: "insufficient_quota",
+        requestId: "req_http_123",
+      }),
+    );
+    expect(JSON.stringify(observe.mock.calls)).not.toMatch(/private/);
+  });
+
+  it("observes an HTTP error when optional details are missing", async () => {
+    const observe = vi.fn();
+    const provider = createModelProvider({
+      getApiKey: () => "key",
+      fetch: vi.fn().mockResolvedValue(new Response("not json", { status: 503 })),
+    });
+    await provider.request({ input: "x" }, undefined, observe);
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: "api_error", httpStatus: 503 }),
+    );
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("errorCode");
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("requestId");
+  });
+
+  it("keeps HTTP error observations when there is no body or its body exceeds the read limit", async () => {
+    const tooLargeBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(64 * 1024 + 1));
+        controller.close();
+      },
+    });
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(new Response(tooLargeBody, { status: 429 }));
+    const provider = createModelProvider({ getApiKey: () => "key", fetch });
+    const noBodyObservation = vi.fn();
+    const largeBodyObservation = vi.fn();
+
+    expect(
+      await provider.request({ input: "no body" }, undefined, noBodyObservation),
+    ).toMatchObject({
+      status: "rate_limited",
+      httpStatus: 429,
+    });
+    expect(noBodyObservation.mock.calls[0]![0]).not.toHaveProperty("errorCode");
+    expect(
+      await provider.request({ input: "large body" }, undefined, largeBodyObservation),
+    ).toMatchObject({
+      status: "rate_limited",
+      httpStatus: 429,
+    });
+    expect(largeBodyObservation.mock.calls[0]![0]).not.toHaveProperty("errorCode");
+    provider.dispose();
+  });
+
+  it("preserves HTTP failure details when the response body is locked", async () => {
+    const observe = vi.fn();
+    const response = new Response("unavailable", {
+      status: 429,
+      headers: { "x-request-id": "req_locked_123" },
+    });
+    const reader = response.body!.getReader();
+    const provider = createModelProvider({
+      getApiKey: () => "key",
+      fetch: vi.fn().mockResolvedValue(response),
+    });
+    try {
+      expect(await provider.request({ input: "x" }, undefined, observe)).toMatchObject({
+        status: "rate_limited",
+      });
+      expect(observe).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          status: "rate_limited",
+          httpStatus: 429,
+          requestId: "req_locked_123",
+        }),
+      );
+      expect(observe.mock.calls[0]![0]).not.toHaveProperty("errorCode");
+    } finally {
+      reader.releaseLock();
+      provider.dispose();
+    }
+  });
+
+  it.each([
+    [1000, 100, "rate_limited"],
+    [30, 30, "rate_limited"],
+  ] as const)(
+    "bounds a stalled HTTP error body with timeout %i",
+    async (timeoutMs, elapsedMs, status) => {
+      vi.useFakeTimers();
+      const cancel = vi.fn();
+      const observe = vi.fn();
+      const body = new ReadableStream<Uint8Array>({ cancel });
+      const provider = createModelProvider({
+        getApiKey: () => "key",
+        timeoutMs,
+        fetch: vi.fn().mockResolvedValue(
+          new Response(body, {
+            status: 429,
+            headers: { "x-request-id": "req_stalled_123" },
+          }),
+        ),
+      });
+      try {
+        const pending = provider.request({ input: "x" }, undefined, observe);
+        await vi.advanceTimersByTimeAsync(elapsedMs);
+        expect(await pending).toMatchObject({ status });
+        expect(observe).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            status,
+            httpStatus: 429,
+            requestId: "req_stalled_123",
+          }),
+        );
+        expect(cancel).toHaveBeenCalledOnce();
+      } finally {
+        provider.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("times out when HTTP failure headers arrive after the deadline", async () => {
+    vi.useFakeTimers();
+    const responseReady = deferred<Response>();
+    const observe = vi.fn();
+    const provider = createModelProvider({
+      getApiKey: () => "key",
+      timeoutMs: 30,
+      fetch: vi.fn().mockReturnValue(responseReady.promise),
+    });
+    try {
+      const pending = provider.request({ input: "x" }, undefined, observe);
+      await vi.advanceTimersByTimeAsync(30);
+      expect(await pending).toMatchObject({ status: "timeout" });
+      responseReady.resolve(
+        new Response(null, {
+          status: 429,
+          headers: { "x-request-id": "req_late_123" },
+        }),
+      );
+      await Promise.resolve();
+      expect(observe).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ status: "timeout" }),
+      );
+      expect(observe.mock.calls[0]![0]).not.toHaveProperty("httpStatus");
+      expect(observe.mock.calls[0]![0]).not.toHaveProperty("requestId");
+    } finally {
+      provider.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out an HTTP failure delivered after its deadline before the timer fires", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const responseReady = deferred<Response>();
+    const cancel = vi.fn();
+    const observe = vi.fn();
+    const provider = createModelProvider({
+      getApiKey: () => "key",
+      timeoutMs: 10,
+      fetch: vi.fn().mockReturnValue(responseReady.promise),
+    });
+    try {
+      const pending = provider.request({ input: "x" }, undefined, observe);
+      await Promise.resolve();
+      now = 11;
+      responseReady.resolve({
+        ok: false,
+        status: 429,
+        body: { cancel },
+        headers: new Headers(),
+      } as unknown as Response);
+
+      expect(await pending).toEqual({ status: "timeout" });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(observe).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ status: "timeout" }),
+      );
+      expect(observe.mock.calls[0]![0]).not.toHaveProperty("httpStatus");
+    } finally {
+      provider.dispose();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it("observes details from a failed response envelope with HTTP 200", async () => {
+    const observe = vi.fn();
+    const provider = createModelProvider({
+      getApiKey: () => "key",
+      fetch: vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "failed",
+            error: { code: "server_error", message: "private message" },
+          }),
+          {
+            status: 200,
+            headers: { "x-request-id": "req_failed_123" },
+          },
+        ),
+      ),
+    });
+    await provider.request({ input: "x" }, undefined, observe);
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        errorCode: "server_error",
+        httpStatus: 200,
+        requestId: "req_failed_123",
+      }),
+    );
+    expect(JSON.stringify(observe.mock.calls)).not.toContain("private message");
+  });
+
+  it("does not add an error code when a failed response envelope has no code", async () => {
+    const observe = vi.fn();
+    const provider = createModelProvider({
+      getApiKey: () => "key",
+      fetch: vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ status: "failed", error: { message: "private message" } }), {
+          status: 200,
+        }),
+      ),
+    });
+
+    expect(await provider.request({ input: "x" }, undefined, observe)).toMatchObject({
+      status: "malformed",
+    });
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: "malformed", httpStatus: 200 }),
+    );
+    expect(observe.mock.calls[0]![0]).not.toHaveProperty("errorCode");
+    expect(JSON.stringify(observe.mock.calls)).not.toContain("private message");
+    provider.dispose();
+  });
+
+  it("retains request IDs when reading a successful response body fails", async () => {
+    const observe = vi.fn();
+    const provider = createModelProvider({
+      getApiKey: () => "key",
+      fetch: vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "x-request-id": "req_body_read_123" }),
+        json: vi.fn().mockRejectedValue(new Error("private transport detail")),
+      } as unknown as Response),
+    });
+
+    expect(await provider.request({ input: "x" }, undefined, observe)).toEqual({
+      status: "transport_error",
+    });
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        status: "transport_error",
+        httpStatus: 200,
+        requestId: "req_body_read_123",
+      }),
+    );
+    expect(JSON.stringify(observe.mock.calls)).not.toContain("private transport detail");
+    provider.dispose();
+  });
+
   it.each([
     [completed(""), "completed"],
     [
