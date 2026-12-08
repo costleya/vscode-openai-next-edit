@@ -29,7 +29,14 @@ import {
   type DiagnosticScope,
   type DiagnosticReason,
 } from "../diagnostics";
-import { generateNextEdit, generateNextEdits, minimalChange, type NextEdit } from "../edits";
+import {
+  generateCursorEdit,
+  generateNextEdit,
+  generateNextEdits,
+  minimalChange,
+  minimizeCursorEdit,
+  type NextEdit,
+} from "../edits";
 import {
   HistoryTracker,
   type HistoryRecord,
@@ -193,6 +200,7 @@ export function createSession(
   let publicationScope: DiagnosticScope | undefined;
   const attemptScopes = new WeakMap<ForegroundSnapshot, DiagnosticScope>();
   const continuationAttempts = new WeakSet<ForegroundSnapshot>();
+  const cursorEditAttempts = new WeakSet<ForegroundSnapshot>();
   const remainderAttempts = new WeakSet<ForegroundSnapshot>();
   let previewContinuation = false;
   let remainderContinuation = false;
@@ -822,7 +830,7 @@ export function createSession(
   }
   let foregroundRequests = 0;
   let speculativeOrigin:
-    | { key: string; scope: DiagnosticScope; state: { continuation: boolean } }
+    | { key: string; scope: DiagnosticScope; state: { continuation: boolean; cursorEdit: boolean } }
     | undefined;
   let takingSpeculation = false;
   let abortedSpeculation: DiagnosticScope | undefined;
@@ -932,6 +940,15 @@ export function createSession(
     }
     return undefined;
   }
+  function isBlankInsertionLine(s: ForegroundSnapshot): boolean {
+    if (s.selection.start !== s.cursor || s.selection.end !== s.cursor) return false;
+    const lineStart = s.text.lastIndexOf("\n", s.cursor - 1) + 1;
+    const lineEnd = s.text.indexOf("\n", s.cursor);
+    return (
+      /\S/.test(s.text.slice(0, lineStart)) &&
+      !/\S/.test(s.text.slice(lineStart, lineEnd === -1 ? undefined : lineEnd))
+    );
+  }
   function prepare(
     s: ForegroundSnapshot,
     outbound: OutboundContext,
@@ -1030,7 +1047,7 @@ export function createSession(
   const anticipation = createAnticipationCoordinator<{
     prepared: Prepared;
     diagnostic: DiagnosticScope;
-    state: { settledWithoutCandidate: boolean; continuation: boolean };
+    state: { settledWithoutCandidate: boolean; continuation: boolean; cursorEdit: boolean };
   }>({
     snapshot,
     enabled: () => config().get("anticipation", false),
@@ -1045,7 +1062,7 @@ export function createSession(
       if (signal.aborted || historyRevisions.get(records) !== historyRevision) return undefined;
       const prepared = prepare(s, outbound, records);
       const diagnostic = beginScope("speculative");
-      const state = { settledWithoutCandidate: false, continuation: false };
+      const state = { settledWithoutCandidate: false, continuation: false, cursorEdit: false };
       const key = requestKey(s, prepared);
       speculativeOrigin = { key, scope: diagnostic, state };
       signal.addEventListener(
@@ -1083,7 +1100,10 @@ export function createSession(
             }),
             signal,
           );
-        } else if (request.route === "continuation") {
+        } else if (
+          request.route === "continuation" &&
+          (!request.context.active.text || isBlankInsertionLine(s))
+        ) {
           const result = await requestCompletionResult(
             { ...request.context, languageId: s.languageId },
             providerFor(diagnostic),
@@ -1097,23 +1117,41 @@ export function createSession(
           else if (result.status === "provider_failure")
             reason = providerReason(result.providerStatus);
         } else {
-          const result = await generateNextEdit(
-            {
-              snapshot: {
-                uri: s.uri,
-                text: s.text,
-                cursor: s.cursor,
-                selection: s.selection,
-                version: s.version,
-              },
-              context: request.context,
-              history: request.records,
-            },
-            providerFor(diagnostic),
-            signal,
-          );
-          if (result.status === "edit") edit = await recognizeMissingImport(s, result.edit, signal);
-          else if (result.status === "suppressed") reason = "suppressed";
+          const cursor =
+            request.route === "continuation" ||
+            (s.selection.start === s.selection.end &&
+              !request.records.some(
+                (record) => record.fileId === s.uri && record.afterText === s.text,
+              ));
+          const result = cursor
+            ? await generateCursorEdit(
+                editRequest(s, request),
+                s.languageId,
+                providerFor(diagnostic),
+                signal,
+              )
+            : await generateNextEdit(editRequest(s, request), providerFor(diagnostic), signal);
+          if (
+            result.status === "suppressed" &&
+            result.reason === "destructive" &&
+            !signal.aborted &&
+            freshClosed(contextStamps.get(request.context)) &&
+            s.selection.start === s.selection.end
+          ) {
+            const fallback = await insertionFallback(s, request.context, diagnostic, signal);
+            edit = fallback.edit;
+            reason = fallback.reason;
+            if (edit) {
+              state.continuation = true;
+              state.cursorEdit = cursor;
+            }
+          } else if (result.status === "edit") {
+            if (cursor) {
+              edit = minimizeCursorEdit(result.edit);
+              state.cursorEdit = true;
+              state.continuation = edit.start === s.cursor && edit.end === s.cursor;
+            } else edit = await recognizeMissingImport(s, result.edit, signal);
+          } else if (result.status === "suppressed") reason = "suppressed";
           else if (result.status === "invalid") reason = "invalid-response";
           else if (result.status === "provider_failure")
             reason = providerReason(result.providerStatus);
@@ -1150,7 +1188,9 @@ export function createSession(
   function takeSpeculative(
     s: ForegroundSnapshot,
     prepared: Prepared,
-  ): { edit: ForegroundEdit; origin: number; continuation: boolean } | undefined {
+  ):
+    | { edit: ForegroundEdit; origin: number; continuation: boolean; cursorEdit: boolean }
+    | undefined {
     const origin = speculativeOrigin;
     if (!origin || !config().get("anticipation", false)) return undefined;
     const key = requestKey(s, prepared);
@@ -1165,7 +1205,12 @@ export function createSession(
       recordInvalidation(abortedSpeculation, "cancelled", "speculation-cancelled");
     abortedSpeculation = undefined;
     return edit && origin?.key === key
-      ? { edit, origin: origin.scope.requestId, continuation: origin.state.continuation }
+      ? {
+          edit,
+          origin: origin.scope.requestId,
+          continuation: origin.state.continuation,
+          cursorEdit: origin.state.cursorEdit,
+        }
       : undefined;
   }
   let preview: ReturnType<typeof createVSCodeEditPreview>;
@@ -1333,11 +1378,12 @@ export function createSession(
       return { context: outbound, records, kind, diagnostic, route };
     },
     request: async (intent, s, signal) => {
-      const speculative = takeSpeculative(s, {
+      const candidate = takeSpeculative(s, {
         context: intent.context,
         records: intent.records,
         route: intent.route,
       });
+      const speculative = intent.kind === "manual" && candidate?.cursorEdit ? undefined : candidate;
       const usableSpeculation =
         speculative &&
         (intent.kind === "manual" || acceptance.allowsAutomatic(speculative.edit, s));
@@ -1353,6 +1399,7 @@ export function createSession(
         let edit: ForegroundEdit | undefined;
         if (freshClosed(contextStamps.get(intent.context))) {
           if (speculative.continuation) continuationAttempts.add(s);
+          if (speculative.cursorEdit) cursorEditAttempts.add(s);
           edit =
             !speculative.continuation && !dependencies.request
               ? await recognizeMissingImport(s, speculative.edit, signal)
@@ -1385,7 +1432,10 @@ export function createSession(
             }),
             signal,
           );
-        else if (intent.route === "continuation") {
+        else if (
+          intent.route === "continuation" &&
+          (intent.kind === "manual" || !intent.context.active.text || isBlankInsertionLine(s))
+        ) {
           const result = await requestCompletionResult(
             { ...intent.context, languageId: s.languageId },
             providerFor(intent.diagnostic),
@@ -1394,6 +1444,42 @@ export function createSession(
           if (result.status === "edit") {
             edit = { start: result.edit.offset, end: result.edit.offset, text: result.edit.text };
             continuationAttempts.add(s);
+          } else if (result.status === "suppressed")
+            reason = signal.aborted ? "cancelled" : "suppressed";
+          else if (result.status === "invalid") reason = "invalid-response";
+          else if (result.status === "provider_failure") {
+            reason = providerReason(result.providerStatus);
+            failed = result.providerStatus !== "cancelled";
+            if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
+          }
+        } else if (
+          intent.kind !== "manual" &&
+          (intent.route === "continuation" ||
+            (s.selection.start === s.selection.end &&
+              !intent.records.some(
+                (record) => record.fileId === s.uri && record.afterText === s.text,
+              )))
+        ) {
+          const result = await generateCursorEdit(
+            editRequest(s, intent),
+            s.languageId,
+            providerFor(intent.diagnostic),
+            signal,
+          );
+          if (
+            result.status === "suppressed" &&
+            result.reason === "destructive" &&
+            !signal.aborted &&
+            freshClosed(contextStamps.get(intent.context)) &&
+            isSameForegroundSnapshot(s, snapshot()) &&
+            s.selection.start === s.selection.end
+          ) {
+            edit = await fallbackAtCursor();
+          } else if (result.status === "edit") {
+            edit = minimizeCursorEdit(result.edit);
+            cursorEditAttempts.add(s);
+            if (edit.start === s.cursor && edit.end === s.cursor) continuationAttempts.add(s);
+            else edit = await recognizeMissingImport(s, edit, signal);
           } else if (result.status === "suppressed")
             reason = signal.aborted ? "cancelled" : "suppressed";
           else if (result.status === "invalid") reason = "invalid-response";

@@ -34,6 +34,27 @@ import * as importRecognition from "../src/platform/missing-import";
 import * as previewModule from "../src/presentation/edits";
 import * as providerModule from "../src/provider";
 
+function cursorEditResponse(anchor: string, replacement: string): Response {
+  return new Response(
+    JSON.stringify({
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({ edit: { anchor, occurrence: 0, replacement } }),
+            },
+          ],
+        },
+      ],
+    }),
+  );
+}
+
 function fixtureAscii(length: number, fixture: string): string {
   const block = createTestFaker(fixture).string.alphanumeric(1024);
   return block.repeat(Math.ceil(length / block.length)).slice(0, length);
@@ -2088,6 +2109,12 @@ describe("extension editor boundary", () => {
     vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
     const session = createExtensionSession(h.api, h.context);
     try {
+      h.document.text = "alpha beta!";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: 10, rangeLength: 0, text: "!" }],
+      });
       expect(session.publish(session.snapshot()!, { start: 5, end: 5, text: "!" })).toBe(true);
       const moved = { line: 0, character: 6 };
       h.editor.selection = { active: moved, start: moved, end: moved };
@@ -2204,6 +2231,58 @@ describe("extension editor boundary", () => {
     h.document.text = "changed";
     expect(captured.text).toBe("a😀bc");
     session.dispose();
+  });
+
+  it("accepts a cursor edit that changes one emoji without splitting its surrogate pair", async () => {
+    const h = setup();
+    h.document.text = 'const face = "😀";';
+    const position = h.document.positionAt(h.document.text.length);
+    h.editor.selection = { active: position, start: position, end: position };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({
+                      edit: { anchor: '"😀"', occurrence: 0, replacement: '"😁"' },
+                    }),
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+      ),
+    );
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("automatic");
+      const [item] = h.editProvider.provideInlineCompletionItems(
+        h.document,
+        position,
+        {},
+        { isCancellationRequested: false },
+      );
+      expect(item.insertText).toBe('"😁"');
+      expect(item.range).toEqual({
+        start: { line: 0, character: 13 },
+        end: { line: 0, character: 17 },
+      });
+      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      expect(h.document.text).toBe('const face = "😁";');
+    } finally {
+      session.dispose();
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each(["continuation", "next-edit"] as const)(
@@ -4457,7 +4536,7 @@ describe("extension editor boundary", () => {
     }
   });
 
-  it("uses continuation for a blank predicted line and reuses only the matching foreground request", async () => {
+  it("uses FIM for a blank predicted line and reuses only the matching foreground request", async () => {
     const h = setup();
     h.settings.anticipation = true;
     h.document.text = "a\n  ";
@@ -4505,13 +4584,14 @@ describe("extension editor boundary", () => {
         model: providerModule.modelForRoute("next-edit"),
         service_tier: "fast",
       });
-      expect(JSON.parse(String(fetch.mock.calls[1][1].body))).toMatchObject({
+      const speculativeBody = JSON.parse(String(fetch.mock.calls[1][1].body));
+      expect(speculativeBody).toMatchObject({
         model: providerModule.modelForRoute("continuation"),
         service_tier: "fast",
       });
-      expect(JSON.parse(String(fetch.mock.calls[1][1].body)).instructions).toContain(
-        "Complete code at the cursor",
-      );
+      expect(speculativeBody.text).not.toHaveProperty("format");
+      const input = JSON.parse(speculativeBody.input);
+      expect(input).toMatchObject({ prefix: "a!\n", suffix: "  " });
       const target = { line: 1, character: 0 };
       h.editor.selection = { active: target, start: target, end: target };
       h.selection.fire({ textEditor: h.editor });
@@ -7449,6 +7529,8 @@ describe("extension editor boundary", () => {
       h.editor.selection = { active: moved, start: moved, end: moved };
       h.selection.fire({ textEditor: h.editor });
       if (timing === "after") changeDiagnostics();
+      if (typed === "z")
+        fetch.mockResolvedValueOnce(cursorEditResponse("const value = z", "const value = zfresh;"));
       finish();
       await work;
       await vi.advanceTimersByTimeAsync(1000);
@@ -7631,7 +7713,11 @@ describe("extension editor boundary", () => {
       h.selection.fire({ textEditor: h.editor });
       await vi.advanceTimersByTimeAsync(300);
       await started;
-      finish("stdout.write(value);");
+      finish(
+        JSON.stringify({
+          edit: { anchor: "process.", occurrence: 0, replacement: "process.stdout.write(value);" },
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       const items = h.inlineProvider.provideInlineCompletionItems(
         h.document,
@@ -8533,10 +8619,11 @@ describe("extension editor boundary", () => {
           expect(h.document.text).toBe("process.stdout.write(message);");
         } else {
           expect(items()).toEqual([]);
+          fetch.mockResolvedValueOnce(cursorEditResponse(shortened, `${shortened}fresh;`));
           await vi.advanceTimersByTimeAsync(1000);
           expect(fetch).toHaveBeenCalledTimes(2);
           const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-          expect(JSON.parse(request.input).prefix).toBe(shortened);
+          expect(JSON.parse(request.input).active.text).toBe(shortened);
           expect(items()[0]?.insertText).toBe("fresh;");
         }
       } finally {
@@ -8601,7 +8688,18 @@ describe("extension editor boundary", () => {
                   type: "message",
                   role: "assistant",
                   status: "completed",
-                  content: [{ type: "output_text", text: "message" }],
+                  content: [
+                    {
+                      type: "output_text",
+                      text: JSON.stringify({
+                        edit: {
+                          anchor: "console.log()",
+                          occurrence: 0,
+                          replacement: "console.log(message)",
+                        },
+                      }),
+                    },
+                  ],
                 },
               ],
             }),
@@ -8640,8 +8738,8 @@ describe("extension editor boundary", () => {
         expect(fetch).toHaveBeenCalledTimes(2);
         const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
         const input = JSON.parse(request.input);
-        expect(input.prefix).toBe("console.log(");
-        expect(input.suffix).toBe(")");
+        expect(input.active.text).toBe("console.log()");
+        expect(input.cursor).toEqual({ offset: offset + 1, line: 0, column: offset + 1 });
         const items = h.inlineProvider.provideInlineCompletionItems(
           h.document,
           position,
@@ -8720,12 +8818,13 @@ describe("extension editor boundary", () => {
       position = h.document.positionAt(offset);
       h.editor.selection = { active: position, start: position, end: position };
       h.selection.fire({ textEditor: h.editor });
+      fetch.mockResolvedValueOnce(cursorEditResponse("process.stdoux", "process.stdouxfresh;"));
       finish(".write(message);");
       await work;
       await vi.advanceTimersByTimeAsync(1000);
       expect(fetch).toHaveBeenCalledTimes(2);
       const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-      expect(JSON.parse(request.input).prefix).toBe("process.stdoux");
+      expect(JSON.parse(request.input).active.text).toBe("process.stdoux");
       const items = h.inlineProvider.provideInlineCompletionItems(
         h.document,
         position,
@@ -8851,6 +8950,7 @@ describe("extension editor boundary", () => {
           contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "z" }],
         });
         h.editor.selection = { active: moved, start: moved, end: moved };
+        fetch.mockResolvedValueOnce(cursorEditResponse("const value = z", "const value = zfresh;"));
         if (!delayedSelection) h.selection.fire({ textEditor: h.editor });
         finish(firstResponse);
         if (delayedSelection) {
@@ -11991,9 +12091,551 @@ describe("extension editor boundary", () => {
     }
   });
 
+  it.each([
+    ["provider error", { status: "provider_failure", providerStatus: "transport_error" }, true],
+    ["cancelled provider", { status: "provider_failure", providerStatus: "cancelled" }, false],
+    ["invalid output", { status: "invalid" }, false],
+    ["suppressed output", { status: "suppressed" }, false],
+    ["empty output", { status: "no_edit" }, false],
+  ] as const)("handles %s from destructive edit fallback", async (_name, outcome, failed) => {
+    const h = setup();
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const destructive = { status: "suppressed", reason: "destructive" } as const;
+    const generate = vi.spyOn(edits, "generateNextEdits").mockResolvedValue(destructive);
+    const fallback = vi.spyOn(completion, "requestCompletionResult").mockResolvedValue(outcome);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await bounded(session.trigger("manual"));
+      expect(generate).toHaveBeenCalledOnce();
+      expect(fallback).toHaveBeenCalledOnce();
+      expect(h.inlineProvider.provideInlineCompletionItems(h.document, cursor, {}, {})).toEqual([]);
+      if (failed)
+        expect(h.appendOutputLine).toHaveBeenCalledWith("Request failed: transport_error");
+      else
+        expect(h.appendOutputLine).not.toHaveBeenCalledWith(
+          expect.stringMatching(/^Request failed:/),
+        );
+    } finally {
+      session.dispose();
+      generate.mockRestore();
+      fallback.mockRestore();
+    }
+  });
+
+  describe("session streamed destructive fallback coverage", () => {
+    it.each(["stream callback", "terminal result"] as const)(
+      "uses cursor fallback after destructive suppression from the %s",
+      async (source) => {
+        const h = setup();
+        h.document.text = "alpha beta";
+        h.document.version++;
+        const cursor = { line: 0, character: 5 };
+        h.editor.selection = { active: cursor, start: cursor, end: cursor };
+        const destructive = { status: "suppressed", reason: "destructive" } as const;
+        const generate = vi
+          .spyOn(edits, "generateNextEdits")
+          .mockImplementation((_request, _provider, _onEdit, _signal, onInvalid) => {
+            if (source === "stream callback") onInvalid?.(destructive);
+            return Promise.resolve(destructive);
+          });
+        const fallback = vi
+          .spyOn(completion, "requestCompletionResult")
+          .mockResolvedValue({ status: "edit", edit: { offset: 5, text: "!" } });
+        const session = createExtensionSession(h.api, h.context);
+        try {
+          await bounded(session.trigger("manual"));
+          expect(generate).toHaveBeenCalledOnce();
+          expect(fallback).toHaveBeenCalledOnce();
+          expect(
+            h.inlineProvider.provideInlineCompletionItems(
+              h.document,
+              h.editor.selection.active,
+              {},
+              { isCancellationRequested: false },
+            ),
+          ).toHaveLength(1);
+          expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+          expect(h.document.text).toBe("alpha! beta");
+        } finally {
+          generate.mockRestore();
+          fallback.mockRestore();
+          session.dispose();
+        }
+      },
+    );
+
+    it("resolves when the cursor fallback rejects after streamed suppression", async () => {
+      const h = setup();
+      h.document.text = "alpha beta";
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const destructive = { status: "suppressed", reason: "destructive" } as const;
+      const generate = vi
+        .spyOn(edits, "generateNextEdits")
+        .mockImplementation((_request, _provider, _onEdit, _signal, onInvalid) => {
+          onInvalid?.(destructive);
+          return Promise.resolve(destructive);
+        });
+      const fallback = vi
+        .spyOn(completion, "requestCompletionResult")
+        .mockRejectedValue(new Error("cursor fallback failed"));
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await bounded(session.trigger("manual"));
+        expect(generate).toHaveBeenCalledOnce();
+        expect(fallback).toHaveBeenCalledOnce();
+        expect(
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            cursor,
+            {},
+            { isCancellationRequested: false },
+          ),
+        ).toEqual([]);
+      } finally {
+        generate.mockRestore();
+        fallback.mockRestore();
+        session.dispose();
+      }
+    });
+  });
+
+  describe("session foreground cursor-edit coverage", () => {
+    const providerStatuses = [
+      "authentication",
+      "rate_limited",
+      "timeout",
+      "cancelled",
+      "refused",
+      "malformed",
+      "incomplete",
+      "busy",
+      "api_error",
+      "transport_error",
+    ] as const;
+    it.each([
+      ["cursor edit", { status: "edit", edit: { start: 5, end: 5, text: "!" } }],
+      ["suppressed result", { status: "suppressed" }],
+      ["invalid result", { status: "invalid" }],
+      ["no edit", { status: "no_edit" }],
+      ...providerStatuses.map(
+        (providerStatus) =>
+          [`provider ${providerStatus}`, { status: "provider_failure", providerStatus }] as const,
+      ),
+      ["destructive suppression", { status: "suppressed", reason: "destructive", fallback: true }],
+    ] as const)("handles a foreground %s", async (_name, outcome) => {
+      const h = setup();
+      h.document.text = "alpha beta";
+      h.document.version++;
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const fallback = vi
+        .spyOn(completion, "requestCompletionResult")
+        .mockResolvedValue({ status: "edit", edit: { offset: 5, text: "!" } });
+      const generate = vi.spyOn(edits, "generateCursorEdit").mockImplementation(async (request) => {
+        if (outcome.status === "edit")
+          return {
+            status: "edit",
+            edit: {
+              uri: request.snapshot.uri,
+              version: request.snapshot.version,
+              start: outcome.edit.start,
+              end: outcome.edit.end,
+              text: outcome.edit.text,
+              expectedText: "",
+            },
+          };
+        return outcome as Awaited<ReturnType<typeof edits.generateCursorEdit>>;
+      });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        await bounded(session.trigger("automatic"));
+        expect(generate).toHaveBeenCalledOnce();
+        expect(fallback).toHaveBeenCalledTimes("fallback" in outcome ? 1 : 0);
+        if (outcome.status === "provider_failure" && outcome.providerStatus !== "cancelled")
+          expect(h.appendOutputLine).toHaveBeenCalledWith(
+            `Request failed: ${outcome.providerStatus}`,
+          );
+        else
+          expect(h.appendOutputLine).not.toHaveBeenCalledWith(
+            expect.stringMatching(/^Request failed:/),
+          );
+        const items = h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          cursor,
+          {},
+          { isCancellationRequested: false },
+        );
+        const shouldPresent = outcome.status === "edit" || "fallback" in outcome;
+        expect(items).toHaveLength(shouldPresent ? 1 : 0);
+        if (shouldPresent) {
+          expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+          expect(h.document.text).toBe("alpha! beta");
+        }
+      } finally {
+        generate.mockRestore();
+        fallback.mockRestore();
+        session.dispose();
+      }
+    });
+
+    it("reports cancellation when a suppressed cursor request is aborted", async () => {
+      const h = setup();
+      h.document.text = "alpha beta";
+      const cursor = { line: 0, character: 5 };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let entered!: () => void;
+      let finish!: (result: Awaited<ReturnType<typeof edits.generateCursorEdit>>) => void;
+      let requestSignal!: AbortSignal;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const events: SessionObservation[] = [];
+      const generate = vi
+        .spyOn(edits, "generateCursorEdit")
+        .mockImplementation((_request, _language, _provider, signal) => {
+          requestSignal = signal!;
+          entered();
+          return new Promise((resolve) => {
+            finish = resolve;
+          });
+        });
+      const session = createExtensionSession(h.api, h.context, {
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        const work = session.trigger("automatic");
+        await bounded(started);
+        const moved = { line: 0, character: 0 };
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({ textEditor: h.editor });
+        expect(requestSignal.aborted).toBe(true);
+        finish({ status: "suppressed" });
+        await bounded(work);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            stage: "validation",
+            scopeKind: "automatic",
+            reason: "cancelled",
+          }),
+        );
+      } finally {
+        generate.mockRestore();
+        session.dispose();
+      }
+    });
+  });
+
+  describe("session cursor speculation diagnostic coverage", () => {
+    async function beginCursorSpeculation() {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "a\nnext";
+      const origin = { line: 0, character: 1 };
+      h.editor.selection = { active: origin, start: origin, end: origin };
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const events: any[] = [];
+      const sequence = vi
+        .spyOn(edits, "generateNextEdits")
+        .mockImplementation(async (request, _provider, onEdit) => {
+          const edit = {
+            uri: request.snapshot.uri,
+            version: request.snapshot.version,
+            start: 1,
+            end: 1,
+            expectedText: "",
+            text: "!",
+          };
+          onEdit(edit);
+          return { status: "completed", edits: [edit] };
+        });
+      const generate = vi.spyOn(edits, "generateCursorEdit").mockImplementation(async (request) => {
+        entered();
+        return {
+          status: "edit",
+          edit: {
+            uri: request.snapshot.uri,
+            version: request.snapshot.version,
+            start: request.snapshot.cursor,
+            end: request.snapshot.cursor,
+            expectedText: "",
+            text: "x",
+          },
+        };
+      });
+      const history = vi.spyOn(HistoryTracker.prototype, "getRecords").mockReturnValue([]);
+      const session = createExtensionSession(h.api, h.context, {
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        await bounded(started);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const target = h.document.positionAt(h.document.text.indexOf("\n") + 1);
+        return { h, session, sequence, generate, history, events, target };
+      } catch (error) {
+        sequence.mockRestore();
+        generate.mockRestore();
+        history.mockRestore();
+        session.dispose();
+        throw error;
+      }
+    }
+
+    it("links a reused cursor speculation to its producer diagnostic", async () => {
+      const { h, session, sequence, generate, history, events, target } =
+        await beginCursorSpeculation();
+      try {
+        h.editor.selection = { active: target, start: target, end: target };
+        await session.trigger("automatic");
+        const producer = events.find(
+          (event) => event.scopeKind === "speculative" && event.stage === "anticipation",
+        );
+        const lookup = events.findLast(
+          (event) => event.scopeKind === "automatic" && event.stage === "anticipation",
+        );
+        expect(lookup).toMatchObject({ reason: "reused", relatedRequestId: producer.requestId });
+        expect(sequence).toHaveBeenCalledOnce();
+        expect(generate).toHaveBeenCalledOnce();
+        expect(
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            target,
+            {},
+            { isCancellationRequested: false },
+          ),
+        ).toHaveLength(1);
+      } finally {
+        sequence.mockRestore();
+        generate.mockRestore();
+        history.mockRestore();
+        session.dispose();
+      }
+    });
+
+    it("does not reuse a speculative cursor edit for a manual request", async () => {
+      const { h, session, sequence, generate, history, events, target } =
+        await beginCursorSpeculation();
+      try {
+        h.editor.selection = { active: target, start: target, end: target };
+        await session.trigger("manual");
+        const lookup = events.findLast(
+          (event) => event.scopeKind === "manual" && event.stage === "anticipation",
+        );
+        expect(lookup).toMatchObject({ reason: "cache-miss" });
+        expect(lookup).not.toHaveProperty("relatedRequestId");
+        expect(sequence).toHaveBeenCalledTimes(2);
+        expect(generate).toHaveBeenCalledOnce();
+      } finally {
+        sequence.mockRestore();
+        generate.mockRestore();
+        history.mockRestore();
+        session.dispose();
+      }
+    });
+  });
+
   describe("anticipated session request coverage", () => {
     afterEach(() => {
       vi.restoreAllMocks();
+    });
+
+    async function createPreparedRequest(selection = "collapsed") {
+      const h = setup();
+      h.settings.anticipation = true;
+      h.document.text = "old\nnext";
+      const origin = { line: 0, character: 3 };
+      h.editor.selection = { active: origin, start: origin, end: origin };
+      let host: any;
+      const actual =
+        await vi.importActual<typeof import("../src/anticipation")>("../src/anticipation");
+      vi.spyOn(anticipationModule, "createAnticipationCoordinator").mockImplementation((value) => {
+        host = value;
+        return actual.createAnticipationCoordinator(value);
+      });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        const base = session.snapshot()!;
+        const target = {
+          ...base,
+          cursor: 4,
+          selection: selection === "collapsed" ? { start: 4, end: 4 } : { start: 4, end: 5 },
+        };
+        const controller = new AbortController();
+        const prepared = await host.prepare(target, controller.signal);
+        if (!prepared) throw new Error("Could not prepare the anticipated request fixture");
+        return {
+          h,
+          session,
+          host,
+          target,
+          request: prepared.request,
+          signal: controller.signal,
+          controller,
+        };
+      } catch (error) {
+        session.dispose();
+        throw error;
+      }
+    }
+
+    it.each(["selected", "blank line before newline"] as const)(
+      "checks %s before speculative continuation",
+      async (scenario) => {
+        const { session, host, target, request, signal } = await createPreparedRequest();
+        const snapshot =
+          scenario === "selected"
+            ? { ...target, selection: { start: 4, end: 5 } }
+            : { ...target, text: "old\n \nnext", selection: { start: 4, end: 4 } };
+        const cursor = vi
+          .spyOn(edits, "generateCursorEdit")
+          .mockResolvedValue({ status: "no_edit" });
+        const fallback = vi
+          .spyOn(completion, "requestCompletionResult")
+          .mockResolvedValue({ status: "no_edit" });
+        try {
+          await host.request(
+            { ...request, prepared: { ...request.prepared, route: "continuation" } },
+            snapshot,
+            signal,
+          );
+          expect(scenario === "selected" ? cursor : fallback).toHaveBeenCalledOnce();
+        } finally {
+          session.dispose();
+          cursor.mockRestore();
+          fallback.mockRestore();
+        }
+      },
+    );
+
+    it.each([
+      ["fallback edit", { status: "edit", edit: { offset: 4, text: "!" } }, false],
+      [
+        "provider failure",
+        { status: "provider_failure", providerStatus: "transport_error" },
+        false,
+      ],
+      ["cancelled provider", { status: "provider_failure", providerStatus: "cancelled" }, false],
+      ["invalid result", { status: "invalid" }, false],
+      ["suppressed result", { status: "suppressed" }, false],
+      ["empty result", { status: "no_edit" }, false],
+      ["aborted suppressed result", { status: "suppressed" }, true],
+    ] as const)(
+      "handles destructive anticipated edits followed by %s",
+      async (_name, outcome, abortDuringFallback) => {
+        const { h, session, host, target, request, signal, controller } =
+          await createPreparedRequest();
+        const generate = vi.spyOn(edits, "generateCursorEdit").mockResolvedValue({
+          status: "suppressed",
+          reason: "destructive",
+        });
+        const fallback = vi
+          .spyOn(completion, "requestCompletionResult")
+          .mockImplementation(async () => {
+            if (abortDuringFallback) controller.abort();
+            return outcome as Awaited<ReturnType<typeof completion.requestCompletionResult>>;
+          });
+        try {
+          const result = await host.request(request, target, signal);
+          expect(generate).toHaveBeenCalledOnce();
+          expect(fallback).toHaveBeenCalledOnce();
+          if (outcome.status === "edit") expect(result).toEqual({ start: 4, end: 4, text: "!" });
+          else expect(result).toBeUndefined();
+          if (outcome.status === "provider_failure" && outcome.providerStatus === "transport_error")
+            expect(h.appendOutputLine).toHaveBeenCalledWith("Request failed: transport_error");
+          else
+            expect(h.appendOutputLine).not.toHaveBeenCalledWith(
+              expect.stringMatching(/^Request failed:/),
+            );
+          const diagnosticEntries = h.contentProvider
+            .provideTextDocumentContent()
+            .split("\n")
+            .filter(Boolean)
+            .map((line: string) => JSON.parse(line));
+          const expectedReason = abortDuringFallback
+            ? undefined
+            : outcome.status === "edit"
+              ? "success"
+              : outcome.status === "provider_failure"
+                ? outcome.providerStatus === "cancelled"
+                  ? "cancelled"
+                  : "transport-error"
+                : outcome.status === "invalid"
+                  ? "invalid-response"
+                  : outcome.status === "suppressed"
+                    ? "suppressed"
+                    : "no-edit";
+          if (expectedReason)
+            expect(diagnosticEntries).toContainEqual(
+              expect.objectContaining({ stage: "validation", reason: expectedReason }),
+            );
+        } finally {
+          session.dispose();
+        }
+      },
+    );
+
+    it("retains a generated cursor edit at its cursor", async () => {
+      const { session, host, target, request, signal } = await createPreparedRequest();
+      const generate = vi.spyOn(edits, "generateCursorEdit").mockImplementation(async (input) => ({
+        status: "edit",
+        edit: {
+          uri: input.snapshot.uri,
+          version: input.snapshot.version,
+          start: input.snapshot.cursor,
+          end: input.snapshot.cursor,
+          text: "!",
+          expectedText: "",
+        },
+      }));
+      try {
+        expect(await host.request(request, target, signal)).toMatchObject({
+          start: target.cursor,
+          end: target.cursor,
+          text: "!",
+        });
+        expect(generate).toHaveBeenCalledOnce();
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it("recognizes a generated edit for a selected range", async () => {
+      const { session, host, target, request, signal } = await createPreparedRequest("selected");
+      const generate = vi.spyOn(edits, "generateNextEdit").mockResolvedValue({
+        status: "edit",
+        edit: {
+          uri: target.uri,
+          version: target.version,
+          start: 4,
+          end: 5,
+          text: "N",
+          expectedText: "n",
+        },
+      });
+      try {
+        expect(await host.request(request, target, signal)).toEqual({
+          start: 4,
+          end: 5,
+          text: "N",
+          expectedText: "n",
+          uri: target.uri,
+          version: target.version,
+        });
+        expect(generate).toHaveBeenCalledOnce();
+      } finally {
+        session.dispose();
+      }
     });
 
     it("logs a WebSocket API error without an HTTP status for safe identifiers", async () => {
@@ -12055,37 +12697,5 @@ describe("extension editor boundary", () => {
         vi.unstubAllGlobals();
       }
     });
-  });
-  it.each([
-    ["provider error", { status: "provider_failure", providerStatus: "transport_error" }, true],
-    ["cancelled provider", { status: "provider_failure", providerStatus: "cancelled" }, false],
-    ["invalid output", { status: "invalid" }, false],
-    ["suppressed output", { status: "suppressed" }, false],
-    ["empty output", { status: "no_edit" }, false],
-  ] as const)("handles %s from destructive edit fallback", async (_name, outcome, failed) => {
-    const h = setup();
-    h.document.text = "alpha beta";
-    const cursor = { line: 0, character: 5 };
-    h.editor.selection = { active: cursor, start: cursor, end: cursor };
-    const destructive = { status: "suppressed", reason: "destructive" } as const;
-    const generate = vi.spyOn(edits, "generateNextEdits").mockResolvedValue(destructive);
-    const fallback = vi.spyOn(completion, "requestCompletionResult").mockResolvedValue(outcome);
-    const session = createExtensionSession(h.api, h.context);
-    try {
-      await bounded(session.trigger("manual"));
-      expect(generate).toHaveBeenCalledOnce();
-      expect(fallback).toHaveBeenCalledOnce();
-      expect(h.inlineProvider.provideInlineCompletionItems(h.document, cursor, {}, {})).toEqual([]);
-      if (failed)
-        expect(h.appendOutputLine).toHaveBeenCalledWith("Request failed: transport_error");
-      else
-        expect(h.appendOutputLine).not.toHaveBeenCalledWith(
-          expect.stringMatching(/^Request failed:/),
-        );
-    } finally {
-      session.dispose();
-      generate.mockRestore();
-      fallback.mockRestore();
-    }
   });
 });
