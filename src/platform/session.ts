@@ -936,6 +936,7 @@ export function createSession(
     s: ForegroundSnapshot,
     outbound: OutboundContext,
     records: readonly HistoryRecord[],
+    kind: TriggerKind = "automatic",
   ): Prepared {
     return {
       context: outbound,
@@ -948,6 +949,7 @@ export function createSession(
           active: s.cursor,
         },
         history: records,
+        automatic: kind === "automatic",
       }),
     };
   }
@@ -1278,7 +1280,7 @@ export function createSession(
     history: async (s) => boundedHistory(snapshotChecks.get(s)),
     intent: async (outbound, records, s, kind) => {
       if (historyRevisions.get(records) !== historyRevision) return undefined;
-      const route = prepare(s, outbound, records).route;
+      const route = prepare(s, outbound, records, kind).route;
       const diagnostic = attemptScopes.get(s)!;
       diagnostic.record("routing", { route });
       return { context: outbound, records, kind, diagnostic, route };

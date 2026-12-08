@@ -7505,6 +7505,39 @@ describe("extension editor boundary", () => {
     },
   );
 
+  it.each([
+    ["automatic", "continuation"],
+    ["manual", "next-edit"],
+  ] as const)("routes %s identifier typing to %s", async (kind, route) => {
+    const h = setup();
+    h.document.text = "const value = proces;";
+    const offset = h.document.text.indexOf("proces") + "proces".length;
+    const events: any[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      request: async () => undefined,
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      h.document.text = "const value = process;";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "s" }],
+      });
+      const position = h.document.positionAt(offset + 1);
+      h.editor.selection = { active: position, start: position, end: position };
+      h.selection.fire({ textEditor: h.editor });
+      await session.trigger(kind);
+      expect(events).toContainEqual(
+        expect.objectContaining({ stage: "routing", scopeKind: kind, route }),
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
   it("automatically previews a continuation after typing a member dot in an initializer", async () => {
     vi.useFakeTimers();
     const prefix = "const stream = process";

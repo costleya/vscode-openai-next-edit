@@ -23,12 +23,13 @@ function editor(initial: string) {
         ...options,
       });
     },
-    intent(anchor: number, active = anchor) {
+    intent(anchor: number, active = anchor, automatic = false) {
       return chooseIntent({
         fileId,
         text,
         selection: { anchor, active },
         history: history.getRecords(),
+        automatic,
       });
     },
     get text() {
@@ -41,6 +42,90 @@ function editor(initial: string) {
 }
 
 describe("intent routing", () => {
+  it.each([
+    ["const value = process;", "process", "i"],
+    ["let result = proces;", "proces", "s"],
+    ["fn run() { consume(resul); }", "resul", "t"],
+    ["class Task { void run() { consume(resul); } }", "resul", "t"],
+    ["const value = 処;", "処", "理"],
+    ["const value = 𐐀;", "𐐀", "𐐁"],
+    ["const value = _name;", "_name", "2"],
+    ["class Task { #valu; }", "#valu", "e"],
+  ])("continues automatic identifier typing in %j", (before, prefix, inserted) => {
+    const doc = editor(before);
+    const offset = before.indexOf(prefix) + prefix.length;
+    doc.edit(offset, 0, inserted);
+    expect(doc.intent(offset + inserted.length, offset + inserted.length, true)).toBe(
+      "continuation",
+    );
+    expect(doc.intent(offset + inserted.length)).toBe("next-edit");
+  });
+
+  it.each([
+    ["const value = 12;", "12", 0, "3"],
+    ["const value = process;", "pro", 0, "c"],
+    ['const value = "name";', "name", 0, "s"],
+    ["const value = 1; // name", "name", 0, "s"],
+    ["const value = process;", "process", 0, "ing"],
+    ["consume(oldName);", "oldName", "oldName".length, "newName"],
+  ])("keeps meaningful edits on the next-edit route in %j", (before, prefix, length, inserted) => {
+    const doc = editor(before);
+    const offset = before.indexOf(prefix) + (length ? 0 : prefix.length);
+    doc.edit(offset, length, inserted);
+    expect(doc.intent(offset + inserted.length, offset + inserted.length, true)).toBe("next-edit");
+  });
+
+  it("keeps a selected identifier on the next-edit route for automatic requests", () => {
+    const doc = editor("const value = proces;");
+    const offset = doc.text.indexOf("proces") + "proces".length;
+    doc.edit(offset, 0, "s");
+    expect(doc.intent(offset, offset + 1, true)).toBe("next-edit");
+  });
+
+  it("does not treat the first character on a line as an identifier extension", () => {
+    const doc = editor(";\nconsume(value);");
+    doc.edit(0, 0, "x");
+    expect(doc.intent(1, 1, true)).toBe("next-edit");
+  });
+
+  it("routes an automatic declaration rename to dependent edits", () => {
+    const before = "function item() {}\nitem();";
+    const doc = editor(before);
+    const offset = before.indexOf("item") + "item".length;
+    doc.edit(offset, 0, "s");
+    expect(doc.intent(offset + 1, offset + 1, true)).toBe("next-edit");
+  });
+
+  it.each([
+    ["function run(item) { return item; }", "item", "s"],
+    ["fn run(処理: i32) { use_value(処理); }", "処理", "中"],
+    ["fn run(𐐀: i32) { use_value(𐐀); }", "𐐀", "𐐁"],
+    ["class Task { #valu = 1; get() { return this.#valu; } }", "#valu", "e"],
+    ["item();\nitem();", "item", "s"],
+    ["const $item = 1;\nconsume($item);", "$item", "s"],
+  ])("routes a binding extension with a dependent use in %j", (before, identifier, suffix) => {
+    const doc = editor(before);
+    const offset = before.indexOf(identifier) + identifier.length;
+    doc.edit(offset, 0, suffix);
+    expect(doc.intent(offset + suffix.length, offset + suffix.length, true)).toBe("next-edit");
+  });
+
+  it("does not treat a longer identifier as a use of the partial token", () => {
+    const before = "const result = proces;\nconsume(processed);";
+    const doc = editor(before);
+    const offset = before.indexOf("proces") + "proces".length;
+    doc.edit(offset, 0, "s");
+    expect(doc.intent(offset + 1, offset + 1, true)).toBe("continuation");
+  });
+
+  it("does not treat an astral-prefixed identifier as a use of the partial token", () => {
+    const before = "const result = proces;\nconsume(𐐀proces);";
+    const doc = editor(before);
+    const offset = before.indexOf("proces") + "proces".length;
+    doc.edit(offset, 0, "s");
+    expect(doc.intent(offset + 1, offset + 1, true)).toBe("continuation");
+  });
+
   it.each(["", "const value = ", "function build() {\n  return "])(
     "continues a fresh prefix %j",
     (prefix) => {
@@ -65,6 +150,14 @@ describe("intent routing", () => {
     const offset = before.indexOf("return 1;");
     doc.edit(offset, "return 1;".length, "", origin === undefined ? {} : { origin });
     expect(doc.intent(offset)).toBe("continuation");
+  });
+
+  it("routes deletion to next-edit when other work remains in the body", () => {
+    const before = "function f() {\n  first();\n  second();\n}";
+    const doc = editor(before);
+    const offset = before.indexOf("first();");
+    doc.edit(offset, "first();".length, "");
+    expect(doc.intent(offset)).toBe("next-edit");
   });
 
   it("routes a declaration rename to dependent edits, including after navigation to a use", () => {

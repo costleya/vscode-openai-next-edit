@@ -7,6 +7,7 @@ export interface IntentInput {
   readonly text: string;
   readonly selection: { readonly anchor: number; readonly active: number };
   readonly history: readonly HistoryRecord[];
+  readonly automatic?: boolean;
 }
 
 const expressionEnd = /^(?:[)}\]]\s*)*;?$/;
@@ -14,6 +15,13 @@ const memberExpression =
   /^\s*[$_\p{ID_Start}][$\p{ID_Continue}]*(?:\.[$_\p{ID_Start}][$\p{ID_Continue}]*)+$/u;
 const identifierCharacters = /^[$\p{ID_Continue}]+$/u;
 const memberSuffix = /^[$\p{ID_Continue}]+(?:\.[$\p{ID_Continue}]+)*$/u;
+
+function hasOtherIdentifierUse(text: string, identifier: string, ownStart: number): boolean {
+  const escaped = identifier.replace(/[$]/g, "\\$");
+  const pattern = new RegExp(`(?<![$\\p{ID_Continue}])${escaped}(?![$\\p{ID_Continue}])`, "gu");
+  const first = pattern.exec(text);
+  return first !== null && (first.index !== ownStart || pattern.test(text));
+}
 
 /** Choose a request type using the current cursor context and recent edits. */
 export function chooseIntent(input: IntentInput): EditIntent {
@@ -64,6 +72,38 @@ export function chooseIntent(input: IntentInput): EditIntent {
   )
     return "continuation";
   if (change.offset + change.insertedText.length !== cursor) return "next-edit";
+
+  // A character extending an existing identifier is a local completion even
+  // when the surrounding line would otherwise be routed as a next edit.
+  if (
+    input.automatic &&
+    recent.kind === "insertion" &&
+    !change.removedText &&
+    Array.from(change.insertedText).length === 1 &&
+    identifierCharacters.test(change.insertedText) &&
+    !/^[$\p{ID_Continue}]/u.test(afterCursor) &&
+    !/["'`]/.test(beforeCursor) &&
+    !beforeCursor.includes("//") &&
+    identifierCharacters.test(
+      Array.from(recent.beforeText.slice(Math.max(lineStart, change.offset - 2), change.offset)).at(
+        -1,
+      ) ?? "",
+    )
+  ) {
+    const previousIdentifier = recent.beforeText
+      .slice(lineStart, change.offset)
+      .match(/[$\p{ID_Continue}]+$/u)?.[0];
+    if (
+      previousIdentifier &&
+      /^[$_\p{ID_Start}]/u.test(previousIdentifier) &&
+      !hasOtherIdentifierUse(
+        recent.beforeText,
+        previousIdentifier,
+        change.offset - previousIdentifier.length,
+      )
+    )
+      return "continuation";
+  }
 
   // Typing or backspacing a standalone member name can be split into several
   // history records. Continue the expression even if this edit has no dot.
