@@ -20,7 +20,7 @@ import {
   type VSCodeControlsOptions,
 } from "../controls";
 import { compareReplacementDiagnostics } from "../completion/syntax-gate";
-import { requestCompletionResult } from "../completion";
+import { requestCompletionResult, type CompletionResult } from "../completion";
 import { createVSCodeCredentialProvider } from "../credentials";
 import {
   createDiagnostics,
@@ -1025,6 +1025,12 @@ export function createSession(
         reason: "no-edit",
         failed: false,
       };
+    return describeNonEdit(result, signal);
+  }
+  function describeNonEdit(
+    result: Exclude<CompletionResult, { status: "edit" }>,
+    signal: AbortSignal,
+  ): { reason: DiagnosticReason; failed: boolean } {
     if (result.status === "provider_failure") {
       const failed = result.providerStatus !== "cancelled";
       if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
@@ -1472,14 +1478,7 @@ export function createSession(
           if (result.status === "edit") {
             edit = { start: result.edit.offset, end: result.edit.offset, text: result.edit.text };
             continuationAttempts.add(s);
-          } else if (result.status === "suppressed")
-            reason = signal.aborted ? "cancelled" : "suppressed";
-          else if (result.status === "invalid") reason = "invalid-response";
-          else if (result.status === "provider_failure") {
-            reason = providerReason(result.providerStatus);
-            failed = result.providerStatus !== "cancelled";
-            if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
-          }
+          } else ({ reason, failed } = describeNonEdit(result, signal));
         } else if (
           intent.kind !== "manual" &&
           (intent.route === "continuation" ||
@@ -1508,14 +1507,7 @@ export function createSession(
             cursorEditAttempts.add(s);
             if (edit.start === s.cursor && edit.end === s.cursor) continuationAttempts.add(s);
             else edit = await recognizeMissingImport(s, edit, signal);
-          } else if (result.status === "suppressed")
-            reason = signal.aborted ? "cancelled" : "suppressed";
-          else if (result.status === "invalid") reason = "invalid-response";
-          else if (result.status === "provider_failure") {
-            reason = providerReason(result.providerStatus);
-            failed = result.providerStatus !== "cancelled";
-            if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
-          }
+          } else ({ reason, failed } = describeNonEdit(result, signal));
         } else {
           const attempt = pendingTrigger;
           if (!attempt || signal.aborted || !isSameForegroundSnapshot(attempt.snapshot, s))
