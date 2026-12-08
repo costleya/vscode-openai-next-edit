@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 const archive = process.argv[2];
 if (!archive) throw new Error("Usage: node scripts/check-package.ts <archive.vsix>");
 const entries = execFileSync("unzip", ["-Z1", archive], { encoding: "utf8" }).trim().split("\n");
+const parserNotices = ["LICENSE.txt", "ThirdPartyNoticeText.txt"];
 const allowed = new Set([
   "[Content_Types].xml",
   "extension.vsixmanifest",
@@ -11,7 +12,14 @@ const allowed = new Set([
   "extension/LICENSE.txt",
   "extension/readme.md",
   "extension/dist/extension.cjs",
+  ...parserNotices.map((name) => `extension/dist/typescript/${name}`),
 ]);
+for (const name of parserNotices) {
+  assert.deepStrictEqual(
+    execFileSync("unzip", ["-p", archive, `extension/dist/typescript/${name}`]),
+    readFileSync(`node_modules/typescript/${name}`),
+  );
+}
 for (const entry of entries)
   if (!allowed.has(entry)) throw new Error(`Unexpected VSIX entry: ${entry}`);
 for (const required of [

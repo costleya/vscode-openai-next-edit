@@ -146,6 +146,336 @@ describe("foreground coordinator", () => {
     );
   });
 
+  it("rechecks the live snapshot when a typing notification races with a request result", async () => {
+    const h = setup();
+    const pending = deferred<typeof edit>();
+    const started = deferred<void>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    vi.mocked(h.host.request).mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    await started.promise;
+    const origin = h.get();
+    const next = {
+      ...origin,
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(true);
+    h.set(next);
+    let reads = 0;
+    vi.spyOn(h.host, "snapshot").mockImplementation(() => {
+      reads += 1;
+      return reads === 2 ? origin : next;
+    });
+    pending.resolve({ start: 5, end: 5, text: "XYZ" });
+    await work;
+
+    expect(h.host.present).toHaveBeenCalledWith(
+      { start: 6, end: 6, text: "YZ" },
+      expect.objectContaining({ version: 2 }),
+    );
+  });
+
+  it("stops a typing continuation after snapshot inspection reentrantly invalidates it", async () => {
+    const h = setup();
+    const pending = deferred<typeof edit>();
+    const started = deferred<void>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    vi.mocked(h.host.request).mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    await started.promise;
+    const origin = h.get();
+    const next = {
+      ...origin,
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(true);
+    h.set(next);
+    let reads = 0;
+    vi.spyOn(h.host, "snapshot").mockImplementation(() => {
+      reads += 1;
+      if (reads === 2) {
+        h.coordinator.dispose();
+        return origin;
+      }
+      return next;
+    });
+    pending.resolve({ start: 5, end: 5, text: "XYZ" });
+    await work;
+
+    expect(reads).toBe(2);
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it("revalidates a retained continuation when typing advances during validation", async () => {
+    const h = setup();
+    const validation = deferred<typeof edit>();
+    const entered = deferred<void>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    h.host.validate = vi.fn();
+    vi.mocked(h.host.request).mockResolvedValueOnce({ start: 5, end: 5, text: "XYZ" });
+    vi.mocked(h.host.validate).mockImplementationOnce(() => {
+      entered.resolve();
+      return validation.promise;
+    });
+    vi.mocked(h.host.validate).mockResolvedValueOnce({ start: 6, end: 6, text: "YZ" });
+
+    const work = h.coordinator.trigger("manual");
+    await entered.promise;
+    const next = {
+      ...h.get(),
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(true);
+    h.set(next);
+    validation.resolve(edit);
+    await work;
+
+    expect(h.host.validate).toHaveBeenCalledTimes(2);
+    expect(h.host.typing.transfer).toHaveBeenCalledWith(
+      expect.objectContaining({ version: 1 }),
+      next,
+    );
+    expect(h.host.present).toHaveBeenCalledWith(
+      { start: 6, end: 6, text: "YZ" },
+      expect.objectContaining({ version: 2 }),
+    );
+  });
+
+  it("drops a retained continuation when its typing context changes during validation", async () => {
+    const h = setup();
+    const validation = deferred<typeof edit>();
+    const entered = deferred<void>();
+    const current = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    h.host.typing = {
+      allows: () => true,
+      current,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    h.host.validate = vi.fn();
+    vi.mocked(h.host.request).mockResolvedValueOnce({ start: 5, end: 5, text: "XYZ" });
+    vi.mocked(h.host.validate).mockImplementationOnce(() => {
+      entered.resolve();
+      return validation.promise;
+    });
+    vi.mocked(h.host.validate).mockResolvedValueOnce(edit);
+
+    const work = h.coordinator.trigger("manual");
+    await entered.promise;
+    const next = {
+      ...h.get(),
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(true);
+    h.set(next);
+    validation.resolve(edit);
+    await work;
+
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it("does not present a continuation when the editor changes during its second validation", async () => {
+    const h = setup();
+    const firstValidation = deferred<typeof edit>();
+    const firstEntered = deferred<void>();
+    const secondValidation = deferred<typeof edit>();
+    const secondEntered = deferred<void>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    h.host.validate = vi.fn();
+    vi.mocked(h.host.request).mockResolvedValueOnce({ start: 5, end: 5, text: "XYZ" });
+    vi.mocked(h.host.validate)
+      .mockImplementationOnce(() => {
+        firstEntered.resolve();
+        return firstValidation.promise;
+      })
+      .mockImplementationOnce(() => {
+        secondEntered.resolve();
+        return secondValidation.promise;
+      });
+
+    const work = h.coordinator.trigger("manual");
+    await firstEntered.promise;
+    const next = {
+      ...h.get(),
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(true);
+    h.set(next);
+    firstValidation.resolve(edit);
+    await secondEntered.promise;
+    h.set({ ...next, version: 3 });
+    secondValidation.resolve(edit);
+    await work;
+
+    expect(h.host.validate).toHaveBeenCalledTimes(2);
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it("retries a retained continuation after validation rejects it", async () => {
+    const h = setup();
+    const entered = deferred<void>();
+    const validation = deferred<typeof edit | undefined>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    h.host.validate = vi.fn();
+    vi.mocked(h.host.request).mockResolvedValueOnce({ start: 5, end: 5, text: "XYZ" });
+    vi.mocked(h.host.validate).mockImplementationOnce(() => {
+      entered.resolve();
+      return validation.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    await entered.promise;
+    const next = {
+      ...h.get(),
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(true);
+    h.set(next);
+    validation.resolve(undefined);
+    await work;
+
+    expect(h.host.typing.retry).toHaveBeenCalledTimes(1);
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it("retries a malformed validated continuation after local typing", async () => {
+    const h = setup();
+    const pending = deferred<typeof edit>();
+    const started = deferred<void>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    h.host.validate = vi.fn(async () => ({ start: -1, end: 0, text: "" }));
+    vi.mocked(h.host.request).mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    await started.promise;
+    const next = {
+      ...h.get(),
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    expect(h.coordinator.typing(next, [{ start: 5, end: 5, text: "X" }], next)).toBe(true);
+    h.set(next);
+    pending.resolve({ start: 5, end: 5, text: "XYZ" });
+    await work;
+
+    expect(h.host.typing.retry).toHaveBeenCalledTimes(1);
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it("rejects a malformed validation result when no typing continuation exists", async () => {
+    const h = setup();
+    h.host.validate = vi.fn(async () => ({ start: -1, end: 0, text: "" }));
+
+    await h.coordinator.trigger("manual");
+
+    expect(h.host.validate).toHaveBeenCalledWith(
+      edit,
+      expect.objectContaining({ version: 1 }),
+      expect.objectContaining({ version: 1 }),
+      expect.any(AbortSignal),
+    );
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it("discards an edit when its validation finishes after the request is invalidated", async () => {
+    const h = setup();
+    const entered = deferred<void>();
+    const validation = deferred<typeof edit>();
+    h.host.validate = vi.fn();
+    vi.mocked(h.host.validate).mockImplementationOnce(() => {
+      entered.resolve();
+      return validation.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    await entered.promise;
+    h.coordinator.invalidate();
+    validation.resolve(edit);
+    await work;
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it("rejects a validation result after its source snapshot changes", async () => {
+    const h = setup();
+    const entered = deferred<void>();
+    const validation = deferred<typeof edit>();
+    h.host.validate = vi.fn();
+    vi.mocked(h.host.validate).mockImplementationOnce(() => {
+      entered.resolve();
+      return validation.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    await entered.promise;
+    h.set({ ...h.get(), version: 2 });
+    validation.resolve(edit);
+    await work;
+    expect(h.host.present).not.toHaveBeenCalled();
+  });
+
   it("rejects typing without an active continuation or with a non-insertion change", async () => {
     const h = setup();
     const next = {

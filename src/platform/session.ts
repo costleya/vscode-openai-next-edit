@@ -19,6 +19,7 @@ import {
   createVSCodeControlsHost,
   type VSCodeControlsOptions,
 } from "../controls";
+import { compareReplacementDiagnostics } from "../completion/syntax-gate";
 import { requestCompletionResult } from "../completion";
 import { createVSCodeCredentialProvider } from "../credentials";
 import {
@@ -203,6 +204,8 @@ export function createSession(
   const cursorEditAttempts = new WeakSet<ForegroundSnapshot>();
   const remainderAttempts = new WeakSet<ForegroundSnapshot>();
   let previewContinuation = false;
+  let continuationValidated = false;
+  let continuationValidationPending: AbortSignal | undefined;
   let remainderContinuation = false;
   let publicationContinuation = false;
   let publicationRemainder = false;
@@ -245,6 +248,24 @@ export function createSession(
   const contextStamps = new WeakMap<OutboundContext, readonly ClosedStamp[]>();
   const attemptStamps = new WeakMap<ForegroundSnapshot, readonly ClosedStamp[]>();
   let previewStamps: readonly ClosedStamp[] | undefined;
+  let validatingRemainder:
+    | { candidate: CompletedInsertion; stamps?: readonly ClosedStamp[]; epoch: number }
+    | undefined;
+  async function validateRemainder(candidate: CompletedInsertion, stamps?: readonly ClosedStamp[]) {
+    const pending = { candidate, stamps, epoch: invalidationEpoch };
+    validatingRemainder = pending;
+    try {
+      return await compareReplacementDiagnostics({
+        source: candidate.snapshot.text,
+        start: candidate.edit.start,
+        end: candidate.edit.end,
+        insertion: candidate.edit.text,
+        languageId: candidate.snapshot.languageId,
+      });
+    } finally {
+      if (validatingRemainder === pending) validatingRemainder = undefined;
+    }
+  }
   let publicationStamps: readonly ClosedStamp[] | undefined;
   let commandStamps: readonly ClosedStamp[] | undefined;
   let commandStampGeneration = 0;
@@ -1241,15 +1262,18 @@ export function createSession(
           };
           const items = callback(document, position, token, selected);
           const item = items[0];
-          if (item) {
-            nativeItem = item;
-            nativeItems.set(item, presentationGeneration);
-            if (inlineBlockedByWidget) {
-              inlineBlockedByWidget = false;
-              void v.commands.executeCommand("setContext", ACCEPTANCE_CONTEXT, true);
+          const publish = () => {
+            if (item) {
+              nativeItem = item;
+              nativeItems.set(item, presentationGeneration);
+              if (inlineBlockedByWidget) {
+                inlineBlockedByWidget = false;
+                void v.commands.executeCommand("setContext", ACCEPTANCE_CONTEXT, true);
+              }
             }
-          }
-          return items;
+            return items;
+          };
+          return publish();
         },
         handleDidShowCompletionItem(item: object) {
           if (
@@ -1636,14 +1660,42 @@ export function createSession(
         controls.requestFinished(token, failed);
       }
     },
+    validate: async (edit, s, origin, signal) => {
+      if (!continuationAttempts.has(origin) && !cursorEditAttempts.has(origin)) return edit;
+      continuationValidationPending = signal;
+      try {
+        const result = await compareReplacementDiagnostics({
+          source: s.text,
+          start: edit.start,
+          end: edit.end,
+          insertion: edit.text,
+          languageId: s.languageId,
+          signal,
+        });
+        return result.status === "introduced" ||
+          signal.aborted ||
+          !freshClosed(attemptStamps.get(origin))
+          ? undefined
+          : edit;
+      } catch {
+        return signal.aborted || !freshClosed(attemptStamps.get(origin)) ? undefined : edit;
+      } finally {
+        if (continuationValidationPending === signal) continuationValidationPending = undefined;
+      }
+    },
     present: (edit, s) => {
+      const continuation = continuationAttempts.has(s) || publicationContinuation;
+      const presentedScope = (attemptScopes.get(s) ?? publicationScope)!;
+      const stamps = attemptStamps.get(s) ?? publicationStamps;
+      const remainder = remainderAttempts.has(s) || publicationRemainder;
       // Foreground work has an attempt scope; precomputed publications and navigation
       // install a publication scope around the synchronous presentation.
-      const presentedScope = (attemptScopes.get(s) ?? publicationScope)!;
       previewScope = presentedScope;
-      previewStamps = attemptStamps.get(s) ?? publicationStamps;
-      previewContinuation = continuationAttempts.has(s) || publicationContinuation;
-      remainderContinuation = remainderAttempts.has(s) || publicationRemainder;
+      previewStamps = stamps;
+      previewContinuation = continuation;
+      continuationValidated = continuation;
+      continuationValidationPending = undefined;
+      remainderContinuation = remainder;
       invalidatedScopes.delete(presentedScope);
       inlineBlockedByWidget = false;
       presentationGeneration++;
@@ -1688,6 +1740,8 @@ export function createSession(
       inlineBlockedByWidget = false;
       current = undefined;
       previewContinuation = false;
+      continuationValidated = false;
+      continuationValidationPending = undefined;
       remainderContinuation = false;
       const clearedScope = previewScope;
       previewScope = undefined;
@@ -2032,7 +2086,13 @@ export function createSession(
   subscriptions.push(
     v.commands.registerCommand("openaiNextEdit.acknowledgeInline", acknowledgeInline),
     v.commands.registerCommand(ACCEPTANCE_COMMANDS.accept, async () => {
-      if (inlineBlockedByWidget) return false;
+      if (
+        inlineBlockedByWidget ||
+        continuationValidationPending ||
+        (validatingRemainder && validatingRemainder.epoch === invalidationEpoch) ||
+        (previewContinuation && !continuationValidated)
+      )
+        return false;
       const acceptedScope = previewScope;
       const previousGeneration = commandStampGeneration;
       const pending = acceptance.accept();
@@ -2077,6 +2137,14 @@ export function createSession(
         if (projection === diagnosticProjection) return;
         diagnosticProjection = projection;
         if (before && coordinator.continuationCurrent(before)) return;
+        if (
+          before &&
+          validatingRemainder &&
+          validatingRemainder.epoch === invalidationEpoch &&
+          isSameForegroundSnapshot(validatingRemainder.candidate.snapshot, before) &&
+          freshClosed(validatingRemainder.stamps)
+        )
+          return;
         const candidate = current;
         if (
           remainderContinuation &&
@@ -2096,6 +2164,11 @@ export function createSession(
           if (freshClosed(previewStamps)) return;
         }
         const intent = automaticIntent;
+        const pendingRemainder =
+          validatingRemainder &&
+          before &&
+          validatingRemainder.epoch === invalidationEpoch &&
+          isSameForegroundSnapshot(validatingRemainder.candidate.snapshot, before);
         const selection = currentDocumentSelection();
         const epoch = invalidationEpoch;
         invalidateFor("diagnostics-change");
@@ -2113,7 +2186,7 @@ export function createSession(
           return;
         }
         if (
-          intent &&
+          (intent || pendingRemainder) &&
           debounce === undefined &&
           before &&
           isSameForegroundSnapshot(before, after) &&
@@ -2314,6 +2387,43 @@ export function createSession(
         }
         if (reused?.kind === "remainder") {
           const epoch = invalidationEpoch;
+          if (oldContinuation) {
+            const candidate = reused.candidate;
+            navigationExpected = {
+              editor: next.editor,
+              version: next.version,
+              cursor: next.cursor,
+            };
+            void validateRemainder(candidate, oldStamps)
+              .catch(() => ({ status: "unavailable" as const }))
+              .then((result) => {
+                const live = snapshot();
+                if (
+                  epoch !== invalidationEpoch ||
+                  !live ||
+                  !isSameForegroundSnapshot(live, candidate.snapshot)
+                )
+                  return;
+                if (!freshClosed(oldStamps)) {
+                  scheduleAutomatic(0);
+                  return;
+                }
+                if (
+                  result.status !== "introduced" &&
+                  publishCandidate(
+                    candidate.snapshot,
+                    candidate.edit,
+                    oldScope,
+                    oldStamps,
+                    true,
+                    true,
+                  )
+                ) {
+                  oldScope?.record("reuse", { reason: "reused" });
+                } else scheduleAutomatic(0);
+              });
+            return;
+          }
           const published = publishCandidate(
             reused.candidate.snapshot,
             reused.candidate.edit,
@@ -2452,6 +2562,23 @@ export function createSession(
           if (reused?.kind === "remainder") {
             const epoch = invalidationEpoch;
             automaticIntent = undefined;
+            if (pending.continuation) {
+              try {
+                const syntax = await validateRemainder(reused.candidate, pending.stamps);
+                if (syntax.status === "introduced") return;
+              } catch {
+                // Parser failures preserve normal completion behavior.
+              }
+              const latest = snapshot();
+              if (
+                invalidationEpoch !== epoch ||
+                debounce !== reuseTimer ||
+                !freshClosed(pending.stamps) ||
+                !latest ||
+                !isSameForegroundSnapshot(reused.candidate.snapshot, latest)
+              )
+                return;
+            }
             const published = publishCandidate(
               reused.candidate.snapshot,
               reused.candidate.edit,
@@ -2507,6 +2634,21 @@ export function createSession(
               !speculative.continuation && !dependencies.request
                 ? await recognizeMissingImport(live, speculative.edit, new AbortController().signal)
                 : speculative.edit;
+            let syntaxAccepted = true;
+            if (speculative.continuation || speculative.cursorEdit) {
+              try {
+                const syntax = await compareReplacementDiagnostics({
+                  source: live.text,
+                  start: edit.start,
+                  end: edit.end,
+                  insertion: edit.text,
+                  languageId: live.languageId,
+                });
+                syntaxAccepted = syntax.status !== "introduced";
+              } catch {
+                // Parser failures preserve the normal completion behavior.
+              }
+            }
             if (
               disposed ||
               invalidationEpoch !== epoch ||
@@ -2518,6 +2660,7 @@ export function createSession(
               return;
             }
             if (
+              syntaxAccepted &&
               publishCandidate(
                 live,
                 edit,

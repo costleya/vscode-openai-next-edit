@@ -1,5 +1,6 @@
 **
 !dist/extension.cjs
+!dist/typescript/*.txt
 !LICENSE
 !README.md
 !package.json

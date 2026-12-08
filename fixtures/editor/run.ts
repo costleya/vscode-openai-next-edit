@@ -4,6 +4,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { withFixtureSetup } from "./checks/fixture-setup.js";
 import { runSessionFixture } from "./checks/session-fixture.js";
+import { runFimFixture } from "./checks/fim-fixture.js";
 
 export async function run(): Promise<void> {
   const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -29,15 +30,8 @@ export async function run(): Promise<void> {
   let receipt;
   try {
     receipt = await withFixtureSetup(workspace, async (setup) => {
-      const requests = await runSessionFixture(setup);
-      return {
-        status: "passed",
-        editor: vscode.version,
-        extensionId: setup.extension.id,
-        extensionVersion: setup.extension.packageJSON.version,
-        requests,
-        observations: setup.observations,
-      };
+      const requests = process.env.NEXT_EDIT_FIM_ONLY === "1" ? 0 : await runSessionFixture(setup);
+      return runFimFixture(setup, requests);
     });
   } catch (error) {
     fs.writeFileSync(

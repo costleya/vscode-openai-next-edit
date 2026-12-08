@@ -55,6 +55,13 @@ export interface ForegroundHost<Context, History, Intent> {
     snapshot: ForegroundSnapshot,
     signal: AbortSignal,
   ): Promise<ForegroundEdit | undefined>;
+  /** Validate a candidate before it is presented; origin remains the original request snapshot. */
+  validate?(
+    edit: ForegroundEdit,
+    snapshot: ForegroundSnapshot,
+    origin: ForegroundSnapshot,
+    signal: AbortSignal,
+  ): Promise<ForegroundEdit | undefined>;
   typing?: {
     allows(intent: Intent): boolean;
     current(original: ForegroundSnapshot): boolean;
@@ -267,61 +274,20 @@ export function createForegroundCoordinator<Context, History, Intent>(
           };
         }
         const result = await host.request(intent, snapshot, controller.signal);
-        const typing = active?.controller === controller ? active.typing : undefined;
-        if (typing?.changed) {
-          let ready: Promise<void>;
-          do {
-            if (isSameEligibleSnapshot(typing.snapshot, host.snapshot())) break;
-            ready = typing.ready;
-            let timeout: ReturnType<typeof setTimeout> | undefined;
-            const settled = await Promise.race([
-              ready.then(() => true),
-              new Promise<false>((resolve) => {
-                timeout = setTimeout(() => resolve(false), 1500);
-              }),
-            ]);
-            clearTimeout(timeout);
-            if (!settled) {
-              if (isSameEligibleSnapshot(typing.snapshot, host.snapshot())) break;
-              host.typing!.expired();
-              return;
-            }
-          } while (ready !== typing.ready && !controller.signal.aborted);
-        }
-        if (typing?.changed && active?.controller === controller && !controller.signal.aborted) {
-          if (!isSameEligibleSnapshot(typing.snapshot, host.snapshot())) return;
-          if (!host.typing?.current(snapshot)) return;
-          if (!result) {
+        if (active?.controller !== controller || controller.signal.aborted) return;
+        if (!result) {
+          const typing = active.typing;
+          if (
+            typing?.changed &&
+            (await waitForTyping(typing, controller)) &&
+            host.typing?.current(snapshot)
+          )
             host.typing.retry();
-            return;
-          }
-          const edit = normalizeEdit(result, snapshot);
-          const reused =
-            edit &&
-            (typing.deleted
-              ? inFlightCompletionAfterChanges(edit, snapshot, typing.snapshot)
-              : inFlightCompletionAfterTyping(edit, snapshot, typing.snapshot, typing.text));
-          if (!reused) {
-            host.typing.retry();
-            return;
-          }
-          if (reused.kind === "remainder") {
-            // Any explicit post-apply cursor was validated against the same final document.
-            host.typing.transfer(snapshot, typing.snapshot);
-            present(
-              typing.snapshot,
-              reused.candidate.edit,
-              () =>
-                isSameEligibleSnapshot(typing.snapshot, host.snapshot()) &&
-                active?.controller === controller,
-            );
-          }
           return;
         }
-        if (!current(snapshot, controller) || !result) return;
         const edit = normalizeEdit(result, snapshot);
         if (!edit) return;
-        present(snapshot, edit, () => current(snapshot, controller));
+        await validateAndPresent(snapshot, edit, controller);
       } catch {
         // Failed or cancelled work must never surface a partial result.
       } finally {
@@ -400,6 +366,102 @@ export function createForegroundCoordinator<Context, History, Intent>(
       }
     }
     return false;
+  }
+  async function waitForTyping(
+    typing: NonNullable<NonNullable<typeof active>["typing"]>,
+    controller: AbortController,
+  ): Promise<boolean> {
+    while (!isSameEligibleSnapshot(typing.snapshot, host.snapshot())) {
+      const ready = typing.ready;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        ready.then(() => true),
+        new Promise<false>((resolve) => {
+          timeout = setTimeout(() => resolve(false), 1500);
+        }),
+      ]);
+      clearTimeout(timeout);
+      if (controller.signal.aborted || active?.controller !== controller) return false;
+      if (!settled && !isSameEligibleSnapshot(typing.snapshot, host.snapshot())) {
+        host.typing!.expired();
+        return false;
+      }
+      if (
+        settled &&
+        ready === typing.ready &&
+        !isSameEligibleSnapshot(typing.snapshot, host.snapshot())
+      )
+        return false;
+    }
+    return !controller.signal.aborted && active?.controller === controller;
+  }
+  async function validateAndPresent(
+    origin: ForegroundSnapshot,
+    originalEdit: ForegroundEdit,
+    controller: AbortController,
+  ): Promise<boolean> {
+    for (;;) {
+      if (disposed || controller.signal.aborted || active?.controller !== controller) return false;
+
+      const typing = active.typing;
+      let snapshot = origin;
+      let edit = originalEdit;
+      if (typing?.changed) {
+        if (!(await waitForTyping(typing, controller))) return false;
+        if (!isSameEligibleSnapshot(typing.snapshot, host.snapshot())) continue;
+        if (!host.typing?.current(origin)) return false;
+        const reused = typing.deleted
+          ? inFlightCompletionAfterChanges(originalEdit, origin, typing.snapshot)
+          : inFlightCompletionAfterTyping(originalEdit, origin, typing.snapshot, typing.text);
+        if (!reused) {
+          host.typing.retry();
+          return false;
+        }
+        if (reused.kind === "consumed") return false;
+        snapshot = typing.snapshot;
+        edit = reused.candidate.edit;
+      } else if (!current(origin, controller)) {
+        return false;
+      }
+
+      const validated = host.validate
+        ? await host.validate(edit, snapshot, origin, controller.signal)
+        : edit;
+      if (disposed || controller.signal.aborted || active?.controller !== controller) return false;
+
+      // Typing may advance while validation is pending. Rebase and validate the new edit
+      // instead of presenting a candidate validated against an older document.
+      const latestTyping = active.typing;
+      if (latestTyping?.changed) {
+        if (!isSameEligibleSnapshot(snapshot, latestTyping.snapshot)) continue;
+        if (!isSameEligibleSnapshot(snapshot, host.snapshot())) continue;
+        if (!host.typing?.current(origin)) return false;
+      } else if (!current(origin, controller)) {
+        return false;
+      }
+
+      if (!validated) {
+        if (latestTyping?.changed) host.typing!.retry();
+        return false;
+      }
+      const finalEdit = normalizeEdit(validated, snapshot);
+      if (!finalEdit) {
+        if (latestTyping?.changed) host.typing!.retry();
+        return false;
+      }
+
+      if (latestTyping?.changed) {
+        // Transfer only after validation succeeds, so retries never consume the origin.
+        host.typing!.transfer(origin, snapshot);
+        return present(
+          snapshot,
+          finalEdit,
+          () =>
+            isSameEligibleSnapshot(snapshot, host.snapshot()) && active?.controller === controller,
+        );
+      }
+      return present(snapshot, finalEdit, () => current(origin, controller));
+    }
   }
   /** Publish an already computed edit only while its complete source snapshot is current. */
   function publish(source: ForegroundSnapshot, candidate: ForegroundEdit): boolean {
