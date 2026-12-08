@@ -208,6 +208,7 @@ export function createSession(
   let publicationRemainder = false;
   const diagnosticChanges = new v.EventEmitter<VSCode.Uri>();
   const diagnosticUri = v.Uri.parse(`${DIAGNOSTIC_DOCUMENT_SCHEME}:/suggestions.jsonl`);
+  let scheduledBlankSelection: ForegroundSnapshot | undefined;
   subscriptions.push(
     diagnosticChanges,
     v.workspace.registerTextDocumentContentProvider(DIAGNOSTIC_DOCUMENT_SCHEME, {
@@ -301,6 +302,7 @@ export function createSession(
   let applying = false,
     appliedVersion: number | undefined;
   let pendingApply: CompletedInsertion | undefined;
+  const automaticDelayMs = 300;
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let automaticIntent: object | undefined;
   let diagnosticProjection: string | undefined;
@@ -310,6 +312,8 @@ export function createSession(
         version: number;
         cursor: number;
         insidePair?: boolean;
+        interimCursor?: number;
+        interimDeadline?: number;
       }
     | undefined;
   let bulkUntil = 0;
@@ -2092,10 +2096,22 @@ export function createSession(
           if (freshClosed(previewStamps)) return;
         }
         const intent = automaticIntent;
-        const selection = documentSelectionPending;
+        const selection = currentDocumentSelection();
         const epoch = invalidationEpoch;
         invalidateFor("diagnostics-change");
         const after = snapshot();
+        if (
+          selection?.interimDeadline !== undefined &&
+          before &&
+          before.editor === selection.editor &&
+          before.version === selection.version &&
+          isSameForegroundSnapshot(before, after) &&
+          Date.now() < selection.interimDeadline &&
+          invalidationEpoch === epoch + 1
+        ) {
+          documentSelectionPending = selection;
+          return;
+        }
         if (
           intent &&
           debounce === undefined &&
@@ -2335,6 +2351,8 @@ export function createSession(
           version: next.version,
           cursor: change.rangeOffset + change.text.length,
           insidePair: pairedParentheses,
+          interimCursor:
+            change.rangeLength === 0 && change.text.length > 0 ? change.rangeOffset : undefined,
         };
       scheduleAutomatic();
     }),
@@ -2342,6 +2360,18 @@ export function createSession(
       if (event.textEditor !== v.window.activeTextEditor) return;
       if (!(applying && appliedVersion !== undefined)) {
         const live = snapshot();
+        currentDocumentSelection();
+        if (
+          live &&
+          scheduledBlankSelection &&
+          isSameForegroundSnapshot(live, scheduledBlankSelection) &&
+          !nativeEvidence &&
+          !documentSelectionPending &&
+          !navigationExpected &&
+          !pendingReuse
+        )
+          return;
+        scheduledBlankSelection = undefined;
         if (coordinator.typingSelection()) {
           navigationExpected = undefined;
           return;
@@ -2367,6 +2397,23 @@ export function createSession(
         const expectedDocument =
           documentSelectionPending ??
           (navigationExpected?.insidePair ? navigationExpected : undefined);
+        if (
+          live &&
+          documentSelectionPending &&
+          live.editor === documentSelectionPending.editor &&
+          live.version === documentSelectionPending.version &&
+          live.cursor === documentSelectionPending.interimCursor &&
+          live.cursor !== documentSelectionPending.cursor &&
+          live.selection.start === live.cursor &&
+          live.selection.end === live.cursor
+        ) {
+          const pending = documentSelectionPending;
+          automaticIntent = undefined;
+          pending.interimDeadline ??= Date.now() + automaticDelayMs;
+          clearTimeout(debounce);
+          debounce = undefined;
+          return;
+        }
         const followsDocument =
           !!live &&
           !!expectedDocument &&
@@ -2449,6 +2496,7 @@ export function createSession(
           (live && !isSameForegroundSnapshot(live, snapshot()))
         )
           return;
+        let suppressedSpeculation = false;
         if (live && outbound && records && config().get("anticipation", false)) {
           const lookup = beginScope("automatic");
           const speculative = takeSpeculative(live, prepare(live, outbound, records));
@@ -2484,8 +2532,17 @@ export function createSession(
             delete metadata.relatedRequestId;
           }
           lookup.record("anticipation", { reason: speculative ? "suppressed" : "cache-miss" });
+          suppressedSpeculation = !!speculative;
         }
-        if (hadPreview) {
+        if (
+          !suppressedSpeculation &&
+          isForegroundEligible(live) &&
+          controls.canRequest() &&
+          isBlankInsertionLine(live)
+        ) {
+          scheduledBlankSelection = live;
+          scheduleAutomatic();
+        } else if (hadPreview) {
           scope = undefined;
           coordinator.contextExited();
         } else if (followsDocument) scheduleAutomatic();
@@ -2568,7 +2625,15 @@ export function createSession(
         .slice(0, 50),
     );
   }
-  function scheduleAutomatic(delay = 300) {
+  function currentDocumentSelection() {
+    if (
+      documentSelectionPending?.interimDeadline !== undefined &&
+      Date.now() >= documentSelectionPending.interimDeadline
+    )
+      documentSelectionPending = undefined;
+    return documentSelectionPending;
+  }
+  function scheduleAutomatic(delay = automaticDelayMs) {
     clearTimeout(debounce);
     const intent = {};
     automaticIntent = intent;

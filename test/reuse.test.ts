@@ -247,6 +247,54 @@ describe("completed insertion reuse", () => {
     },
   );
 
+  it("leaves a simple receiver's valid member response unchanged", () => {
+    const text = "process";
+    const cursor = text.length;
+    const original: CompletedInsertion = {
+      snapshot: { ...snapshot(), text, cursor, selection: { start: cursor, end: cursor } },
+      edit: { start: cursor, end: cursor, text: ".write()" },
+    };
+    const [next] = typed(original, ".");
+
+    expect(inFlightCompletionAfterTyping(original.edit, original.snapshot, next, ".")).toEqual({
+      kind: "remainder",
+      candidate: {
+        snapshot: next,
+        edit: { start: next.cursor, end: next.cursor, text: "write()" },
+      },
+    });
+  });
+
+  it("keeps a non-identifier member response on the ordinary prefix-reuse path", () => {
+    const text = "process.stdout";
+    const cursor = text.length;
+    const original: CompletedInsertion = {
+      snapshot: { ...snapshot(), text, cursor, selection: { start: cursor, end: cursor } },
+      edit: { start: cursor, end: cursor, text: ".!" },
+    };
+    const [next] = typed(original, ".");
+
+    expect(inFlightCompletionAfterTyping(original.edit, original.snapshot, next, ".")).toEqual({
+      kind: "remainder",
+      candidate: { snapshot: next, edit: { start: next.cursor, end: next.cursor, text: "!" } },
+    });
+  });
+
+  it("does not repair a duplicate-dot response into a non-identifier token", () => {
+    const text = "process.stdout";
+    const cursor = text.length;
+    const original: CompletedInsertion = {
+      snapshot: { ...snapshot(), text, cursor, selection: { start: cursor, end: cursor } },
+      edit: { start: cursor, end: cursor, text: "..!" },
+    };
+    const [next] = typed(original, ".");
+
+    expect(inFlightCompletionAfterTyping(original.edit, original.snapshot, next, ".")).toEqual({
+      kind: "remainder",
+      candidate: { snapshot: next, edit: { start: next.cursor, end: next.cursor, text: ".!" } },
+    });
+  });
+
   it("preserves the response bytes when an in-flight edit has an explicit cursor target", () => {
     const original: CompletedInsertion = {
       snapshot: { ...snapshot(), text: "output" },
