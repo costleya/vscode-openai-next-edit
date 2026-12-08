@@ -35,6 +35,29 @@ export interface Diagnostic {
   end: number;
   severity?: DiagnosticSeverity;
 }
+
+export function contextDiagnostics(
+  diagnostics: readonly Diagnostic[],
+  { start, end }: TextRange,
+): Diagnostic[] {
+  return diagnostics
+    .filter(
+      (diagnostic) =>
+        Number.isFinite(diagnostic.start) &&
+        Number.isFinite(diagnostic.end) &&
+        diagnostic.start >= start &&
+        diagnostic.end <= end &&
+        diagnostic.end >= diagnostic.start,
+    )
+    .slice(0, 50)
+    .map(({ message, start, end, severity }) => ({
+      message: message.slice(0, boundary(message, 1000, -1)),
+      start,
+      end,
+      ...(severity === undefined ? {} : { severity }),
+    }));
+}
+
 export interface ContextHost {
   getActive(): EditorSnapshot | undefined;
   getOpenDocuments(): OpenDocumentReference[];
@@ -195,6 +218,20 @@ function boundary(text: string, offset: number, direction: -1 | 1): number {
 function budget(value: number | undefined, fallback: number): number {
   return value === undefined || !Number.isFinite(value) ? fallback : Math.max(0, Math.floor(value));
 }
+
+export function activeContextWindow(
+  text: string,
+  offset: number,
+  { before, after }: Pick<ContextOptions, "before" | "after">,
+): TextRange & { cursor: number } {
+  const cursor = boundary(text, offset, -1);
+  return {
+    cursor,
+    start: boundary(text, cursor - budget(before, defaultActivePrefixCodeUnits), 1),
+    end: boundary(text, cursor + budget(after, defaultActiveSuffixCodeUnits), -1),
+  };
+}
+
 const latestCollection = new WeakMap<ContextHost, symbol>();
 
 export async function collectContext(
@@ -244,17 +281,7 @@ export async function collectContext(
   )
     return undefined;
   const loc = location(active.uri, roots)!;
-  const cursor = boundary(active.text, active.cursor, -1);
-  const start = boundary(
-    active.text,
-    cursor - budget(options.before, defaultActivePrefixCodeUnits),
-    1,
-  );
-  const end = boundary(
-    active.text,
-    cursor + budget(options.after, defaultActiveSuffixCodeUnits),
-    -1,
-  );
+  const { cursor, start, end } = activeContextWindow(active.text, active.cursor, options);
   const documents = host.getOpenDocuments();
   const recent = host.getRecent();
   const ordered = [...recent, ...documents.map((doc) => doc.uri)];
@@ -339,24 +366,7 @@ export async function collectContext(
       start: boundary(active.text, active.selection.start, -1),
       end: boundary(active.text, active.selection.end, 1),
     },
-    // Include diagnostics within the text window sent for the active file.
-    diagnostics: host
-      .getDiagnostics(active.uri)
-      .filter(
-        (d) =>
-          Number.isFinite(d.start) &&
-          Number.isFinite(d.end) &&
-          d.start >= start &&
-          d.end <= end &&
-          d.end >= d.start,
-      )
-      .slice(0, 50)
-      .map((d) => ({
-        message: d.message.slice(0, boundary(d.message, 1000, -1)),
-        start: d.start,
-        end: d.end,
-        ...(d.severity === undefined ? {} : { severity: d.severity }),
-      })),
+    diagnostics: contextDiagnostics(host.getDiagnostics(active.uri), { start, end }),
     related,
   };
   if (!isCurrent()) return undefined;

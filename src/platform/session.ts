@@ -12,7 +12,16 @@ import { createHash } from "node:crypto";
 import type * as VSCode from "vscode";
 import { createAcceptanceController, ACCEPTANCE_COMMANDS, ACCEPTANCE_CONTEXT } from "../acceptance";
 import { createAnticipationCoordinator } from "../anticipation";
-import { collectContext, DEFERRED_DOCUMENT, isAllowed, type OutboundContext } from "../context";
+import {
+  activeContextWindow,
+  collectContext,
+  contextDiagnostics,
+  DEFERRED_DOCUMENT,
+  defaultActivePrefixCodeUnits,
+  defaultActiveSuffixCodeUnits,
+  isAllowed,
+  type OutboundContext,
+} from "../context";
 import { getGitContextState } from "../context/git";
 import {
   createSuggestionControls,
@@ -865,6 +874,17 @@ export function createSession(
     route: "continuation" | "next-edit";
   };
   let collectionRevision = 0;
+  const contextWindowOptions = () => ({
+    before: numberSetting("contextBefore", defaultActivePrefixCodeUnits, 1_000_000),
+    after: numberSetting("contextAfter", defaultActiveSuffixCodeUnits, 1_000_000),
+  });
+  const readDocumentDiagnostics = (document: VSCode.TextDocument) =>
+    v.languages.getDiagnostics(document.uri).map((diagnostic) => ({
+      message: ["Error", "Warning", "Information", "Hint"][diagnostic.severity] ?? "Diagnostic",
+      start: document.offsetAt(diagnostic.range.start),
+      end: document.offsetAt(diagnostic.range.end),
+      severity: diagnostic.severity,
+    }));
   async function collect(
     s: ForegroundSnapshot,
     signal?: AbortSignal,
@@ -938,18 +958,11 @@ export function createSession(
         getDiagnostics: (uri) => {
           const document = v.workspace.textDocuments.find((d) => d.uri.toString() === uri);
           if (!document || !allowed(document.uri)) return [];
-          return v.languages.getDiagnostics(document.uri).map((diagnostic) => ({
-            message:
-              ["Error", "Warning", "Information", "Hint"][diagnostic.severity] ?? "Diagnostic",
-            start: document.offsetAt(diagnostic.range.start),
-            end: document.offsetAt(diagnostic.range.end),
-            severity: diagnostic.severity,
-          }));
+          return readDocumentDiagnostics(document);
         },
       },
       {
-        before: numberSetting("contextBefore", 24000, 1_000_000),
-        after: numberSetting("contextAfter", 8000, 1_000_000),
+        ...contextWindowOptions(),
         related: numberSetting("relatedContext", 5, 5),
       },
     );
@@ -2728,37 +2741,8 @@ export function createSession(
       !allowed(document.uri)
     )
       return "[]";
-    const boundary = (offset: number, direction: -1 | 1) => {
-      const n = Math.max(0, Math.min(s.text.length, Math.floor(offset)));
-      return n > 0 &&
-        n < s.text.length &&
-        /[\uD800-\uDBFF]/.test(s.text[n - 1]!) &&
-        /[\uDC00-\uDFFF]/.test(s.text[n]!)
-        ? n + direction
-        : n;
-    };
-    const cursor = boundary(s.cursor, -1);
-    const start = boundary(cursor - numberSetting("contextBefore", 24000, 1_000_000), 1);
-    const end = boundary(cursor + numberSetting("contextAfter", 8000, 1_000_000), -1);
-    return JSON.stringify(
-      v.languages
-        .getDiagnostics(document.uri)
-        .map((d) => ({
-          message: ["Error", "Warning", "Information", "Hint"][d.severity] ?? "Diagnostic",
-          start: document.offsetAt(d.range.start),
-          end: document.offsetAt(d.range.end),
-          severity: d.severity,
-        }))
-        .filter(
-          (d) =>
-            Number.isFinite(d.start) &&
-            Number.isFinite(d.end) &&
-            d.start >= start &&
-            d.end <= end &&
-            d.end >= d.start,
-        )
-        .slice(0, 50),
-    );
+    const window = activeContextWindow(s.text, s.cursor, contextWindowOptions());
+    return JSON.stringify(contextDiagnostics(readDocumentDiagnostics(document), window));
   }
   function currentDocumentSelection() {
     if (
