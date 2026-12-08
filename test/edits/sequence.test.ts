@@ -107,6 +107,18 @@ describe("generateNextEdits", () => {
     expect(delivered).not.toHaveBeenCalled();
   });
 
+  it("does not deliver later edits whose coordinates depend on a suppressed deletion", async () => {
+    const delivered = vi.fn();
+    const service = {
+      request: vi.fn().mockResolvedValue({
+        status: "completed",
+        text: envelope([edit("todo();\n", ""), edit("next();", "done();")]),
+      }),
+    };
+    await generateNextEdits(fixture("todo();\nnext();"), service, delivered);
+    expect(delivered).not.toHaveBeenCalled();
+  });
+
   it("reports an invalid streamed suffix before the terminal response", async () => {
     let finish!: (value: { status: "completed"; text: string }) => void;
     const service = {
@@ -767,6 +779,37 @@ describe("generateNextEdits", () => {
       status: "suppressed",
     });
     expect(invalid).toHaveBeenCalledExactlyOnceWith({ status: "suppressed" });
+    expect(delivered).not.toHaveBeenCalled();
+  });
+
+  it("reports a destructive first streamed edit before publishing any sequence", async () => {
+    const text = envelope([edit("before\ntodo();\nafter", "before\nafter")]);
+    const service = {
+      request: vi.fn(
+        async (
+          _input: unknown,
+          _signal: unknown,
+          _observer: unknown,
+          delta?: (text: string) => void,
+        ) => {
+          delta?.(text);
+          return { status: "completed" as const, text };
+        },
+      ),
+    };
+    const invalid = vi.fn();
+    const delivered = vi.fn();
+    const failure = { status: "suppressed", reason: "destructive" };
+    expect(
+      await generateNextEdits(
+        fixture("before\ntodo();\nafter"),
+        service,
+        delivered,
+        undefined,
+        invalid,
+      ),
+    ).toEqual(failure);
+    expect(invalid).toHaveBeenCalledExactlyOnceWith(failure);
     expect(delivered).not.toHaveBeenCalled();
   });
 

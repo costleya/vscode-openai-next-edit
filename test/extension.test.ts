@@ -847,6 +847,83 @@ describe("extension editor boundary", () => {
     },
   );
 
+  it.each(["fresh", "moved"] as const)(
+    "starts independent FIM before a destructive stream finishes and handles %s context",
+    async (state) => {
+      const h = setup();
+      const before = "const count = 1;\nfunction f() {\n  todo();\n}";
+      const after = before.replace("1", "2");
+      h.document.text = before;
+      const cursor = { line: 0, character: "const count = 2".length };
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      let emit!: (delta: string) => void;
+      let streamSignal!: AbortSignal;
+      let finishFim!: (result: providerModule.ProviderOutcome) => void;
+      let streamStarted!: () => void, fimStarted!: () => void;
+      const streamReady = new Promise<void>((resolve) => {
+        streamStarted = resolve;
+      });
+      const fimReady = new Promise<void>((resolve) => {
+        fimStarted = resolve;
+      });
+      const request = vi
+        .fn<providerModule.ModelProvider["request"]>()
+        .mockImplementationOnce((_prompt, signal, _observer, onDelta) => {
+          if (!onDelta || !signal) throw new Error("Expected streamed request");
+          emit = onDelta;
+          streamSignal = signal;
+          streamStarted();
+          return new Promise(() => {});
+        })
+        .mockImplementationOnce(() => {
+          fimStarted();
+          return new Promise((resolve) => {
+            finishFim = resolve;
+          });
+        });
+      vi.spyOn(providerModule, "createModelProvider").mockReturnValue({
+        request,
+        dispose: vi.fn(),
+      });
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        h.document.text = after;
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: before.indexOf("1"), rangeLength: 1, text: "2" }],
+        });
+        const work = session.trigger("automatic");
+        await bounded(streamReady);
+        emit(
+          `{"edits":[${JSON.stringify({ kind: "edit", anchor: after, occurrence: 0, replacement: "const count = 2;\nfunction f() {\n  \n}" })}`,
+        );
+        await bounded(fimReady);
+        expect(streamSignal.aborted).toBe(true);
+        expect(request).toHaveBeenCalledTimes(2);
+        if (state === "moved") {
+          const moved = { line: 0, character: 0 };
+          h.editor.selection = { active: moved, start: moved, end: moved };
+          h.selection.fire({ textEditor: h.editor });
+        }
+        finishFim({ status: "completed", text: " + 1" });
+        await bounded(work);
+        const items = h.inlineProvider.provideInlineCompletionItems(
+          h.document,
+          h.editor.selection.active,
+          {},
+          { isCancellationRequested: false },
+        );
+        expect(items.map((item: { insertText: string }) => item.insertText)).toEqual(
+          state === "fresh" ? [" + 1"] : [],
+        );
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
   it.each(["before", "during", "selection"] as const)(
     "discards a follower after %s invalidation during recognition",
     async (when) => {
@@ -11978,5 +12055,37 @@ describe("extension editor boundary", () => {
         vi.unstubAllGlobals();
       }
     });
+  });
+  it.each([
+    ["provider error", { status: "provider_failure", providerStatus: "transport_error" }, true],
+    ["cancelled provider", { status: "provider_failure", providerStatus: "cancelled" }, false],
+    ["invalid output", { status: "invalid" }, false],
+    ["suppressed output", { status: "suppressed" }, false],
+    ["empty output", { status: "no_edit" }, false],
+  ] as const)("handles %s from destructive edit fallback", async (_name, outcome, failed) => {
+    const h = setup();
+    h.document.text = "alpha beta";
+    const cursor = { line: 0, character: 5 };
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const destructive = { status: "suppressed", reason: "destructive" } as const;
+    const generate = vi.spyOn(edits, "generateNextEdits").mockResolvedValue(destructive);
+    const fallback = vi.spyOn(completion, "requestCompletionResult").mockResolvedValue(outcome);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await bounded(session.trigger("manual"));
+      expect(generate).toHaveBeenCalledOnce();
+      expect(fallback).toHaveBeenCalledOnce();
+      expect(h.inlineProvider.provideInlineCompletionItems(h.document, cursor, {}, {})).toEqual([]);
+      if (failed)
+        expect(h.appendOutputLine).toHaveBeenCalledWith("Request failed: transport_error");
+      else
+        expect(h.appendOutputLine).not.toHaveBeenCalledWith(
+          expect.stringMatching(/^Request failed:/),
+        );
+    } finally {
+      session.dispose();
+      generate.mockRestore();
+      fallback.mockRestore();
+    }
   });
 });

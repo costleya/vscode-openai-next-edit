@@ -69,6 +69,11 @@ client `suppressed` output, `invalid` input or model JSON, and
 and telemetry use the actual outcome. Suppression covers identical and
 whitespace-only replacements, identifiable spacing changes on simple
 JavaScript or TypeScript lines, and direct reversals of applicable history.
+It also rejects deletion-only model edits that remove an identifier character
+or multiple non-whitespace characters, even when an anchor retains surrounding
+text, unless verified history supports the same identifier shortening. These carry the
+`destructive` reason so the host can try an independent suggestion. A rejected
+sequence step stops validation because later anchors depend on that step.
 Ambiguous formatting decisions are left to the model instructions.
 
 ## Live evaluation scenarios for #19

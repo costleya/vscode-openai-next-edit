@@ -953,6 +953,53 @@ export function createSession(
       }),
     };
   }
+  function editRequest(s: ForegroundSnapshot, request: Prepared) {
+    return {
+      snapshot: {
+        uri: s.uri,
+        text: s.text,
+        cursor: s.cursor,
+        selection: s.selection,
+        version: s.version,
+      },
+      context: request.context,
+      history: request.records,
+    };
+  }
+  async function insertionFallback(
+    s: ForegroundSnapshot,
+    outbound: OutboundContext,
+    diagnostic: DiagnosticScope,
+    signal: AbortSignal,
+  ): Promise<{ edit?: ForegroundEdit; reason: DiagnosticReason; failed: boolean }> {
+    const result = await requestCompletionResult(
+      { ...outbound, languageId: s.languageId },
+      providerFor(diagnostic),
+      signal,
+    );
+    if (result.status === "edit")
+      return {
+        edit: { start: result.edit.offset, end: result.edit.offset, text: result.edit.text },
+        reason: "no-edit",
+        failed: false,
+      };
+    if (result.status === "provider_failure") {
+      const failed = result.providerStatus !== "cancelled";
+      if (failed) logs.appendLine(`Request failed: ${result.providerStatus}`);
+      return { reason: providerReason(result.providerStatus), failed };
+    }
+    return {
+      reason:
+        result.status === "invalid"
+          ? "invalid-response"
+          : result.status === "suppressed"
+            ? signal.aborted
+              ? "cancelled"
+              : "suppressed"
+            : "no-edit",
+      failed: false,
+    };
+  }
   function requestKey(s: ForegroundSnapshot, request: Prepared): string {
     const hash = createHash("sha256");
     const add = (value: string) => {
@@ -1323,6 +1370,13 @@ export function createSession(
       try {
         let edit: ForegroundEdit | undefined;
         let reason: DiagnosticReason = "no-edit";
+        const fallbackAtCursor = async () => {
+          const fallback = await insertionFallback(s, intent.context, intent.diagnostic, signal);
+          reason = fallback.reason;
+          failed = fallback.failed;
+          if (fallback.edit) continuationAttempts.add(s);
+          return fallback.edit;
+        };
         if (dependencies.request)
           edit = await dependencies.request(
             Object.freeze({
@@ -1379,19 +1433,21 @@ export function createSession(
           };
           signal.addEventListener("abort", abort, { once: true });
           let before = s.text;
+          const canFallback = () =>
+            sequence === owner &&
+            !owner.steps.length &&
+            !signal.aborted &&
+            freshClosed(contextStamps.get(intent.context)) &&
+            isSameForegroundSnapshot(s, snapshot()) &&
+            s.selection.start === s.selection.end;
+          const startFallback = () => {
+            owner.resolveFirst = undefined;
+            discardSequence(owner);
+            void fallbackAtCursor().then(resolveFirst, () => resolveFirst(undefined));
+          };
           foregroundRequests++;
           void generateNextEdits(
-            {
-              snapshot: {
-                uri: s.uri,
-                text: s.text,
-                cursor: s.cursor,
-                selection: s.selection,
-                version: s.version,
-              },
-              context: intent.context,
-              history: intent.records,
-            },
+            editRequest(s, intent),
             providerFor(intent.diagnostic),
             (next) => {
               if (sequence !== owner) return;
@@ -1414,6 +1470,14 @@ export function createSession(
             owner.controller.signal,
             (failure) => {
               if (sequence === owner) {
+                if (
+                  failure.status === "suppressed" &&
+                  failure.reason === "destructive" &&
+                  canFallback()
+                ) {
+                  startFallback();
+                  return;
+                }
                 reason = failure.status === "suppressed" ? "suppressed" : "invalid-response";
                 if (owner.firstDelivered) intent.diagnostic?.record("validation", { reason });
                 invalidateFor("next-edit-error");
@@ -1423,6 +1487,14 @@ export function createSession(
             .then((result) => {
               if (sequence !== owner) return;
               owner.completed = true;
+              if (
+                result.status === "suppressed" &&
+                result.reason === "destructive" &&
+                canFallback()
+              ) {
+                startFallback();
+                return;
+              }
               if (result.status !== "completed") {
                 if (result.status === "provider_failure") {
                   reason = providerReason(result.providerStatus);

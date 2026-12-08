@@ -167,6 +167,35 @@ describe("generateNextEdit", () => {
   });
 
   it.each([
+    ["function sayHello() {\n  todo();\n}", "function sayHello() {\n  \n}"],
+    ["todo()", ""],
+    ["::", ""],
+    ["->", ""],
+    ["..", ""],
+  ])(
+    "suppresses removal of unfinished work even inside a wider anchor",
+    async (anchor, replacement) => {
+      expect(
+        await generateNextEdit(
+          fixture(anchor),
+          provider({ kind: "edit", anchor, occurrence: 0, replacement }),
+        ),
+      ).toMatchObject({ status: "suppressed" });
+    },
+  );
+
+  it("allows a replacement that adds different work", async () => {
+    const anchor = "function sayHello() {\n  todo();\n}";
+    const replacement = "function sayHello() {\n  greet();\n}";
+    expect(
+      await generateNextEdit(
+        fixture(anchor),
+        provider({ kind: "edit", anchor, occurrence: 0, replacement }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { expectedText: anchor, text: replacement } });
+  });
+
+  it.each([
     ["let x = 1;", "let x  = 1;", "suppressed"],
     ["let x", "letx", "edit"],
     ["const re = /a b/;", "const re = /ab/;", "edit"],
@@ -292,6 +321,91 @@ describe("history and context", () => {
     }
     return { ...fixture(text), history: tracker.getRecords() };
   }
+
+  it("allows propagating a user shortening an identifier while rejecting unrelated deletion", async () => {
+    const req = chain("function getItems() {}\ngetItems();\ntodo();", [
+      { from: "getItems", to: "getItem" },
+    ]);
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: "s", occurrence: 0, replacement: "" }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { expectedText: "s", text: "" } });
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: "todo()", occurrence: 0, replacement: "" }),
+      ),
+    ).toMatchObject({ status: "suppressed", reason: "destructive" });
+  });
+
+  it("does not treat an unrelated identifier deletion as history propagation", async () => {
+    expect(
+      await generateNextEdit(
+        fixture("const value = 1;"),
+        provider({ kind: "edit", anchor: "value", occurrence: 0, replacement: "" }),
+      ),
+    ).toEqual({ status: "suppressed", reason: "destructive" });
+  });
+
+  it.each(["\n", "\r\n"])(
+    "suppresses replacing an identifier with the following line (%j)",
+    async (eol) => {
+      const returnLine = 'return Buffer.from(JSON.stringify(value)).toString("base64url");';
+      const source = `  con${eol}  ${returnLine}${eol}`;
+      expect(
+        await generateNextEdit(
+          fixture(source),
+          provider({ kind: "edit", anchor: "con", occurrence: 0, replacement: returnLine }),
+        ),
+      ).toEqual({ status: "suppressed", reason: "destructive" });
+      expect(
+        await generateNextEdit(
+          fixture(source),
+          provider({
+            kind: "edit",
+            anchor: "con",
+            occurrence: 0,
+            replacement: "console.log(value)",
+          }),
+        ),
+      ).toMatchObject({ status: "edit" });
+    },
+  );
+
+  it("propagates a shortened astral identifier across a preceding astral character", async () => {
+    const req = chain("𐐀𐐁; 𐐀𐐁", [{ from: "𐐁", to: "" }]);
+
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: "𐐁", occurrence: 0, replacement: "" }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { expectedText: "𐐁", text: "" } });
+  });
+
+  it("propagates shortening before another astral identifier character", async () => {
+    const req = chain("𐐁𝐀; 𐐁𝐀", [{ from: "𐐁", to: "" }]);
+
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: "𐐁𝐀", occurrence: 0, replacement: "𝐀" }),
+      ),
+    ).toMatchObject({ status: "edit", edit: { expectedText: "𐐁𝐀", text: "𝐀" } });
+  });
+
+  it("does not classify deletion of the whole identifier as a propagated shortening", async () => {
+    const req = chain("x; x", [{ from: "x", to: "" }]);
+
+    expect(
+      await generateNextEdit(
+        req,
+        provider({ kind: "edit", anchor: "x", occurrence: 0, replacement: "" }),
+      ),
+    ).toEqual({ status: "suppressed", reason: "destructive" });
+  });
 
   it("keeps snapshot context stable while cursor and history change", async () => {
     const withHistory = chain("const old = 1;", [{ from: "old", to: "current" }]);
