@@ -1,33 +1,18 @@
 
 # BEGIN s-obvious-dev-plugins mcp_servers.serena
 [mcp_servers.serena]
-command = "node"
-startup_timeout_sec = 60
-args = ["-e","const p=require('node:path');const h=require('node:os').homedir();import(require('node:url').pathToFileURL(p.join(h,'.local','share','s-obvious-dev-plugins','mcp-runtime','scripts','mcp-launch.mts')).href).catch(e=>{console.error(e.message+'. Run the plugin bootstrap or global update command to install the shared runtime.');process.exitCode=1})","mcp-launch","serena"]
+command = "serena"
+startup_timeout_sec = 15
+args = ["start-mcp-server","--project-from-cwd","--context=codex","--agent-interface=tools","--open-web-dashboard","false"]
 # END s-obvious-dev-plugins mcp_servers.serena
 
 # BEGIN s-obvious-dev-plugins navigation-hooks
 [[hooks.SessionStart]]
+matcher = "startup|resume"
+
 [[hooks.SessionStart.hooks]]
 type = "command"
+command = "serena-hooks activate --client=codex"
+statusMessage = "Activating Serena project"
 timeout = 5
-command = "node -e 'const p=require('\\''node:path'\\'');const h=require('\\''node:os'\\'').homedir();import(require('\\''node:url'\\'').pathToFileURL(p.join(h,'\\''.local'\\'','\\''share'\\'','\\''s-obvious-dev-plugins'\\'','\\''mcp-runtime'\\'','\\''scripts'\\'','\\''navigation-hook.mts'\\'')).href).catch(e=>{console.error(e.message+'\\''. Run the plugin bootstrap or global update command to install the shared runtime.'\\'');process.exitCode=1})'"
-
-[[hooks.SubagentStart]]
-[[hooks.SubagentStart.hooks]]
-type = "command"
-timeout = 5
-command = "node -e 'const p=require('\\''node:path'\\'');const h=require('\\''node:os'\\'').homedir();import(require('\\''node:url'\\'').pathToFileURL(p.join(h,'\\''.local'\\'','\\''share'\\'','\\''s-obvious-dev-plugins'\\'','\\''mcp-runtime'\\'','\\''scripts'\\'','\\''navigation-hook.mts'\\'')).href).catch(e=>{console.error(e.message+'\\''. Run the plugin bootstrap or global update command to install the shared runtime.'\\'');process.exitCode=1})'"
-
-[[hooks.SubagentStop]]
-[[hooks.SubagentStop.hooks]]
-type = "command"
-timeout = 5
-command = "node -e 'const p=require('\\''node:path'\\'');const h=require('\\''node:os'\\'').homedir();import(require('\\''node:url'\\'').pathToFileURL(p.join(h,'\\''.local'\\'','\\''share'\\'','\\''s-obvious-dev-plugins'\\'','\\''mcp-runtime'\\'','\\''scripts'\\'','\\''navigation-hook.mts'\\'')).href).catch(e=>{console.error(e.message+'\\''. Run the plugin bootstrap or global update command to install the shared runtime.'\\'');process.exitCode=1})'"
-
-[[hooks.SessionEnd]]
-[[hooks.SessionEnd.hooks]]
-type = "command"
-timeout = 3
-command = "node -e 'const p=require('\\''node:path'\\'');const h=require('\\''node:os'\\'').homedir();import(require('\\''node:url'\\'').pathToFileURL(p.join(h,'\\''.local'\\'','\\''share'\\'','\\''s-obvious-dev-plugins'\\'','\\''mcp-runtime'\\'','\\''scripts'\\'','\\''navigation-hook.mts'\\'')).href).catch(e=>{console.error(e.message+'\\''. Run the plugin bootstrap or global update command to install the shared runtime.'\\'');process.exitCode=1})'"
 # END s-obvious-dev-plugins navigation-hooks
