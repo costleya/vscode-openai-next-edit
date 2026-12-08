@@ -16,6 +16,30 @@ const sourceTokens = [
 ].join("|");
 const escapedLineBreak = /\\(?:r\\n|n)/;
 
+/** Decline classification when the source contains an incomplete or ambiguous token. */
+export function assignmentContinuationInCode(
+  text: string,
+  cursor: number,
+  languageId: string,
+): boolean {
+  if (!/^(?:java|type)script$/.test(languageId)) return false;
+  const prefix = text.slice(0, cursor);
+  if (!/=[\t ]*(?:\r?\n[\t ]*)?$/.test(prefix) || /<!--|-->/.test(prefix)) return false;
+  const token = new RegExp(sourceTokens, "y");
+  token.lastIndex = prefix.match(/^#![^\r\n\u2028\u2029]*/)?.[0].length ?? 0;
+  const assignment = prefix.lastIndexOf("=");
+  let assignmentInCode = false;
+  const code: string[] = [];
+  while (token.lastIndex < prefix.length) {
+    const start = token.lastIndex;
+    const match = token.exec(prefix);
+    if (!match || (match[1] && /#/.test(match[1]))) return false;
+    code.push(match[1] ?? " ");
+    if (match[1] && start <= assignment && token.lastIndex > assignment) assignmentInCode = true;
+  }
+  return assignmentInCode && !jsxOpening.test(code.join(""));
+}
+
 /** Restore serialized line breaks in JS/TS code, leaving literal and comment text alone. */
 export function restoreSourceLineBreaks(
   text: string,

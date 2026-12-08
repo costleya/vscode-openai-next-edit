@@ -6,7 +6,11 @@ import {
 } from "../context/index";
 import type { ModelProvider, ProviderOutcome } from "../provider/index";
 import { partitionPrompt } from "../provider-cache";
-import { memberReceiverInCode, restoreSourceLineBreaks } from "./member-prefix";
+import {
+  assignmentContinuationInCode,
+  memberReceiverInCode,
+  restoreSourceLineBreaks,
+} from "./member-prefix";
 
 const maxCompletionCodeUnits = 32_000;
 const cachePrefixBlockCodeUnits = 4_096;
@@ -129,11 +133,55 @@ function buildCompletionPrompt(context: CompletionContext, localCursor: number) 
   };
 }
 
+function endsWithNestedCloser(text: string, prefix: string, suffix: string): boolean {
+  const firstSuffixSourceLine = suffix.split(/\r?\n/).find((line) => line.trim());
+  const firstSuffixLine = firstSuffixSourceLine?.trim();
+  const combined = (prefix + text.trimEnd()).replace(
+    /\/\*[\s\S]*?\*\/|`(?:\\[\s\S]|[^`\\])*`/g,
+    (span) => span.replace(/[^\r\n]/g, " "),
+  );
+  // An unfinished multiline span cannot establish structural nesting safely.
+  if (/`|\/\*/.test(combined)) return false;
+  const lines = combined.split(/\r?\n/);
+  const lastTextLine = lines.pop()!;
+  const innerIndent = lastTextLine.length - lastTextLine.trimStart().length;
+  if (
+    !firstSuffixLine ||
+    !/^[\])}]+[;,]?$/.test(firstSuffixLine) ||
+    lastTextLine.trim() !== firstSuffixLine ||
+    innerIndent <= /^\s*/.exec(firstSuffixSourceLine!)![0].length
+  )
+    return false;
+  const openings: { char: string; indent: number }[] = [];
+  for (const line of lines) {
+    const indent = line.length - line.trimStart().length;
+    const code = line.replace(/\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "");
+    for (const char of code) {
+      if ("([{".includes(char)) openings.push({ char, indent });
+      else if (")]}".includes(char)) {
+        const expected = char === ")" ? "(" : char === "]" ? "[" : "{";
+        if (openings.at(-1)?.char === expected) openings.pop();
+      }
+    }
+  }
+  const closing = firstSuffixLine.replace(/[;,]$/, "");
+  const matchCloser = () => {
+    for (const char of closing) {
+      const expected = char === ")" ? "(" : char === "]" ? "[" : "{";
+      if (openings.pop()?.char !== expected) return false;
+    }
+    return true;
+  };
+  const inner = openings.at(-1);
+  return !!inner && inner.indent <= innerIndent && matchCloser() && matchCloser();
+}
+
 function isValidInsertion(
   text: string,
   prefix: string,
   suffix: string,
   eol: "\n" | "\r\n",
+  nestedPunctuation: boolean,
 ): boolean {
   if (text.trimStart().startsWith("<|no_completion")) return false;
   const lastPrefixLine = prefix
@@ -143,13 +191,11 @@ function isValidInsertion(
     ?.trim();
   const trimmedText = text.trimStart();
   const echoesPrefixLine = !!lastPrefixLine && echoes(trimmedText, lastPrefixLine);
-  const suffixLines = suffix
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const firstSuffixLine = suffixLines[0];
+  const suffixLines = suffix.split(/\r?\n/).filter((line) => line.trim());
+  const firstSuffixSourceLine = suffixLines[0];
+  const firstSuffixLine = firstSuffixSourceLine?.trim();
   const nextSuffixLine =
-    firstSuffixLine && !/[\p{L}\p{N}_]/u.test(firstSuffixLine) ? suffixLines[1] : undefined;
+    firstSuffixLine && !/[\p{L}\p{N}_]/u.test(firstSuffixLine) ? suffixLines[1]?.trim() : undefined;
   if (
     !text.trim() ||
     text.length > maxCompletionCodeUnits ||
@@ -160,12 +206,13 @@ function isValidInsertion(
     /(^|\n)\s*```/.test(text) ||
     (prefix.length >= 8 && echoes(text, prefix)) ||
     splicesCopiedLinesIntoWord(text, prefix) ||
-    (suffix.length > 0 && text.endsWith(suffix)) ||
+    (suffix.length > 0 && text.endsWith(suffix) && !nestedPunctuation) ||
     (!!lastPrefixLine && lastPrefixLine.length >= 8 && echoesPrefixLine) ||
     (!!lastPrefixLine &&
       /^[\p{L}_$][\p{L}\p{N}_$]*\s*=$/u.test(lastPrefixLine) &&
       echoesPrefixLine) ||
     (!!firstSuffixLine &&
+      !nestedPunctuation &&
       (firstSuffixLine.length >= 3 || firstSuffixLine === ");" || firstSuffixLine === ";") &&
       text.trimEnd().endsWith(firstSuffixLine)) ||
     (!!nextSuffixLine && nextSuffixLine.length >= 8 && text.trimEnd().endsWith(nextSuffixLine)) ||
@@ -173,6 +220,77 @@ function isValidInsertion(
   )
     return false;
   return eol === "\r\n" ? !/(?<!\r)\n|\r(?!\n)/.test(text) : !/\r/.test(text);
+}
+
+function recoverTerminalFraming(
+  text: string,
+  prefix: string,
+  suffix: string,
+  languageId: string,
+): string | undefined {
+  const framing = /<\/?\|(?:fim_(?:prefix|middle|suffix)|endoftext|start|end)\|>/g;
+  const javascript = /^(?:java|type)script(?:react)?$/.test(languageId);
+  let quote = "";
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+  let scanned = 0;
+  const source = prefix + text;
+  for (const match of text.matchAll(framing)) {
+    const marker = match.index!;
+    const end = prefix.length + marker;
+    if (scanned > end) continue;
+    for (; scanned < end; scanned++) {
+      const char = source[scanned]!;
+      if (char === "\n") {
+        lineComment = false;
+        if (!escaped && (quote === "'" || quote === '"')) quote = "";
+      }
+      if (blockComment) {
+        if (source.startsWith("*/", scanned)) {
+          blockComment = false;
+          scanned++;
+        }
+        continue;
+      }
+      if (lineComment) continue;
+      if (escaped && char === "\r" && source[scanned + 1] === "\n") continue;
+      if (escaped) escaped = false;
+      else if (quote && char === "\\") escaped = true;
+      else if (quote && source.startsWith(quote, scanned)) {
+        scanned += quote.length - 1;
+        quote = "";
+      } else if (!quote && source.startsWith("/*", scanned)) {
+        blockComment = true;
+        scanned++;
+      } else if (!quote && ((char === "#" && !javascript) || source.startsWith("//", scanned)))
+        lineComment = true;
+      else if (!quote && char === "/" && javascript) {
+        let previous = scanned - 1;
+        while (previous >= 0 && /\s/.test(source[previous]!)) previous--;
+        if (
+          /[=(:,![?{};]/.test(source[previous] ?? "") ||
+          /\breturn\s*$/.test(source.slice(Math.max(0, previous - 5), scanned))
+        ) {
+          const literal = /^\/(?:\\[^\r\n]|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+\/[a-z]*/i.exec(
+            source.slice(scanned),
+          );
+          if (literal) scanned += literal[0].length - 1;
+        }
+      } else if (!quote && (char === '"' || char === "'" || char === "`")) {
+        quote = source.startsWith(char.repeat(3), scanned) ? char.repeat(3) : char;
+        scanned += quote.length - 1;
+      }
+    }
+    if (scanned > end || quote || lineComment || blockComment) continue;
+    // A framing token followed by source is ambiguous and cannot be safely inserted.
+    if (text.slice(match.index! + match[0].length).trim()) return undefined;
+    const before = text.slice(0, marker).replace(/[\t ]+$/, "");
+    return suffix.startsWith("\n") || suffix.startsWith("\r\n")
+      ? before.replace(/\r?\n$/, "")
+      : before;
+  }
+  return text;
 }
 
 function trimRepeatedConsoleCall(
@@ -209,6 +327,50 @@ function recoverEchoedCall(text: string, prefix: string, languageId: string): st
   const call = echoedMemberCall.exec(suggestion);
   if (!call?.[0].startsWith(anchor)) return undefined;
   return suggestion.slice(anchor.length);
+}
+
+function recoverEchoedObjectField(
+  text: string,
+  prefix: string,
+  suffix: string,
+  languageId: string,
+  fullPrefix: boolean,
+): string | undefined {
+  if (languageId === "plaintext" || !fullPrefix) return text;
+  const typed = /(\{[\t ]*[$_\p{ID_Start}][$_\p{ID_Continue}]*[\t ]*:[\t ]*)$/u.exec(prefix)?.[1];
+  if (!typed || !text.startsWith(typed.trimEnd())) return text;
+  const codePrefix = prefix.replace(
+    /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\])*`/g,
+    (span) => span.replace(/[^\r\n]/g, " "),
+  );
+  if (/["'`]|\/\*|\/\//.test(codePrefix)) return text;
+  if (!codePrefix.endsWith(typed)) return text;
+  const line = codePrefix.slice(codePrefix.lastIndexOf("\n") + 1, -typed.length);
+  if (/^\s*\)/.test(suffix) && !text.includes("}")) return undefined;
+  if (!text.startsWith(typed)) return text;
+  const remainder = text.slice(typed.length);
+  const closers = /^\s*[}\])]+/.exec(suffix)?.[0];
+  if (!remainder || !closers || /`|\/\*|\/\//.test(text)) return text;
+  const balanced = (candidate: string): boolean | undefined => {
+    const code = (line + typed + candidate + closers).replace(
+      /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,
+      "",
+    );
+    if (/["']/.test(code)) return undefined;
+    const openings: string[] = [];
+    for (const char of code) {
+      if ("([{".includes(char)) openings.push(char);
+      else if (")]}".includes(char)) {
+        const expected = char === ")" ? "(" : char === "]" ? "[" : "{";
+        if (openings.pop() !== expected) return false;
+      }
+    }
+    return openings.length === 0;
+  };
+  const original = balanced(text);
+  const repaired = balanced(remainder);
+  if (original === undefined || repaired === undefined || original) return text;
+  return repaired ? remainder : undefined;
 }
 
 export async function requestCompletionResult(
@@ -256,7 +418,27 @@ export async function requestCompletionResult(
       text = restoreSourceLineBreaks(active.text, localCursor, text, context.languageId, eol);
   }
   text = recoverEchoedCall(text, prefix, context.languageId) ?? text;
-  if (!isValidInsertion(text, prefix, suffix, eol)) return { status: "invalid" };
+  const objectField = recoverEchoedObjectField(
+    text,
+    active.text.slice(0, localCursor),
+    suffix,
+    context.languageId,
+    active.start === 0,
+  );
+  if (objectField === undefined) return { status: "invalid" };
+  text = objectField;
+  const recovered = recoverTerminalFraming(text, prefix, suffix, context.languageId);
+  if (recovered === undefined) return { status: "invalid" };
+  text = recovered;
+  if (
+    text === "No completion." &&
+    active.start === 0 &&
+    assignmentContinuationInCode(active.text, localCursor, context.languageId)
+  )
+    return { status: "invalid" };
+  const nestedPunctuation = endsWithNestedCloser(text, prefix, suffix);
+  if (!/[\r\n]$/.test(text) && suffix && !/^\r?\n/.test(suffix) && nestedPunctuation) text += eol;
+  if (!isValidInsertion(text, prefix, suffix, eol, nestedPunctuation)) return { status: "invalid" };
   return { status: "edit", edit: { offset: cursor, text } };
 }
 

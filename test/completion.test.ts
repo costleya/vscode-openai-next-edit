@@ -164,6 +164,69 @@ describe("requestCompletionResult", () => {
     ).toEqual({ status: "invalid" });
   });
 
+  it("rejects the literal no-completion response in a code expression", async () => {
+    expect(
+      await requestCompletionResult(
+        context("const vitestArguments =\n    ", "\n  const command = cliArguments.shift();"),
+        provider({ status: "completed", text: "No completion." }),
+      ),
+    ).toEqual({ status: "invalid" });
+  });
+
+  it("rejects the literal no-completion response after an inline assignment", async () => {
+    expect(
+      await requestCompletionResult(
+        context("const value = ", ";"),
+        provider({ status: "completed", text: "No completion." }),
+      ),
+    ).toEqual({ status: "invalid" });
+  });
+
+  it.each([
+    ["typescript", 'const message = "', '";'],
+    ["typescript", "// ", "\n"],
+    ["typescript", "/* explanation: ", " */"],
+    ["typescript", "// comment =\n    ", "\n"],
+    ["typescript", "/* comment\n  value =\n    ", "\n*/"],
+    ["typescript", "const value = `example\n  value =\n    ", "`"],
+    ["markdown", "The response was: ", "\n"],
+    ["plaintext", "The response was: ", "\n"],
+    ["typescriptreact", "const view = <p>", "</p>;"],
+    ["html", "<p>", "</p>"],
+    ["yaml", "message: ", "\n"],
+    ["sql", "-- ", "\n"],
+  ])("preserves literal no-completion text in %s source", async (languageId, prefix, suffix) => {
+    const ctx = context(prefix, suffix, languageId);
+    expect(
+      await requestCompletionResult(ctx, provider({ status: "completed", text: "No completion." })),
+    ).toEqual({ status: "edit", edit: { offset: ctx.cursor, text: "No completion." } });
+  });
+
+  it("rejects the no-completion phrase followed by a terminal FIM frame", async () => {
+    expect(
+      await requestCompletionResult(
+        context("const value = ", ";"),
+        provider({ status: "completed", text: "No completion.<|fim_suffix|>" }),
+      ),
+    ).toEqual({ status: "invalid" });
+  });
+
+  it("preserves longer text that begins with the no-completion phrase", async () => {
+    const ctx = context("const value = ", ";");
+    const text = "No completion. More";
+    expect(await requestCompletionResult(ctx, provider({ status: "completed", text }))).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text },
+    });
+  });
+
+  it("preserves literal no-completion text when the prefix is cropped", async () => {
+    const ctx = context("const value = ", ";", "typescript", 100);
+    expect(
+      await requestCompletionResult(ctx, provider({ status: "completed", text: "No completion." })),
+    ).toEqual({ status: "edit", edit: { offset: ctx.cursor, text: "No completion." } });
+  });
+
   it.each([
     "cancelled",
     "refused",
@@ -259,6 +322,142 @@ describe("requestCompletionResult", () => {
       });
     },
   );
+
+  it.each([
+    [
+      "typescript",
+      "await mkdir(directory, { recursive: ",
+      ");\n",
+      "{ recursive: true, mode: 0o700 }",
+      "true, mode: 0o700 }",
+    ],
+    [
+      "typescript",
+      "configure({ enabled: ",
+      ");",
+      "{ enabled: factory(), retries: 2 }",
+      "factory(), retries: 2 }",
+    ],
+    [
+      "rust",
+      "configure(Options { enabled: ",
+      ");",
+      "{ enabled: true, retries: 2 }",
+      "true, retries: 2 }",
+    ],
+  ])(
+    "recovers an exact object-field replay in %s",
+    async (languageId, prefix, suffix, raw, text) => {
+      const ctx = context(prefix, suffix, languageId);
+      expect(
+        await requestCompletionResult(ctx, provider({ status: "completed", text: raw })),
+      ).toEqual({
+        status: "edit",
+        edit: { offset: ctx.cursor, text },
+      });
+    },
+  );
+
+  it("preserves a legitimate nested object when the suffix closes its parent", async () => {
+    const ctx = context("configure({ settings: ", " });");
+    const text = "{ settings: true, mode: 1 }";
+    expect(await requestCompletionResult(ctx, provider({ status: "completed", text }))).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text },
+    });
+  });
+
+  it.each([
+    ['log("{ recursive: ', '");'],
+    ["// example { recursive: ", "\n"],
+    ["/* example\ntext { recursive: ", "\n*/"],
+    ["const example = `example\ntext { recursive: ", "`"],
+  ])("preserves source text in an ambiguous string or comment: %j", async (prefix, suffix) => {
+    const ctx = context(prefix, suffix);
+    const text = "{ recursive: true, mode: 0o700 }";
+    expect(await requestCompletionResult(ctx, provider({ status: "completed", text }))).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text },
+    });
+  });
+
+  it("preserves repeated fields in plaintext", async () => {
+    const ctx = context("example { recursive: ", ")", "plaintext");
+    const text = "{ recursive: true, mode: 0o700 }";
+    expect(await requestCompletionResult(ctx, provider({ status: "completed", text }))).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text },
+    });
+  });
+
+  it.each([
+    ['log("{ recursive: ', '");'],
+    ["// example { recursive: ", "\n"],
+    ["/* example\ntext { recursive: ", "\n*/"],
+  ])("preserves incomplete source in a string or comment: %j", async (prefix, suffix) => {
+    const ctx = context(prefix, suffix);
+    const text = "{ recursive: true";
+    expect(await requestCompletionResult(ctx, provider({ status: "completed", text }))).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text },
+    });
+  });
+
+  it("ignores braces in a string when recovering an object replay", async () => {
+    const ctx = context("configure({ label: ", ");");
+    const raw = '{ label: "}", enabled: true }';
+    expect(
+      await requestCompletionResult(ctx, provider({ status: "completed", text: raw })),
+    ).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text: '"}", enabled: true }' },
+    });
+  });
+
+  it.each([
+    ["configure({ enabled: ", ");", "{ enabled:true }"],
+    ["configure({ enabled: ", ";", "{ enabled: true }"],
+    ["configure({ enabled: ", ");", "{ enabled: true /* explanation */ }"],
+    ["configure({ enabled: ", ");", '{ enabled: "unfinished }'],
+  ])("preserves an ambiguous object completion: %j", async (prefix, suffix, text) => {
+    const ctx = context(prefix, suffix);
+    expect(await requestCompletionResult(ctx, provider({ status: "completed", text }))).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text },
+    });
+  });
+
+  it("recovers an object field before a bracketed call suffix", async () => {
+    const ctx = context("handlers[configure({ enabled: ", ")];");
+    const text = "{ enabled: true }";
+    expect(await requestCompletionResult(ctx, provider({ status: "completed", text }))).toEqual({
+      status: "edit",
+      edit: { offset: ctx.cursor, text: "true }" },
+    });
+  });
+
+  it("rejects a replay that duplicates the suffix before an existing comment", async () => {
+    expect(
+      await requestCompletionResult(
+        context("configure({ enabled: ", "); // preserve\n"),
+        provider({ status: "completed", text: "{ enabled: true });" }),
+      ),
+    ).toEqual({ status: "invalid" });
+  });
+
+  it.each([
+    "{ recursive: true, mode: 0o700 });",
+    "{ recursive:",
+    "{ recursive: true",
+    "{ recursive: factory( }",
+  ])("rejects duplicated suffix or ambiguous object replay: %j", async (text) => {
+    expect(
+      await requestCompletionResult(
+        context("await mkdir(directory, { recursive: ", ");"),
+        provider({ status: "completed", text }),
+      ),
+    ).toEqual({ status: "invalid" });
+  });
 });
 
 describe("requestCompletion", () => {
@@ -436,6 +635,301 @@ describe("requestCompletion", () => {
         provider({ status: "completed", text: "tail();\n" }),
       ),
     ).toBeUndefined();
+  });
+
+  it.each(["\n", "\r\n"])(
+    "accepts nested test closures without mistaking them for the outer suffix (%j)",
+    async (eol) => {
+      for (const [typed, setup, assertion] of [
+        [
+          '  it("rejects non-positive limits", () => {',
+          "    expect(() => new ByteRingBuffer(0)).toThrow(TypeError);",
+          "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);",
+        ],
+        [
+          '  it("retains the tail of an oversized append", () => {',
+          '    const buffer = new ByteRingBuffer(3);\n    buffer.append("abcdef");',
+          '    expect(buffer.toBuffer().toString()).toBe("def");',
+        ],
+      ]) {
+        const ctx = context(
+          ["describe('buffer', () => {", typed, setup.replaceAll("\n", eol), ""].join(eol),
+          `});${eol}`,
+        );
+        const text = [assertion, "  });", ""].join(eol);
+        expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+          offset: ctx.cursor,
+          text,
+        });
+        expect(
+          await requestCompletion(
+            ctx,
+            provider({ status: "completed", text: [assertion, "  });"].join(eol) }),
+          ),
+        ).toEqual({ offset: ctx.cursor, text });
+        expect(
+          await requestCompletion(ctx, provider({ status: "completed", text: `${text}});${eol}` })),
+        ).toBeUndefined();
+      }
+    },
+  );
+
+  it.each([
+    ["describe('buffer', () => {\n", "});\n", "  });\n"],
+    ["call(\n", ");\n", "  argument\n  );\n"],
+    ["describe('buffer', () => {\n  if (ready) { run(); }\n", "});\n", "  });\n"],
+    ["describe('buffer', () => {\n  // Prepare the call(\n", "});\n", "  });\n"],
+    ["describe('buffer', () => {\n  /* fake (\n     { */\n", "});\n", "  });\n"],
+    ["describe('buffer', () => {\n  const s = `fake (\n    {`;\n", "});\n", "  });\n"],
+  ])("rejects an indented echo of the only existing closer", async (prefix, suffix, text) => {
+    expect(
+      await requestCompletion(context(prefix, suffix), provider({ status: "completed", text })),
+    ).toBeUndefined();
+  });
+
+  it("separates a nested closer from an indented outer suffix", async () => {
+    const ctx = context("describe('outer', () => {\n  it('inner', () => {\n", "  });\n");
+    const text = "    expect(value).toBe(true);\n    });";
+    expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+      offset: ctx.cursor,
+      text: `${text}\n`,
+    });
+  });
+
+  it("accepts a nested call closer before the outer call closer", async () => {
+    const ctx = context("outer(\n  inner(\n", ");\n");
+    const text = "    value\n  );\n";
+    expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+      offset: ctx.cursor,
+      text,
+    });
+  });
+
+  it("accepts a nested closer after unrelated closed comments and template literals", async () => {
+    const ctx = context(
+      "/* License */\nconst label = `ready`;\ndescribe('outer', () => {\n  it('inner', () => {\n",
+      "});\n",
+    );
+    const text = "    expect(label).toBe('ready');\n  });\n";
+    expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+      offset: ctx.cursor,
+      text,
+    });
+  });
+
+  it("recognizes nested parenthesized calls after a completed call", async () => {
+    const ctx = context("done();\nouter(\n  inner(\n", ");\n");
+    const text = "    value\n  );\n";
+    expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+      offset: ctx.cursor,
+      text,
+    });
+  });
+
+  it("recognizes nested brackets after an unrelated unmatched closer", async () => {
+    const ctx = context("]\nouter[[\n  inner[[\n", "]];\n");
+    const text = "    value\n  ]];\n";
+    expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+      offset: ctx.cursor,
+      text,
+    });
+  });
+
+  it("recognizes inner closer indentation already present at the cursor", async () => {
+    const ctx = context("describe('outer', () => {\n  it('inner', () => {\n  ", "});\n");
+    expect(await requestCompletion(ctx, provider({ status: "completed", text: "});\n" }))).toEqual({
+      offset: ctx.cursor,
+      text: "});\n",
+    });
+  });
+
+  it.each(["\n", "\r\n"])(
+    "removes a standalone terminal FIM suffix marker from useful code (%j)",
+    async (eol) => {
+      const ctx = context(`function load() {${eol}    `, `${eol}}`);
+      expect(
+        await requestCompletion(
+          ctx,
+          provider({ status: "completed", text: `return vitestNode;${eol}<|fim_suffix|>` }),
+        ),
+      ).toEqual({ offset: ctx.cursor, text: "return vitestNode;" });
+    },
+  );
+
+  it("removes an inline terminal FIM suffix marker after useful code", async () => {
+    const ctx = context("if (!record.identity) {\n    ", "\n  }");
+    const text = 'throw new Error("Cannot safely verify daemon identity for forced cleanup.");';
+    expect(
+      await requestCompletion(
+        ctx,
+        provider({ status: "completed", text: `${text}<|fim_suffix|>` }),
+      ),
+    ).toEqual({ offset: ctx.cursor, text });
+  });
+
+  it.each(["<|fim_suffix|>", " \n<|fim_suffix|>", "<|fim_suffix|>\n<|fim_suffix|>"])(
+    "rejects FIM control output without useful code",
+    async (text) => {
+      expect(
+        await requestCompletionResult(
+          context("const value = ", ";"),
+          provider({ status: "completed", text }),
+        ),
+      ).toEqual({ status: "invalid" });
+    },
+  );
+
+  it("preserves a FIM marker inside a source string", async () => {
+    const ctx = context("const marker = ", ";");
+    const text = '"<|fim_suffix|>"';
+    expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+      offset: ctx.cursor,
+      text,
+    });
+  });
+
+  it("cleans a terminal marker while preserving one inside the source", async () => {
+    const ctx = context("const marker = ", ";");
+    const text = '"<|fim_suffix|>"';
+    expect(
+      await requestCompletion(
+        ctx,
+        provider({ status: "completed", text: `${text}<|fim_suffix|>` }),
+      ),
+    ).toEqual({ offset: ctx.cursor, text });
+  });
+
+  it("recognizes a terminal marker after a regex containing a quote", async () => {
+    const ctx = context('const r = /"/; const value = ', "\n");
+    expect(
+      await requestCompletion(ctx, provider({ status: "completed", text: "42;<|fim_suffix|>" })),
+    ).toEqual({ offset: ctx.cursor, text: "42;" });
+  });
+
+  it("recognizes a terminal marker after a returned regex containing a quote", async () => {
+    const ctx = context("function pattern() { return ", "\n}");
+    expect(
+      await requestCompletion(ctx, provider({ status: "completed", text: '/"/;<|fim_suffix|>' })),
+    ).toEqual({ offset: ctx.cursor, text: '/"/;' });
+  });
+
+  it("recognizes a terminal marker after an unfinished string on an earlier line", async () => {
+    const ctx = context('const unfinished = "oops\nconst value = ', ";");
+    expect(
+      await requestCompletion(ctx, provider({ status: "completed", text: "42<|fim_suffix|>" })),
+    ).toEqual({ offset: ctx.cursor, text: "42" });
+  });
+
+  it.each(["/", "value / divisor", "value = /unfinished"])(
+    "removes terminal framing after source containing slash: %j",
+    async (text) => {
+      const ctx = context("", "\n");
+      expect(
+        await requestCompletion(
+          ctx,
+          provider({ status: "completed", text: `${text}<|fim_suffix|>` }),
+        ),
+      ).toEqual({ offset: ctx.cursor, text });
+    },
+  );
+
+  it.each(["/<|fim_suffix|>/", "/<|fim_suffix|>/<|fim_suffix|>"])(
+    "preserves a marker inside a regex literal",
+    async (raw) => {
+      const ctx = context("const pattern = ", ";");
+      expect(await requestCompletion(ctx, provider({ status: "completed", text: raw }))).toEqual({
+        offset: ctx.cursor,
+        text: "/<|fim_suffix|>/",
+      });
+    },
+  );
+
+  it("preserves multiple markers in a regex before a terminal marker", async () => {
+    const ctx = context("const pattern = ", ";");
+    const text = "/<|fim_suffix|><|fim_suffix|>/";
+    expect(
+      await requestCompletion(
+        ctx,
+        provider({ status: "completed", text: `${text}<|fim_suffix|>` }),
+      ),
+    ).toEqual({ offset: ctx.cursor, text });
+  });
+
+  it.each(["typescript", "javascript", "typescriptreact", "javascriptreact"])(
+    "recognizes a terminal marker after a private field in %s",
+    async (languageId) => {
+      const ctx = context("class Example { read() { return this.", "; } }", languageId);
+      expect(
+        await requestCompletion(
+          ctx,
+          provider({ status: "completed", text: "#value<|fim_suffix|>" }),
+        ),
+      ).toEqual({ offset: ctx.cursor, text: "#value" });
+    },
+  );
+
+  it.each([
+    "/* <|fim_suffix|> */ value",
+    "/* quoted ' text <|fim_suffix|> */ value",
+    "// <|fim_suffix|>\nvalue",
+  ])(
+    "preserves markers in source comments and removes the trailing control token",
+    async (text) => {
+      const ctx = context("const result = ", ";");
+      expect(
+        await requestCompletion(
+          ctx,
+          provider({ status: "completed", text: `${text}<|fim_suffix|>` }),
+        ),
+      ).toEqual({ offset: ctx.cursor, text });
+    },
+  );
+
+  it.each(["\n", "\r\n"])(
+    "preserves a standalone marker line inside a multiline source string (%j)",
+    async (eol) => {
+      const ctx = { ...context("const marker = ", ";"), eol: eol as "\n" | "\r\n" };
+      const text = ["`before", "<|fim_suffix|>", "after`"].join(eol);
+      expect(await requestCompletion(ctx, provider({ status: "completed", text }))).toEqual({
+        offset: ctx.cursor,
+        text,
+      });
+    },
+  );
+
+  it.each(["\n", "\r\n"])("preserves a marker in a continued quoted string (%j)", async (eol) => {
+    const ctx = { ...context("const value = ", ";"), eol: eol as "\n" | "\r\n" };
+    const text = `"before\\${eol}<|fim_suffix|>after"`;
+    expect(
+      await requestCompletion(
+        ctx,
+        provider({ status: "completed", text: `${text}<|fim_suffix|>` }),
+      ),
+    ).toEqual({ offset: ctx.cursor, text });
+  });
+
+  it("preserves a marker in a Python triple-quoted string", async () => {
+    const ctx = context("value = ", "\n", "python");
+    const text = '"""before\n<|fim_suffix|>\nafter"""';
+    expect(
+      await requestCompletion(
+        ctx,
+        provider({ status: "completed", text: `${text}<|fim_suffix|>` }),
+      ),
+    ).toEqual({ offset: ctx.cursor, text });
+  });
+
+  it.each([
+    "<|fim_suffix|>\nreturn value;",
+    "return first;\n<|fim_suffix|>\nreturn second;",
+    "return first;<|fim_suffix|>return second;",
+  ])("rejects a FIM control frame followed by more source: %j", async (text) => {
+    expect(
+      await requestCompletionResult(
+        context("function f() {\n  ", "\n}"),
+        provider({ status: "completed", text }),
+      ),
+    ).toEqual({ status: "invalid" });
   });
 
   it.each([
