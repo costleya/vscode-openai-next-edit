@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { ANTICIPATION_CONFIGURATION } from "../../src/anticipation";
 import {
   apiKeyConfiguration,
   createCredentialProvider,
@@ -399,9 +398,7 @@ describe("VS Code credential adapter", () => {
     expect(properties["openaiNextEdit.apiKey"]).toEqual(
       apiKeyConfiguration.properties["openaiNextEdit.apiKey"],
     );
-    expect(properties["openaiNextEdit.anticipation"]).toEqual(
-      ANTICIPATION_CONFIGURATION["openaiNextEdit.anticipation"],
-    );
+    expect(properties).not.toHaveProperty(["openaiNextEdit.anticipation"]);
     expect(properties["openaiNextEdit.apiKey"]).toMatchObject({
       type: "string",
       scope: "machine",

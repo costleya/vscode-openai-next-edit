@@ -20,11 +20,6 @@ export async function run(): Promise<void> {
     true,
     "Installed checks require an opted-in disposable profile",
   );
-  assert.equal(
-    vscode.workspace.getConfiguration("openaiNextEdit").get("anticipation", false),
-    false,
-    "Installed checks require anticipation to be disabled",
-  );
   const previousEnvironmentKey = process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY = "fixture-only-no-network";
   let receipt;

@@ -100,16 +100,7 @@ function guard() {
       ?.globalValue !== true
   )
     throw Error("User-level disposable profile opt-in required");
-  if (
-    !state &&
-    vscode.workspace.getConfiguration("openaiNextEdit").get("anticipation", false) !== false
-  )
-    throw Error("Anticipation must initially be disabled");
   return root;
-}
-function guardSnippetAnticipation() {
-  if (vscode.workspace.getConfiguration("openaiNextEdit").get("anticipation", false) !== false)
-    throw Error("Snippet scenarios require anticipation disabled");
 }
 function event(type: string, data: Record<string, unknown> = {}, current = state) {
   if (current && state === current)
@@ -374,7 +365,6 @@ async function prepare(requested?: unknown) {
   guard();
   const snippetScenario = snippetReadonlyScenarios.find((name) => name === choice);
   if (snippetScenario && c.mode !== "editor") throw Error("Snippet scenarios require editor mode");
-  if (snippetScenario) guardSnippetAnticipation();
   const {
     extension: ext,
     text,
@@ -446,7 +436,6 @@ async function chooseResult() {
 }
 async function stage() {
   const c = await start(state?.mode ?? "editor");
-  if (snippetReadonlyScenarios.some((name) => name === c.scenario)) guardSnippetAnticipation();
   const snapshot = c.session.snapshot();
   if (!snapshot || !c.allowed.has(snapshot.uri))
     throw Error("Stage requires a prepared synthetic document");
@@ -733,7 +722,6 @@ export const activate = (context: vscode.ExtensionContext) => {
   });
   register("snippet", async () => {
     const c = await start(state?.mode ?? "editor");
-    guardSnippetAnticipation();
     const editor = vscode.window.activeTextEditor;
     if (
       !snippetReadonlyScenarios.some((name) => name === c.scenario) ||
@@ -750,7 +738,6 @@ export const activate = (context: vscode.ExtensionContext) => {
   });
   register("visibleThenSnippet", async () => {
     const c = await start(state?.mode ?? "editor");
-    guardSnippetAnticipation();
     if (!snippetReadonlyScenarios.some((name) => name === c.scenario))
       throw Error("Prepare a snippet scenario first");
     const snapshot = c.session.snapshot();
@@ -775,7 +762,6 @@ export const activate = (context: vscode.ExtensionContext) => {
           vscode.window.activeTextEditor?.document.uri.toString() !== snapshot.uri
         )
           return;
-        guardSnippetAnticipation();
         event("nativeInlineTrigger", {}, c);
         await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger");
       })

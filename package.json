@@ -195,11 +195,6 @@
           "scope": "application",
           "description": "Workspace-relative glob patterns excluded from suggestions and context."
         },
-        "openaiNextEdit.anticipation": {
-          "type": "boolean",
-          "default": false,
-          "description": "Anticipate nearby edits using additional API requests."
-        },
         "openaiNextEdit.contextExitDelayMs": {
           "type": "integer",
           "default": 1500,

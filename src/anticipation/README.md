@@ -1,8 +1,8 @@
 # Anticipatory next edits
 
 The coordinator holds one short-lived candidate for a nearby cursor position
-in the current document. The editor adapter can call `speculate()` after a
-settled edit or successful acceptance when the foreground pipeline is idle.
+in the current document. The editor adapter can call `speculate()` after
+successful acceptance when the foreground pipeline is idle.
 The coordinator predicts the next line with a collapsed selection. Treat that
 heuristic as a starting point for evaluation.
 
@@ -12,10 +12,6 @@ Activation wiring is the editor adapter's responsibility. Use the foreground
 coordinator's `publish` method to apply its normal snapshot and edit checks
 before presenting a cache hit.
 
-- Use `ANTICIPATION_CONFIGURATION` as the manifest contribution for
-  `openaiNextEdit.anticipation`. It defaults to false and discloses additional
-  API requests. Add this contribution when wiring the manifest. The adapter
-  must explicitly read the opt-in setting before scheduling work.
 - Use the same context, history, routing and request preparation as foreground
   inference. The opaque comparison key must cover the complete effective
   request, including provider/model, prompt, history, surrounding files and
@@ -34,7 +30,11 @@ before presenting a cache hit.
   revalidate the current request before doing any further work. A cache miss
   continues with normal foreground inference if the request is still current.
   Release the busy flag after the foreground pipeline settles.
-- Call `update()` on settled cursor and selection movement. Call
+- Use `selectionMatch()` before collecting context for a cursor or selection
+  change. Preserve the prediction at the post-acceptance cursor and look up a
+  prediction at its target. If a nonblank target has a pending prediction, its
+  result can still be reused if it completes during context collection. Cancel
+  pending speculation before scheduling a foreground request on a blank line. Call
   `invalidate()` on document changes, unrelated context changes, focus loss,
   dismissal, editor switches and any changes to enablement, snooze, exclusion
   or credentials. Call `dispose()` on deactivation. Always pass the abort
@@ -43,18 +43,14 @@ before presenting a cache hit.
 ## Evaluation
 
 Count hits and misses at foreground lookup, and report hit and miss rates over
-their sum during opt-in runs. Count additional requests at speculative provider
+their sum during replay runs. Count additional requests at speculative provider
 dispatch, even if they are later canceled. Measure remaining foreground wait
 from the original foreground trigger until its result settles and pass the
 elapsed milliseconds to `recordForegroundWait()`. The installed adapter must
 collect those timings.
 
-Use a representative set of edit sequences to compare opt-in runs against
-foreground-only runs. Record whether users actually accepted relevant
-dependent edits as well as request counts and wait times. Track successful
-publication separately from lookup hits, since the acceptance guard or
-lifecycle can reject a hit. Prediction usefulness and editor-visible latency
-need separate evidence from live runs.
+Track publication and acceptance separately from lookup hits. The acceptance
+guard or lifecycle can reject a hit. See the [benchmark protocol](../../docs/benchmarks.md).
 
 ## Controlled evidence audit, 2026-11-05
 
@@ -154,7 +150,7 @@ separate controlled provider-pipeline observation. In fixture session 5,
 zero speculative dispatches. `followup-A01-single-right-hit` adds one
 foreground and one speculative dispatch. `followup-A01-hit-accept-attempt`
 adds none. The three checkpoints total two foreground and one speculative
-dispatch to the in-process transport. The fixture enforces anticipation off
+dispatch to the in-process transport. That fixture version enforced anticipation off
 at startup, while the sanitized receipt omits per-checkpoint setting snapshots.
 
 The on checkpoint records two `cache-miss` outcomes and one `reused` outcome,

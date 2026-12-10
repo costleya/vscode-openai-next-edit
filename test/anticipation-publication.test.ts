@@ -66,7 +66,6 @@ function harness() {
   });
   const anticipation = createAnticipationCoordinator({
     snapshot: () => live,
-    enabled: () => true,
     foregroundBusy: () => false,
     eligible: () => true,
     prepare: async () => ({ key: "key", request: "request" }),

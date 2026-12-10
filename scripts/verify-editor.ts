@@ -23,7 +23,6 @@ fs.mkdirSync(path.join(workspace, ".vscode"));
 fs.writeFileSync(
   path.join(workspace, ".vscode", "settings.json"),
   JSON.stringify({
-    "openaiNextEdit.anticipation": false,
     "editor.inlineSuggest.enabled": true,
     "security.workspace.trust.enabled": false,
     "workbench.startupEditor": "none",

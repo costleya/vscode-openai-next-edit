@@ -1,4 +1,3 @@
-import { ANTICIPATION_CONFIGURATION } from "../anticipation";
 import { apiKeyConfiguration } from "../credentials";
 import type * as vscode from "vscode";
 
@@ -71,7 +70,6 @@ export const CONTROL_CONFIGURATION = {
     scope: "application",
     description: "Workspace-relative glob patterns excluded from suggestions and context.",
   },
-  ...ANTICIPATION_CONFIGURATION,
   "openaiNextEdit.contextExitDelayMs": {
     type: "integer",
     default: 1500,

@@ -33,6 +33,11 @@ accept the visible edit. If another edit is ready, its preview appears against
 the updated document. Press **Escape** to dismiss a preview and discard the
 remaining suggestions. Typing a different change also discards the sequence.
 
+After you accept an edit, OpenAI Next Edit can request a follow-up suggestion
+for a nearby line while the editor is idle. This can send additional OpenAI API
+requests and incur usage charges even if you never use the suggestion. Pause
+or disable suggestions from the status bar menu to stop this work.
+
 Use this build in ordinary writable editors outside active snippets. VS Code's
 extension API does not expose active snippet or per-editor read-only state to
 the automatic request path. The contributed commands and keyboard shortcuts

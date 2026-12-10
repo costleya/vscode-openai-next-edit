@@ -747,7 +747,6 @@ describe("extension editor boundary", () => {
     "resumes anticipation after a single %s next edit completes",
     async (mode) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const cursor = { line: 0, character: 1 };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -1596,9 +1595,22 @@ describe("extension editor boundary", () => {
 
   it("abandons selection lookup when focus changes during history eligibility", async () => {
     const f = recentFixture();
-    f.h.settings.anticipation = true;
-    const request = vi.fn();
-    const session = createExtensionSession(f.h.api, f.h.context, { request });
+    f.h.document.text = "a\nnext";
+    const origin = { line: 0, character: 1 };
+    f.h.editor.selection = { active: origin, start: origin, end: origin };
+    let markDispatched!: () => void;
+    const dispatched = new Promise<void>((resolve) => {
+      markDispatched = resolve;
+    });
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+      .mockImplementationOnce(async () => {
+        markDispatched();
+        return { start: 3, end: 7, text: "later" };
+      });
+    const observeDiagnostic = vi.fn();
+    const session = createExtensionSession(f.h.api, f.h.context, { request, observeDiagnostic });
     let release!: () => void, entered!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -1616,6 +1628,10 @@ describe("extension editor boundary", () => {
       });
       f.docs.splice(f.docs.indexOf(f.openRelated), 1);
       f.h.closed.fire(f.openRelated);
+      await session.trigger("manual");
+      await f.h.commands.get("openaiNextEdit.acceptSuggestion")!();
+      await bounded(dispatched);
+      await new Promise<void>((resolve) => setImmediate(resolve));
       vi.mocked(gitContext.getGitContextState).mockImplementation(async (uri) => {
         if (uri === f.related.toString()) {
           entered();
@@ -1623,15 +1639,23 @@ describe("extension editor boundary", () => {
         }
         return "existing";
       });
-      const cursor = { line: 0, character: 0 };
+      const cursor = { line: 1, character: 0 };
       f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
       const lookup = f.h.selection.fire({ textEditor: f.h.editor });
-      await started;
+      await bounded(started);
       f.h.api.window.state = { focused: false, active: false };
       f.h.windowState.fire({ focused: false });
       release();
       await Promise.all(lookup);
-      expect(request).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(observeDiagnostic).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          scopeKind: "automatic",
+          stage: "anticipation",
+          reason: "reused",
+        }),
+      );
+      expect(f.h.document.text).toBe("a!\nnext");
     } finally {
       release();
       session.dispose();
@@ -1643,7 +1667,6 @@ describe("extension editor boundary", () => {
     "does not dispatch speculation when %s during preparation",
     async (scenario) => {
       const f = recentFixture();
-      f.h.settings.anticipation = true;
       f.h.document.text = "a\nnext";
       const cursor = { line: 0, character: 1 };
       f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -2037,7 +2060,6 @@ describe("extension editor boundary", () => {
 
   it("does not dispatch after an anticipation observer invalidates the request", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     const cursor = { line: 0, character: 3 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
     const request = vi.fn<providerModule.ModelProvider["request"]>();
@@ -2136,33 +2158,45 @@ describe("extension editor boundary", () => {
     }
   });
 
-  it("does not speculate by default after accepting an edit", async () => {
-    const h = setup();
-    h.document.text = "a\nnext";
-    const position = { line: 0, character: 1 };
-    h.editor.selection = { active: position, start: position, end: position };
-    const fetch = vi.fn();
-    vi.stubGlobal("fetch", fetch);
-    const session = createExtensionSession(h.api, h.context, {
-      request: async () => ({ start: 1, end: 1, text: "!" }),
-    });
-    try {
-      await session.trigger("manual");
-      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
-      expect(h.document.text).toBe("a!\nnext");
-      expect(fetch).not.toHaveBeenCalled();
-    } finally {
-      session.dispose();
-      vi.unstubAllGlobals();
-    }
-  });
+  it.each(["unset", false] as const)(
+    "requests a single follow-up after acceptance with the retired setting %s",
+    async (legacySetting) => {
+      const h = setup();
+      if (legacySetting === false) h.settings.anticipation = legacySetting;
+      h.document.text = "a\nnext";
+      const position = { line: 0, character: 1 };
+      h.editor.selection = { active: position, start: position, end: position };
+      let enter!: () => void;
+      const entered = new Promise<void>((done) => {
+        enter = done;
+      });
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
+        .mockImplementationOnce(async () => {
+          enter();
+          return { start: 3, end: 7, text: "later" };
+        });
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        expect(request).toHaveBeenCalledOnce();
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        await bounded(entered);
+        expect(h.document.text).toBe("a!\nnext");
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(request.mock.calls[1]?.[0]).toMatchObject({
+          text: "a!\nnext",
+          cursor: 3,
+          selection: { start: 3, end: 3 },
+        });
+      } finally {
+        session.dispose();
+      }
+    },
+  );
 
-  it("aborts pending speculation when configuration changes and discards the late result", async () => {
-    const h = setup();
-    h.settings.anticipation = true;
-    h.document.text = "a\nnext";
-    const position = { line: 0, character: 1 };
-    h.editor.selection = { active: position, start: position, end: position };
+  function pendingFollowUpRequest() {
     let entered!: (signal: AbortSignal) => void;
     let resolve!: (edit: { start: number; end: number; text: string }) => void;
     const started = new Promise<AbortSignal>((done) => {
@@ -2177,23 +2211,204 @@ describe("extension editor boundary", () => {
           resolve = done;
         });
       });
-    const session = createExtensionSession(h.api, h.context, { request });
-    try {
-      await session.trigger("manual");
-      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
-      const signal = await started;
-      h.configuration.fire({ affectsConfiguration: () => true });
-      expect(signal.aborted).toBe(true);
-      resolve({ start: 3, end: 7, text: "later" });
-      const target = { line: 1, character: 0 };
-      h.editor.selection = { active: target, start: target, end: target };
-      h.selection.fire({ textEditor: h.editor });
-      await h.commands.get("openaiNextEdit.acceptSuggestion")!();
-      expect(h.document.text).toBe("a!\nnext");
-    } finally {
-      session.dispose();
-    }
-  });
+    return {
+      request,
+      started,
+      resolveFollowUp: (text = "stale") => resolve?.({ start: 3, end: 7, text }),
+    };
+  }
+
+  it.each([
+    ["disable", "enable"],
+    ["snooze", "resume"],
+  ] as const)(
+    "cancels a pending follow-up on %s and requests a fresh edit after %s",
+    async (stop, start) => {
+      const h = setup();
+      h.document.text = "a\nnext";
+      const origin = { line: 0, character: 1 };
+      h.editor.selection = { active: origin, start: origin, end: origin };
+      const configuration = h.api.workspace.getConfiguration;
+      h.api.workspace.getConfiguration = (...args) => ({
+        ...configuration(...args),
+        update: async (key, value) => {
+          h.settings[key] = value;
+        },
+      });
+      const state = new Map<string, unknown>();
+      h.context.workspaceState = {
+        ...h.context.workspaceState,
+        get: (key: string) => state.get(key),
+        update: async (key, value) => {
+          state.set(key, value);
+        },
+      } as VSCode.Memento;
+      h.api.window.showQuickPick = vi
+        .fn()
+        .mockImplementation(async (items: { action: string }[]) =>
+          items.find(({ action }) => action === "15"),
+        );
+      const { request, started, resolveFollowUp } = pendingFollowUpRequest();
+      request.mockResolvedValue({ start: 3, end: 7, text: "fresh" });
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        const signal = await bounded(started);
+        expect(signal.aborted).toBe(false);
+        await h.commands.get(`openaiNextEdit.${stop}`)!();
+        expect(signal.aborted).toBe(true);
+        resolveFollowUp();
+
+        const target = { line: 1, character: 0 };
+        h.editor.selection = { active: target, start: target, end: target };
+        await Promise.all(h.selection.fire({ textEditor: h.editor }));
+        await session.trigger("automatic");
+        await h.commands.get("openaiNextEdit.requestSuggestion")!();
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(h.document.text).toBe("a!\nnext");
+
+        await h.commands.get(`openaiNextEdit.${start}`)!();
+        await session.trigger("automatic");
+        expect(request).toHaveBeenCalledTimes(3);
+        expect(request.mock.calls[2]?.[0]).toMatchObject({ text: "a!\nnext", cursor: 3 });
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe("a!\nfresh");
+      } finally {
+        resolveFollowUp();
+        session.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["the pending target", 1],
+    ["an unrelated line", 2],
+  ] as const)(
+    "skips speculative context lookup on selection of %s and makes a foreground request",
+    async (_description, line) => {
+      const h = setup();
+      h.document.text = "a\n  \n  \nlast";
+      const origin = { line: 0, character: 1 };
+      h.editor.selection = { active: origin, start: origin, end: origin };
+      const { request, started, resolveFollowUp } = pendingFollowUpRequest();
+      let markForegroundDispatched!: () => void;
+      const foregroundDispatched = new Promise<void>((resolve) => {
+        markForegroundDispatched = resolve;
+      });
+      request.mockImplementation(async () => {
+        markForegroundDispatched();
+        return undefined;
+      });
+      const session = createExtensionSession(h.api, h.context, { request });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        const signal = await bounded(started);
+        expect(signal.aborted).toBe(false);
+        const collect = vi.spyOn(contextModule, "collectContext");
+        const cursor = { line, character: 0 };
+        h.editor.selection = { active: cursor, start: cursor, end: cursor };
+        await Promise.all(h.selection.fire({ textEditor: h.editor }));
+        expect(signal.aborted).toBe(true);
+        expect(collect).not.toHaveBeenCalled();
+        expect(request).toHaveBeenCalledTimes(2);
+
+        await bounded(foregroundDispatched);
+        expect(request).toHaveBeenCalledTimes(3);
+        expect(request.mock.calls[2]?.[0]).toMatchObject({
+          text: "a!\n  \n  \nlast",
+          cursor: h.document.offsetAt(cursor),
+        });
+        expect(h.document.text).toBe("a!\n  \n  \nlast");
+      } finally {
+        resolveFollowUp();
+        session.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["reused", "later"],
+    ["stale", "next"],
+    ["cache-miss", "next"],
+  ] as const)(
+    "handles a %s prediction lookup after selection moves to its target",
+    async (outcome, expected) => {
+      const h = setup();
+      h.document.text = "a\nnext";
+      const origin = { line: 0, character: 1 };
+      h.editor.selection = { active: origin, start: origin, end: origin };
+      const { request, started, resolveFollowUp } = pendingFollowUpRequest();
+      const observeDiagnostic = vi.fn();
+      const session = createExtensionSession(h.api, h.context, { request, observeDiagnostic });
+      let releaseLookup!: () => void;
+      const lookupGate = new Promise<void>((resolve) => {
+        releaseLookup = resolve;
+      });
+      try {
+        await session.trigger("manual");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        const signal = await bounded(started);
+        let markLookupEntered!: () => void;
+        const lookupEntered = new Promise<void>((resolve) => {
+          markLookupEntered = resolve;
+        });
+        const collect = contextModule.collectContext;
+        vi.spyOn(contextModule, "collectContext").mockImplementationOnce(async (...args) => {
+          markLookupEntered();
+          await lookupGate;
+          return collect(...args);
+        });
+        const target = { line: 1, character: 0 };
+        h.editor.selection = { active: target, start: target, end: target };
+        const lookup = h.selection.fire({ textEditor: h.editor });
+        expect(signal.aborted).toBe(false);
+        await bounded(lookupEntered);
+        if (outcome === "stale") {
+          const cursor = { line: 1, character: 1 };
+          h.editor.selection = { active: cursor, start: cursor, end: cursor };
+          await Promise.all(h.selection.fire({ textEditor: h.editor }));
+          expect(signal.aborted).toBe(true);
+        }
+        if (outcome !== "cache-miss") {
+          resolveFollowUp("later");
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        releaseLookup();
+        await Promise.all(lookup);
+        const anticipation = expect.objectContaining({
+          scopeKind: "automatic",
+          stage: "anticipation",
+        });
+        if (outcome === "stale") {
+          expect(observeDiagnostic).not.toHaveBeenCalledWith(anticipation);
+        } else {
+          expect(observeDiagnostic).toHaveBeenCalledWith(
+            expect.objectContaining({
+              scopeKind: "automatic",
+              stage: "anticipation",
+              reason: outcome,
+            }),
+          );
+        }
+        if (outcome === "cache-miss") {
+          expect(signal.aborted).toBe(true);
+          resolveFollowUp("later");
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(h.document.text).toBe("a!\nnext");
+        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(h.document.text).toBe(`a!\n${expected}`);
+      } finally {
+        releaseLookup();
+        resolveFollowUp();
+        session.dispose();
+      }
+    },
+  );
 
   it("passes an immutable workspace snapshot to the request callback", async () => {
     const h = setup();
@@ -2946,7 +3161,6 @@ describe("extension editor boundary", () => {
     "handles directly reused model-generated missing import with stale=%s",
     async (stale) => {
       const h = setup();
-      h.settings.anticipation = true;
       const anchor = "// dependencies";
       const callSite = "const value = formatLabel(label);";
       h.document.text = `${anchor}\n// middle\n${callSite}`;
@@ -3077,7 +3291,6 @@ describe("extension editor boundary", () => {
 
   it("rejects an invalid off-cursor speculative edit during selection handoff", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "const x = 1;\n  ";
     const initial = { line: 0, character: 12 };
     h.editor.selection = { active: initial, start: initial, end: initial };
@@ -3132,7 +3345,6 @@ describe("extension editor boundary", () => {
 
   it("reuses a completed speculative edit when the cursor reaches its target", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\nnext";
     const position = { line: 0, character: 1 };
     h.editor.selection = { active: position, start: position, end: position };
@@ -4740,7 +4952,6 @@ describe("extension editor boundary", () => {
 
   it("does not send speculation if its context is no longer available", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\nnext";
     const position = { line: 0, character: 1 };
     h.editor.selection = { active: position, start: position, end: position };
@@ -5040,7 +5251,6 @@ describe("extension editor boundary", () => {
     "does not reuse speculation after a change to %s",
     async (change) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const related = {
         uri: {
@@ -5233,7 +5443,6 @@ describe("extension editor boundary", () => {
 
   it("uses FIM for a blank predicted line and reuses only the matching foreground request", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\n  ";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -6159,7 +6368,6 @@ describe("extension editor boundary", () => {
     "looks up speculation at foreground request for %s (overlap: %s)",
     async (kind, overlap) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const initial = { line: 0, character: 1 };
       h.editor.selection = { active: initial, start: initial, end: initial };
@@ -6197,7 +6405,6 @@ describe("extension editor boundary", () => {
     "runs next-edit speculation through the real provider (edit: %s)",
     async (hasEdit) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const initial = { line: 0, character: 1 };
       h.editor.selection = { active: initial, start: initial, end: initial };
@@ -6824,7 +7031,6 @@ describe("extension editor boundary", () => {
 
   it("falls back to a foreground request when continuation speculation returns no edit", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\n  ";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -7209,36 +7415,30 @@ describe("extension editor boundary", () => {
     }
   });
 
-  it.each(["anticipation off", "suggestions disabled"] as const)(
-    "does not read related documents on selection change with %s",
-    (state) => {
-      const h = setup();
-      if (state === "suggestions disabled") {
-        h.settings.anticipation = true;
-        h.settings.enabled = false;
-      }
-      const related = {
-        uri: {
-          scheme: "file",
-          fsPath: `${process.cwd()}/src/history/index.ts`,
-          toString: () => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString(),
-        },
-        languageId: "typescript",
-        getText: vi.fn().mockReturnValue("related"),
-      };
-      (h.api.workspace.textDocuments as unknown as object[]).push(related);
-      const session = createExtensionSession(h.api, h.context);
-      try {
-        related.getText.mockClear();
-        const moved = { line: 0, character: 4 };
-        h.editor.selection = { active: moved, start: moved, end: moved };
-        h.selection.fire({ textEditor: h.editor });
-        expect(related.getText).not.toHaveBeenCalled();
-      } finally {
-        session.dispose();
-      }
-    },
-  );
+  it("does not read related documents on selection change with suggestions disabled", () => {
+    const h = setup();
+    h.settings.enabled = false;
+    const related = {
+      uri: {
+        scheme: "file",
+        fsPath: `${process.cwd()}/src/history/index.ts`,
+        toString: () => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString(),
+      },
+      languageId: "typescript",
+      getText: vi.fn().mockReturnValue("related"),
+    };
+    (h.api.workspace.textDocuments as unknown as object[]).push(related);
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      related.getText.mockClear();
+      const moved = { line: 0, character: 4 };
+      h.editor.selection = { active: moved, start: moved, end: moved };
+      h.selection.fire({ textEditor: h.editor });
+      expect(related.getText).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+    }
+  });
 
   it("keeps the original typing deadline through repeated active diagnostic changes", async () => {
     vi.useFakeTimers();
@@ -7283,9 +7483,8 @@ describe("extension editor boundary", () => {
     }
   });
 
-  it("does not read related context on selection when anticipation is enabled but the editor is unfocused", () => {
+  it("does not read related context on selection when the editor is unfocused", () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.api.window.state = { focused: false, active: false };
     const uriText = vi.fn(() => pathToFileURL(`${process.cwd()}/src/history/index.ts`).toString());
     const related = {
@@ -7454,7 +7653,6 @@ describe("extension editor boundary", () => {
 
   it("compares active diagnostics against the current cursor rather than a speculative target", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.settings.contextBefore = 1;
     h.settings.contextAfter = 1;
     h.document.text = "a\nnext";
@@ -7756,7 +7954,6 @@ describe("extension editor boundary", () => {
     "correlates only a genuine speculative %s with its producer scope",
     async (scenario) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const related = {
         uri: {
@@ -7869,7 +8066,6 @@ describe("extension editor boundary", () => {
   it("requests a fresh inline completion after moving into an unfinished function body", async () => {
     vi.useFakeTimers();
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "function sayHello() {\n  \n}";
     const initial = { line: 0, character: 21 };
     h.editor.selection = { active: initial, start: initial, end: initial };
@@ -8079,7 +8275,6 @@ describe("extension editor boundary", () => {
 
   it("does not link a canceled speculative scope to a later foreground request", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\nnext";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -8318,7 +8513,6 @@ describe("extension editor boundary", () => {
     "does not dispatch or link blocked speculation through %s lookup",
     async (route) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const cursor = { line: 0, character: 1 };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -8866,7 +9060,6 @@ describe("extension editor boundary", () => {
     "reports speculative %s without a false cancellation",
     async (outcome) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const cursor = { line: 0, character: 1 };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -9013,7 +9206,6 @@ describe("extension editor boundary", () => {
     "reports %s from speculative continuation",
     async (reason) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\n  ";
       const cursor = { line: 0, character: 1 };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -9078,7 +9270,6 @@ describe("extension editor boundary", () => {
     "reports a controlled speculative %s outcome correctly",
     async (outcome) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const cursor = { line: 0, character: 1 };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -9134,7 +9325,6 @@ describe("extension editor boundary", () => {
 
   it("reports a suppressed speculative continuation without claiming cancellation", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\n  ";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -9314,47 +9504,29 @@ describe("extension editor boundary", () => {
     }
   });
 
-  it("invalidates a preview immediately and ignores selection lookup after another selection", async () => {
+  it("invalidates a preview immediately without a speculative lookup when no prediction exists", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     const cursor = { line: 0, character: 3 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
     const session = createExtensionSession(h.api, h.context, {
       request: async () => ({ start: 3, end: 3, text: "x" }),
     });
-    const original = contextModule.collectContext;
-    let release!: () => void;
-    let entered!: () => void;
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
     try {
       await session.trigger("manual");
-      const collect = vi
-        .spyOn(contextModule, "collectContext")
-        .mockImplementationOnce(async (...args) => {
-          entered();
-          await gate;
-          return original(...args);
-        });
+      const collect = vi.spyOn(contextModule, "collectContext");
+      vi.mocked(h.api.commands.executeCommand).mockClear();
       const moved = { line: 0, character: 4 };
       h.editor.selection = { active: moved, start: moved, end: moved };
       const pending = h.selection.fire({ textEditor: h.editor });
-      await started;
       expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
         "editor.action.inlineSuggest.hide",
       );
-      h.settings.anticipation = false;
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
-      h.selection.fire({ textEditor: h.editor });
-      release();
+      await Promise.all(h.selection.fire({ textEditor: h.editor }));
       await Promise.all(pending);
+      expect(collect).not.toHaveBeenCalled();
       await h.commands.get("openaiNextEdit.acceptSuggestion")!();
       expect(h.document.text).toBe("a😀bc");
-      collect.mockRestore();
     } finally {
       session.dispose();
       vi.restoreAllMocks();
@@ -9363,7 +9535,6 @@ describe("extension editor boundary", () => {
 
   it("does not claim speculative reuse when publication is invalidated reentrantly", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\nnext";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -9415,73 +9586,6 @@ describe("extension editor boundary", () => {
       session.dispose();
     }
   });
-
-  it.each([true, false])(
-    "handles anticipation being disabled during selection lookup when publication succeeds: %s",
-    async (succeeds) => {
-      const h = setup();
-      h.settings.anticipation = true;
-      h.document.text = "a\nnext";
-      const cursor = { line: 0, character: 1 };
-      h.editor.selection = { active: cursor, start: cursor, end: cursor };
-      let entered!: () => void;
-      const started = new Promise<void>((done) => {
-        entered = done;
-      });
-      const request = vi
-        .fn()
-        .mockResolvedValueOnce({ start: 1, end: 1, text: "!" })
-        .mockImplementationOnce(async () => {
-          entered();
-          return { start: 3, end: 7, text: "later" };
-        });
-      const events: any[] = [];
-      const session = createExtensionSession(h.api, h.context, {
-        request,
-        observeDiagnostic: (event) => {
-          events.push(event);
-        },
-      });
-      try {
-        await session.trigger("manual");
-        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
-        await started;
-        await new Promise<void>((done) => setImmediate(done));
-        const original = h.api.workspace.getConfiguration;
-        let anticipationReads = 0;
-        h.api.workspace.getConfiguration = ((...args: Parameters<typeof original>) => {
-          const config = original(...args);
-          const get = config.get.bind(config);
-          return {
-            ...config,
-            get: (name: string, fallback: unknown) =>
-              name === "anticipation" ? ++anticipationReads <= 2 : get(name, fallback),
-          } as VSCode.WorkspaceConfiguration;
-        }) as typeof original;
-        if (!succeeds) {
-          let invalidated = false;
-          vi.mocked(h.api.commands.executeCommand).mockImplementation((command, ...args) => {
-            if (command === "setContext" && args[1] === true && !invalidated) {
-              invalidated = true;
-              const moved = { line: 1, character: 1 };
-              h.editor.selection = { active: moved, start: moved, end: moved };
-              h.selection.fire({ textEditor: h.editor });
-            }
-            return Promise.resolve(undefined);
-          });
-        }
-        const target = { line: 1, character: 0 };
-        h.editor.selection = { active: target, start: target, end: target };
-        await Promise.all(h.selection.fire({ textEditor: h.editor }));
-        expect(anticipationReads).toBeGreaterThanOrEqual(3);
-        await h.commands.get("openaiNextEdit.acceptSuggestion")!();
-        expect(h.document.text).toBe("a!\nnext");
-        expect(request).toHaveBeenCalledTimes(2);
-      } finally {
-        session.dispose();
-      }
-    },
-  );
 
   it.each([
     ["immediate", ["a"], "+b;", "after-selection"],
@@ -10466,7 +10570,6 @@ describe("extension editor boundary", () => {
     "preserves a real speculative completion remainder after a diagnostic change with %s",
     async (order) => {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\n  ";
       const cursor = { line: 0, character: 1 };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -10549,7 +10652,6 @@ describe("extension editor boundary", () => {
 
   it("discards a speculative completion canceled synchronously by its response observer", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\n  ";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -10977,7 +11079,6 @@ describe("extension editor boundary", () => {
     ["a\n  ", "continuation"],
   ] as const)("reports the speculative route %s as %s", async (text, route) => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = text;
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -12780,7 +12881,6 @@ describe("extension editor boundary", () => {
     const f = recentFixture();
     f.docs.splice(f.docs.indexOf(f.openRelated), 1);
     f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
-    f.h.settings.anticipation = true;
     const cursor = { line: 0, character: 1 };
     f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
     let entered!: () => void,
@@ -12824,7 +12924,6 @@ describe("extension editor boundary", () => {
     const f = recentFixture();
     f.docs.splice(f.docs.indexOf(f.openRelated), 1);
     f.state.set("openaiNextEdit.recentFiles", [f.related.toString()]);
-    f.h.settings.anticipation = true;
     const cursor = { line: 0, character: 1 };
     f.h.editor.selection = { active: cursor, start: cursor, end: cursor };
     let entered!: () => void;
@@ -13000,7 +13099,6 @@ describe("extension editor boundary", () => {
 
   it("preserves a reentrant command acceptance when a failed native acknowledgment cancels speculation", async () => {
     const h = setup();
-    h.settings.anticipation = true;
     h.document.text = "a\nnext";
     const firstCursor = { line: 0, character: 1 };
     h.editor.selection = { active: firstCursor, start: firstCursor, end: firstCursor };
@@ -14131,7 +14229,6 @@ describe("extension editor boundary", () => {
   describe("session cursor speculation diagnostic coverage", () => {
     async function beginCursorSpeculation() {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "a\nnext";
       const origin = { line: 0, character: 1 };
       h.editor.selection = { active: origin, start: origin, end: origin };
@@ -14256,7 +14353,6 @@ describe("extension editor boundary", () => {
 
     async function createPreparedRequest(selection = "collapsed") {
       const h = setup();
-      h.settings.anticipation = true;
       h.document.text = "old\nnext";
       const origin = { line: 0, character: 3 };
       h.editor.selection = { active: origin, start: origin, end: origin };

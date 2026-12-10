@@ -147,7 +147,6 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
         return { globalValue };
       },
       get: <T>(key: string, fallback?: T): T => {
-        if (section === "openaiNextEdit" && key === "anticipation") return false as T;
         if (section === "files" && key === "readonlyFromPermissions") return true as T;
         if (section === "diffEditor" && key === "renderSideBySide") return true as T;
         if (snapshot !== undefined) return snapshot as T;

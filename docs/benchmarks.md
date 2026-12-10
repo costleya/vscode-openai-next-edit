@@ -14,7 +14,7 @@ With 24k characters before and 8k after the cursor, a distant history-dependent 
 
 Attach a sanitized run manifest to each report. Record the tested commit and build, installed editor version, OS, hardware, model and service labels, context budget, scheduler settings, adapter revision, and workload split. Include the commands and exact action replay used for that run. Use a dedicated editor profile, synthetic workspaces, and fixed editor settings. Reset the document, selections, history, and open files before each attempt. Preserve the declared category mix even when a category performs poorly.
 
-Start the foreground baseline with anticipation disabled. Run the anticipation experiment separately with the same mix. Use an explicit restart/reset procedure for cold trials and document what the procedure resets, including any service cache that cannot be reset. Warmup requests belong outside measured trials. Keep cold and warm, and short and multiline, latency distributions separate.
+Measure a foreground-only baseline with a controlled replay adapter, then repeat the same workload with normal anticipation. Use an explicit restart/reset procedure for cold trials and document what the procedure resets, including any service cache that cannot be reset. Warmup requests belong outside measured trials. Keep cold and warm, and short and multiline, latency distributions separate.
 
 Record the triggering editor action, dispatch, complete response, handoff, and observed usable display on a common monotonic time base. Trigger-to-display includes scheduling and debounce. To measure display externally, capture the triggering action and the first frame with the complete, usable suggestion. Record capture rate, the frame-selection rule, clock alignment, and uncertainty from input delivery and frame quantization. Mark display unavailable when it cannot be observed. A decoration or editor API handoff remains a separate timing endpoint. Apply the same observation method to matching-typing updates, acceptance, and dismissal, using each action as the corresponding origin.
 
@@ -30,7 +30,7 @@ No release limits or installed-editor results have been established by the fixtu
 
 ## Runner and adapter
 
-Use Node 24. The runner imports a dataset and an adapter by path and writes a JSON report. Settings are optional JSON adapter configuration. Set `temperature` to `cold` or `warm` and `anticipation` to `off` or `on` to label the run. The adapter must configure the editor accordingly. The runner carries these labels even if the attempt times out. Supply credentials through the editor's settings or inherited environment and keep them out of the benchmark settings file.
+Use Node 24. The runner imports a dataset and an adapter by path and writes a JSON report. Settings are optional JSON adapter configuration. Set `temperature` to `cold` or `warm` and `anticipation` to `off` or `on` to label the run. The adapter must implement the labeled behavior. The runner carries these labels even if the attempt times out. Supply credentials through the editor's settings or inherited environment and keep them out of the benchmark settings file.
 
 Choose a fresh, unique output path for each run. The runner reserves it before loading the adapter and fails if the path already exists or cannot be created. A failed run may leave an empty or partial report at that path.
 The runner rejects unknown or repeated options and requires settings to be a JSON object. If an adapter does not settle after abort, the CLI saves the partial report and exits with a failure status.
@@ -59,8 +59,7 @@ before assigning the outcome.
 
 For initial calibration, plan 10 attempts per scenario per temperature
 (80 cold and 80 warm trials). For acceptance, plan 25 attempts per scenario
-per temperature (250 cold and 250 warm trials). Run that plan with anticipation
-off and separately repeat it with anticipation on when evaluating anticipation.
+per temperature (250 cold and 250 warm trials).
 Report the scenario counts and latency sample counts for each length stratum.
 Review whether the observed sample sizes and uncertainty support the proposed
 limits before freezing the acceptance plan. Repeated trials estimate variability

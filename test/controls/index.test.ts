@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vite-plus/test";
 import type * as VSCode from "vscode";
-import { ANTICIPATION_CONFIGURATION } from "../../src/anticipation";
 import { apiKeyConfiguration } from "../../src/credentials";
 import {
   CONTROL_COMMANDS,
@@ -311,16 +310,14 @@ describe("suggestion controls", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("uses canonical anticipation and credential definitions in contributions", () => {
-    const anticipation = ANTICIPATION_CONFIGURATION["openaiNextEdit.anticipation"];
+  it("uses the canonical credential definition in contributions", () => {
     const credential = apiKeyConfiguration.properties["openaiNextEdit.apiKey"];
-    expect(anticipation.default).toBe(false);
     expect(credential.scope).toBe("machine");
     for (const properties of [
       CONTROL_CONFIGURATION,
       CONTROL_CONTRIBUTIONS.configuration.properties,
     ]) {
-      expect(properties["openaiNextEdit.anticipation"]).toBe(anticipation);
+      expect(properties).not.toHaveProperty(["openaiNextEdit.anticipation"]);
       expect(properties["openaiNextEdit.apiKey"]).toBe(credential);
     }
   });

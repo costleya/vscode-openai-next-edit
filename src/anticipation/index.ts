@@ -1,18 +1,8 @@
 import { isSameForegroundSnapshot } from "../lifecycle";
 import type { ForegroundEdit, ForegroundSnapshot } from "../lifecycle";
 
-/** Activation owns the setting contribution and must use this default. */
-export const ANTICIPATION_CONFIGURATION = {
-  "openaiNextEdit.anticipation": {
-    type: "boolean",
-    default: false,
-    description: "Anticipate nearby edits using additional API requests.",
-  },
-} as const;
-
 export interface AnticipationHost<Request> {
   snapshot(): ForegroundSnapshot | undefined;
-  enabled(): boolean;
   foregroundBusy(): boolean;
   /** Include all automatic-request policy, including the post-acceptance guard. */
   eligible(snapshot: ForegroundSnapshot): boolean;
@@ -93,7 +83,6 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
       entry === value &&
       !value.controller.signal.aborted &&
       now() < value.expires &&
-      host.enabled() &&
       (allowForeground || !host.foregroundBusy()) &&
       eligible(live) &&
       host.eligible(live) &&
@@ -114,18 +103,20 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
     if (entry && !entry.edit) invalidate();
   }
 
+  function selectionMatch(actual: ForegroundSnapshot): "base" | "pending" | "ready" | undefined {
+    const value = entry;
+    if (!value || now() >= value.expires) return undefined;
+    // A delayed editor notification can still report the post-acceptance cursor.
+    if (isSameEligibleSnapshot(value.base, actual)) return "base";
+    if (isSameEligibleSnapshot(value.target, actual)) return value.edit ? "ready" : "pending";
+    return undefined;
+  }
+
   async function speculate(): Promise<void> {
     invalidate();
     const snapshot = host.snapshot();
     const base = snapshot && capture(snapshot);
-    if (
-      disposed ||
-      !host.enabled() ||
-      host.foregroundBusy() ||
-      !eligible(base) ||
-      !host.eligible(base)
-    )
-      return;
+    if (disposed || host.foregroundBusy() || !eligible(base) || !host.eligible(base)) return;
     const newline = base.text.indexOf("\n", base.cursor);
     if (newline < 0 || newline + 1 >= base.text.length) return;
     const target = capture({
@@ -214,6 +205,7 @@ export function createAnticipationCoordinator<Request>(host: AnticipationHost<Re
   }
   return {
     speculate,
+    selectionMatch,
     take,
     update,
     foregroundStarted,

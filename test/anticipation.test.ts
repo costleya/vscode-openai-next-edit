@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { ForegroundEdit, ForegroundSnapshot } from "../src/lifecycle";
-import { ANTICIPATION_CONFIGURATION, createAnticipationCoordinator } from "../src/anticipation";
+import { createAnticipationCoordinator } from "../src/anticipation";
 
 const base: ForegroundSnapshot = {
   uri: "file:///a",
@@ -35,7 +35,6 @@ function deferred<T>() {
 
 function setup() {
   let live: ForegroundSnapshot | undefined = base;
-  let enabled = true;
   let busy = false;
   let allowed = true;
   let time = 0;
@@ -57,7 +56,6 @@ function setup() {
   );
   const coordinator = createAnticipationCoordinator({
     snapshot: () => live,
-    enabled: () => enabled,
     foregroundBusy: () => busy,
     eligible: () => allowed,
     prepare,
@@ -70,9 +68,6 @@ function setup() {
     request,
     setLive: (s: ForegroundSnapshot | undefined) => {
       live = s;
-    },
-    setEnabled: (v: boolean) => {
-      enabled = v;
     },
     setBusy: (v: boolean) => {
       busy = v;
@@ -87,15 +82,6 @@ function setup() {
 }
 
 describe("anticipation", () => {
-  it("is opt-in and discloses additional API requests", () => {
-    expect(ANTICIPATION_CONFIGURATION["openaiNextEdit.anticipation"]).toMatchObject({
-      default: false,
-      type: "boolean",
-    });
-    expect(ANTICIPATION_CONFIGURATION["openaiNextEdit.anticipation"].description).toMatch(
-      /additional API requests/i,
-    );
-  });
   it("predicts one next-line target and consumes an exact live match once", async () => {
     const h = setup();
     await h.coordinator.speculate();
@@ -187,14 +173,11 @@ describe("anticipation", () => {
     await h.coordinator.speculate();
     expect(h.prepare).not.toHaveBeenCalled();
   });
-  it("respects missing editor, setting, foreground activity, policy and bounded target", async () => {
+  it("respects missing editor, foreground activity, policy and bounded target", async () => {
     const h = setup();
     h.setLive(undefined);
     await h.coordinator.speculate();
     h.setLive(base);
-    h.setEnabled(false);
-    await h.coordinator.speculate();
-    h.setEnabled(true);
     h.setBusy(true);
     await h.coordinator.speculate();
     h.setBusy(false);
@@ -210,6 +193,7 @@ describe("anticipation", () => {
   it("retains only the base or predicted target and expires after five seconds", async () => {
     const h = setup();
     await h.coordinator.speculate();
+    expect(h.coordinator.selectionMatch(base)).toBe("base");
     h.coordinator.update();
     h.setLive(target);
     h.coordinator.update();
@@ -224,6 +208,7 @@ describe("anticipation", () => {
     await h.coordinator.speculate();
     h.setTime(5000);
     h.setLive(target);
+    expect(h.coordinator.selectionMatch(target)).toBeUndefined();
     expect(h.coordinator.take(target, "context")).toBeUndefined();
   });
   it.each(["invalidate", "dispose", "foregroundStarted", "take"] as const)(
@@ -266,7 +251,7 @@ describe("anticipation", () => {
     h.setBusy(true);
     expect(h.coordinator.take(target, "context")).toEqual(edit);
   });
-  it.each(["setting", "policy", "foreground"] as const)(
+  it.each(["suggestions disabled", "policy", "foreground"] as const)(
     "drops a pending result when %s changes without an update event",
     async (reason) => {
       const h = setup();
@@ -274,12 +259,11 @@ describe("anticipation", () => {
       h.request.mockImplementation(() => pending.promise);
       const work = h.coordinator.speculate();
       await Promise.resolve();
-      if (reason === "setting") h.setEnabled(false);
+      if (reason === "suggestions disabled") h.setLive({ ...base, enabled: false });
       if (reason === "policy") h.setAllowed(false);
       if (reason === "foreground") h.setBusy(true);
       pending.resolve(edit);
       await work;
-      h.setEnabled(true);
       h.setAllowed(true);
       h.setBusy(false);
       h.setLive(target);
@@ -323,7 +307,6 @@ describe("anticipation", () => {
     let live = base;
     const coordinator = createAnticipationCoordinator({
       snapshot: () => live,
-      enabled: () => true,
       foregroundBusy: () => false,
       eligible: () => true,
       prepare: async () => ({ key: "context", request: "request" }),
@@ -337,7 +320,6 @@ describe("anticipation", () => {
     const prepare = vi.fn(async () => ({ key: "context", request: "request" }));
     const coordinator = createAnticipationCoordinator({
       snapshot: () => base,
-      enabled: () => true,
       foregroundBusy: () => false,
       eligible: (snapshot) => snapshot.cursor === base.cursor,
       prepare,
@@ -351,7 +333,6 @@ describe("anticipation", () => {
     let reads = 0;
     const coordinator = createAnticipationCoordinator({
       snapshot: () => (++reads === 1 ? base : { ...base, version: 2 }),
-      enabled: () => true,
       foregroundBusy: () => false,
       eligible: () => true,
       prepare,
@@ -366,7 +347,6 @@ describe("anticipation", () => {
     let reads = 0;
     const coordinator = createAnticipationCoordinator({
       snapshot: () => (++reads <= 2 ? base : undefined),
-      enabled: () => true,
       foregroundBusy: () => false,
       eligible: () => true,
       prepare,

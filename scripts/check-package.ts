@@ -34,10 +34,9 @@ const manifest = JSON.parse(
 const properties = manifest.contributes?.configuration?.properties;
 const sourceManifest = JSON.parse(readFileSync("package.json", "utf8"));
 const sourceProperties = sourceManifest.contributes?.configuration?.properties;
-assert.deepStrictEqual(
-  properties?.["openaiNextEdit.anticipation"],
-  sourceProperties?.["openaiNextEdit.anticipation"],
-  "Packaged anticipation setting differs from the source manifest",
+assert.ok(
+  !Object.hasOwn(properties ?? {}, "openaiNextEdit.anticipation"),
+  "Package contributes the retired anticipation setting",
 );
 assert.deepStrictEqual(
   properties?.["openaiNextEdit.apiKey"],

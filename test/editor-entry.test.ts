@@ -128,7 +128,7 @@ async function fixture(
     lookup: ReturnType<typeof vi.fn>,
     update: ReturnType<typeof vi.fn>,
   ) => Promise<void>,
-  options: { globalOptIn?: unknown; workspaceOptIn?: unknown; anticipation?: unknown } = {},
+  options: { globalOptIn?: unknown; workspaceOptIn?: unknown } = {},
 ) {
   const lookup = vi.fn().mockReturnValue(undefined);
   const update = vi.fn();
@@ -136,7 +136,7 @@ async function fixture(
   const vscode = {
     workspace: {
       workspaceFolders: workspace ? [{ uri: { fsPath: workspace } }] : undefined,
-      getConfiguration: (section: string) => ({
+      getConfiguration: () => ({
         inspect: () => ({
           globalValue:
             options.globalOptIn === undefined && options.workspaceOptIn === undefined
@@ -144,7 +144,7 @@ async function fixture(
               : options.globalOptIn,
           workspaceValue: options.workspaceOptIn,
         }),
-        get: () => (section === "openaiNextEdit" ? (options.anticipation ?? false) : undefined),
+        get: () => undefined,
         update,
       }),
     },
@@ -217,7 +217,6 @@ describe("installed editor fixture workspace guard", () => {
   it.each([
     ["missing profile opt-in", { globalOptIn: false }],
     ["workspace-only opt-in", { workspaceOptIn: true }],
-    ["enabled anticipation", { globalOptIn: true, anticipation: true }],
   ])("rejects %s before activation, writes or environment changes", async (_name, options) => {
     const workspace = mkdtempSync(join(tmpdir(), "next-edit-guard-"));
     const previous = process.env.OPENAI_API_KEY;

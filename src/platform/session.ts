@@ -1094,7 +1094,6 @@ export function createSession(
     state: { settledWithoutCandidate: boolean; continuation: boolean; cursorEdit: boolean };
   }>({
     snapshot,
-    enabled: () => config().get("anticipation", false),
     foregroundBusy: () => foregroundRequests > 0,
     eligible: (s) => !s.excluded && s.enabled && !s.snoozed && s.supported && !s.multilineSelection,
     prepare: async (s, signal) => {
@@ -1236,7 +1235,7 @@ export function createSession(
     | { edit: ForegroundEdit; origin: number; continuation: boolean; cursorEdit: boolean }
     | undefined {
     const origin = speculativeOrigin;
-    if (!origin || !config().get("anticipation", false)) return undefined;
+    if (!origin) return undefined;
     const key = requestKey(s, prepared);
     takingSpeculation = true;
     let edit: ForegroundEdit | undefined;
@@ -1436,10 +1435,9 @@ export function createSession(
         (intent.kind === "manual" || acceptance.allowsAutomatic(speculative.edit, s));
       if (usableSpeculation && intent.diagnostic)
         scopeMetadata.get(intent.diagnostic)!.relatedRequestId = speculative.origin;
-      if (config().get("anticipation", false))
-        intent.diagnostic?.record("anticipation", {
-          reason: usableSpeculation ? "reused" : speculative ? "suppressed" : "cache-miss",
-        });
+      intent.diagnostic?.record("anticipation", {
+        reason: usableSpeculation ? "reused" : speculative ? "suppressed" : "cache-miss",
+      });
       if (signal.aborted) return undefined;
       if (speculative && !usableSpeculation) return undefined;
       if (usableSpeculation) {
@@ -2602,21 +2600,23 @@ export function createSession(
             automaticIntent = reuseIntent;
           }
         }
-        const eligibleForSpeculation =
-          isForegroundEligible(live) &&
-          config().get("anticipation", false) &&
-          controls.canRequest() &&
-          live.selection.start === live.cursor &&
-          live.selection.end === live.cursor;
+        const prediction =
+          isForegroundEligible(live) && controls.canRequest()
+            ? anticipation.selectionMatch(live)
+            : undefined;
+        // A blank line can start a foreground request without waiting for speculation.
+        const lookUpPrediction =
+          live &&
+          (prediction === "ready" || (prediction === "pending" && !isBlankInsertionLine(live)));
         const hadPreview = current !== undefined;
-        preserveSpeculation = eligibleForSpeculation;
+        preserveSpeculation = prediction === "base" || !!lookUpPrediction;
         try {
           invalidateFor("selection-change");
         } finally {
           preserveSpeculation = false;
         }
         const epoch = invalidationEpoch;
-        const outbound = eligibleForSpeculation ? await collect(live) : undefined;
+        const outbound = lookUpPrediction ? await collect(live) : undefined;
         const latest = snapshot();
         if (invalidationEpoch !== epoch || (live && !isSameForegroundSnapshot(live, latest)))
           return;
@@ -2629,7 +2629,7 @@ export function createSession(
         )
           return;
         let suppressedSpeculation = false;
-        if (live && outbound && records && config().get("anticipation", false)) {
+        if (live && outbound && records) {
           const lookup = beginScope("automatic");
           const speculative = takeSpeculative(live, prepare(live, outbound, records));
           if (speculative && acceptance.allowsAutomatic(speculative.edit, live)) {
