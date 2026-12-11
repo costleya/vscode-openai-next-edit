@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import { withFixtureSetup } from "./checks/fixture-setup.js";
 import { runSessionFixture } from "./checks/session-fixture.js";
 import { runFimFixture } from "./checks/fim-fixture.js";
+import { nativeInlineArtifact } from "./checks/native-inline-trace.js";
 
 export async function run(): Promise<void> {
   const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -25,6 +26,19 @@ export async function run(): Promise<void> {
   let receipt;
   try {
     receipt = await withFixtureSetup(workspace, async (setup) => {
+      if (process.env.NEXT_EDIT_NATIVE_INLINE_ONLY === "1") {
+        const requests = await runSessionFixture(setup, true);
+        return {
+          status: "passed",
+          mode: "native-inline-only",
+          editor: vscode.version,
+          extensionId: setup.extension.id,
+          extensionVersion: setup.extension.packageJSON.version,
+          requests,
+          observations: setup.observations,
+          trace: nativeInlineArtifact,
+        };
+      }
       const requests = process.env.NEXT_EDIT_FIM_ONLY === "1" ? 0 : await runSessionFixture(setup);
       return runFimFixture(setup, requests);
     });

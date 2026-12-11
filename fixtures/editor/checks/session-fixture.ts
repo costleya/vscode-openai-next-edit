@@ -8,14 +8,10 @@ import { actOnDisplayedInline } from "../inline.js";
 import { until } from "../until.js";
 import { selectionChanged, type FixtureSetup } from "./fixture-setup.js";
 import { runIntelliSenseConflict } from "./intellisense-fixture.js";
+import { traceNativeInline } from "./native-inline-trace.js";
 
-export async function runSessionFixture({
-  workspace,
-  product,
-  makeContext,
-  observations,
-  visualCheckpoint,
-}: FixtureSetup) {
+export async function runSessionFixture(setup: FixtureSetup, nativeInlineOnly = false) {
+  const { workspace, product, makeContext, observations, visualCheckpoint } = setup;
   const uri = vscode.Uri.file(path.join(workspace, "fixture.ts"));
   fs.writeFileSync(uri.fsPath, "function value() {\n    \n}\n");
   const document = await vscode.workspace.openTextDocument(uri);
@@ -35,22 +31,36 @@ export async function runSessionFixture({
     (snapshot: EditorSnapshot, signal: AbortSignal) => Promise<ForegroundEdit | undefined>
   > = [];
   let diagnostics: SessionObservation[] = [];
+  const trace = traceNativeInline(setup, editor);
+  let sessionCount = 0;
   const create = () => {
+    const sessionNumber = ++sessionCount;
     const events: SessionObservation[] = [];
     diagnostics = events;
+    trace.record("session-create", { sessionNumber });
     return product.createExtensionSession(vscode, makeContext(), {
       observeDiagnostic: (event) => {
         events.push(event);
+        trace.record("diagnostic", { sessionNumber, observation: event });
       },
       request: async (snapshot, signal) => {
         requests++;
         if (pending.length) return pending.shift()!(snapshot, signal);
-        return typeof result === "function" ? result(snapshot) : result;
+        const edit = typeof result === "function" ? result(snapshot) : result;
+        trace.record("controlled-response", {
+          sessionNumber,
+          requestNumber: requests,
+          snapshotVersion: snapshot.version,
+          snapshotCursor: snapshot.cursor,
+          edit,
+        });
+        return edit;
       },
     });
   };
-  let session = create();
+  let session: ReturnType<typeof create> | undefined;
   try {
+    session = create();
     const snapshot = session.snapshot();
     assert.ok(snapshot);
     assert.ok(Object.isFrozen(snapshot));
@@ -70,7 +80,7 @@ export async function runSessionFixture({
     session.dispose();
     session = create();
     const prior = requests;
-    await vscode.commands.executeCommand("openaiNextEdit.requestSuggestion");
+    await trace.command("openaiNextEdit.requestSuggestion");
     assert.equal(
       requests,
       prior + 1,
@@ -78,15 +88,27 @@ export async function runSessionFixture({
     );
     observations.push("dispose and recreate without duplicate command registration");
 
-    result = (capture) => ({
-      start: capture.cursor,
-      end: capture.cursor,
-      text: "const doubled = 2;\n    return doubled;",
-    });
+    const insertion = "const doubled = 2;\n    return doubled;";
+    let insertionSnapshot: EditorSnapshot | undefined;
+    result = (capture) => {
+      insertionSnapshot = capture;
+      return {
+        start: capture.cursor,
+        end: capture.cursor,
+        text: insertion,
+      };
+    };
     const firstEvent = diagnostics.length;
+    trace.record("insertion-request-start");
     await session.trigger("manual");
+    trace.record("insertion-request-end");
     assert.equal(requests, 3);
-    assert.equal(document.getText(), snapshot.text, "Preview must preserve document bytes");
+    const preview = insertionSnapshot;
+    assert.ok(preview, "The insertion request must capture the document");
+    assert.equal(preview.version, snapshot.version, "The request must capture the initial version");
+    assert.equal(preview.text, snapshot.text, "The request must capture the initial source");
+    const expected =
+      preview.text.slice(0, preview.cursor) + insertion + preview.text.slice(preview.cursor);
     const eligibility = diagnostics
       .slice(firstEvent)
       .find((event) => event.scopeKind === "manual" && event.stage === "eligibility");
@@ -94,12 +116,25 @@ export async function runSessionFixture({
     await actOnDisplayedInline(
       diagnostics,
       eligibility.requestId,
-      async () => vscode.commands.executeCommand("editor.action.inlineSuggest.commit"),
+      () => {
+        assert.equal(
+          document.version,
+          preview.version,
+          "Preview must preserve the document version",
+        );
+        assert.equal(document.getText(), preview.text, "Preview must preserve document bytes");
+        return trace.command("editor.action.inlineSuggest.commit");
+      },
       10000,
-      () => visualCheckpoint("inline"),
+      () => {
+        trace.record("checkpoint-start", { requestId: eligibility.requestId });
+        return visualCheckpoint("inline");
+      },
     );
-    await until(() => document.getText().includes("return doubled;"), "native inline insertion");
+    await until(() => document.getText() === expected, "native inline insertion");
     observations.push("actual native multiline inline acceptance");
+    trace.finish({ status: "passed" });
+    if (nativeInlineOnly) return requests;
 
     const beforeDismissal = document.getText();
     const dismissalEvents = diagnostics.length;
@@ -168,8 +203,8 @@ export async function runSessionFixture({
     assert.equal(session.publish(beforeEdit, { start, end: start + 7, text: "stale" }), false);
     observations.push("stale snapshot publication rejected");
 
-    await verifyMultipleCursorGuard();
-    await verifyDocumentChangeCancellation();
+    await verifyMultipleCursorGuard(session);
+    await verifyDocumentChangeCancellation(session);
     session.dispose();
     await runIntelliSenseConflict({
       workspace,
@@ -187,17 +222,18 @@ export async function runSessionFixture({
       },
     });
   } catch (error) {
+    trace.finish({ status: "failed", error });
     fs.writeFileSync(
       path.join(workspace, "fixture-diagnostics.json"),
       JSON.stringify({ focused: vscode.window.state.focused, diagnostics }, null, 2),
     );
     throw error;
   } finally {
-    session.dispose();
+    session?.dispose();
   }
   return requests;
 
-  async function verifyMultipleCursorGuard() {
+  async function verifyMultipleCursorGuard(session: ReturnType<typeof create>) {
     // The editor properties update before their selection events reach the session.
     // Drain both events before starting the request they would otherwise cancel.
     const single = editor.selection;
@@ -216,7 +252,7 @@ export async function runSessionFixture({
     observations.push("multiple cursors suppress requests and recover");
   }
 
-  async function verifyDocumentChangeCancellation() {
+  async function verifyDocumentChangeCancellation(session: ReturnType<typeof create>) {
     let release: ((result: ForegroundEdit | undefined) => void) | undefined;
     let pendingSignal: AbortSignal | undefined;
     pending.push(
