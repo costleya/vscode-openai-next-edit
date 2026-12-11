@@ -1,0 +1,100 @@
+{
+  "languageId": "python",
+  "insertions": [
+    {
+      "name": "completes an assignment before an existing statement",
+      "source": "total = ⟦sum(values)⟧\nprint(total)\n"
+    },
+    {
+      "name": "adds a return inside a function",
+      "source": "def greet():\n    ⟦return \"hello\"⟧\n"
+    },
+    {
+      "name": "inserts an assignment between functions",
+      "source": "def first():\n    pass\n\n⟦value = 1\n\n⟧def second():\n    pass\n"
+    },
+    {
+      "name": "preserves CRLF in an indented block",
+      "source": "if ready:\r\n    ⟦run()\r\n    finish()⟧\r\nnext_step()\r\n"
+    }
+  ],
+  "cases": [
+    {
+      "name": "recognizes an explicit no-edit response after a complete python function",
+      "prefix": "def done():\n    return 1\n",
+      "response": "<|no_completion|>",
+      "expected": null,
+      "status": "no_edit",
+      "assertPrompt": true
+    },
+    {
+      "name": "preserves a marker in a Python triple-quoted string",
+      "prefix": "value = ",
+      "suffix": "\n",
+      "response": "\"\"\"before\n<|fim_suffix|>\nafter\"\"\"<|fim_suffix|>",
+      "expected": "\"\"\"before\n<|fim_suffix|>\nafter\"\"\""
+    },
+    {
+      "name": "rejects a repeated short assignment",
+      "prefix": "x = ",
+      "suffix": "\n",
+      "response": "x = 1",
+      "expected": null
+    },
+    {
+      "name": "accepts an operator continuation",
+      "prefix": "if x =",
+      "suffix": "\n",
+      "response": "= 1:"
+    },
+    {
+      "name": "accepts an operator continuation after long name",
+      "prefix": "if long_variable_name =",
+      "suffix": "\n",
+      "response": "= other:"
+    },
+    {
+      "name": "accepts expression beginning with assignment target x",
+      "prefix": "x = ",
+      "suffix": "\n",
+      "response": "x == 1"
+    },
+    {
+      "name": "accepts expression beginning with long assignment target",
+      "prefix": "long_variable_name = ",
+      "suffix": "\n",
+      "response": "long_variable_name == 1"
+    },
+    {
+      "name": "accepts expression beginning with unspaced assignment target",
+      "prefix": "long_variable_name =",
+      "suffix": "\n",
+      "response": "long_variable_name == 1"
+    }
+  ],
+  "relatedContext": {
+    "name": "sends the same filtered, bounded related excerpts as next edit",
+    "root": "file:///workspace/project",
+    "activeFile": "active.py",
+    "prefix": "def run():\n    return ",
+    "suffix": "\n",
+    "open": {
+      "omitted.py": "CONFIG_EXCLUSION",
+      "ignored.py": "GIT_EXCLUSION",
+      "constants.py": "VALUE = 42\n",
+      "long.py": "AFTER_LIMIT",
+      "third.js": "const third = 3;\n",
+      "fourth.py": "FOURTH = 4\n",
+      "fifth.py": "FIFTH = 5\n",
+      "sixth.py": "OVER_FILE_LIMIT"
+    },
+    "excludedFile": "omitted.py",
+    "ignoredFile": "ignored.py",
+    "longFile": {
+      "path": "long.py",
+      "length": 8000,
+      "seed": "completion-related-excerpt"
+    },
+    "expectedRelatedPaths": ["constants.py", "long.py", "third.js", "fourth.py", "fifth.py"]
+  }
+}

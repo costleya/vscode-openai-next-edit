@@ -1,0 +1,12 @@
+{
+  "languageId": "javascriptreact",
+  "cases": [
+    {
+      "name": "recognizes a terminal marker after a private field in javascriptreact",
+      "prefix": "class Example { read() { return this.",
+      "suffix": "; } }",
+      "response": "#value<|fim_suffix|>",
+      "expected": "#value"
+    }
+  ]
+}

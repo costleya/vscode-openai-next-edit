@@ -1,0 +1,44 @@
+{
+  "languageId": "plaintext",
+  "insertions": [
+    {
+      "name": "inserts refusal wording as literal text",
+      "source": "Reply: ⟦I cannot help with that request.⟧\n"
+    }
+  ],
+  "cases": [
+    {
+      "name": "preserves a literal escape",
+      "prefix": "A literal escape is ",
+      "suffix": "\n}",
+      "response": "\\n"
+    },
+    {
+      "name": "preserves literal no-completion text in plaintext source",
+      "prefix": "The response was: ",
+      "suffix": "\n",
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "preserves repeated fields in plaintext",
+      "prefix": "example { recursive: ",
+      "suffix": ")",
+      "response": "{ recursive: true, mode: 0o700 }",
+      "status": "edit"
+    },
+    {
+      "name": "keeps guards for unsafe cursor-line echo",
+      "prefix": "console.l",
+      "suffix": "\n",
+      "response": "console.log(value);",
+      "expected": null
+    },
+    {
+      "name": "preserves repeated console call",
+      "prefix": "  console.log",
+      "suffix": "\n}",
+      "response": ".log(message);"
+    }
+  ]
+}

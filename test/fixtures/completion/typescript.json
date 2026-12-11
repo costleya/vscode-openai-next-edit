@@ -1,0 +1,1070 @@
+{
+  "languageId": "typescript",
+  "insertions": [
+    {
+      "name": "completes an assignment",
+      "source": "const result = ⟦items.length⟧;\n"
+    },
+    {
+      "name": "adds a return inside a function",
+      "source": "function greet() {\n  ⟦return \"hello\";⟧\n}\n"
+    },
+    {
+      "name": "inserts a declaration between functions",
+      "source": "function first() {}\n\n⟦const value = 1;\n\n⟧function second() {}\n"
+    },
+    {
+      "name": "inserts a call argument",
+      "source": "const value = call(⟦argument⟧);\n"
+    },
+    {
+      "name": "uses a UTF-16 offset after an emoji",
+      "source": "const emoji = \"😀\";\nconst x = ⟦42⟧;\n"
+    },
+    {
+      "name": "inserts a statement after a single character",
+      "source": "l⟦list.push(item)⟧\n"
+    },
+    {
+      "name": "inserts the returned member call in a cropped excerpt",
+      "source": "state.⟦state.get()⟧\n"
+    }
+  ],
+  "cases": [
+    {
+      "name": "repairs an escape after a shebang and preserves one in a template literal",
+      "prefix": "#!/usr/bin/env node\nfunction f() {\n  console.",
+      "suffix": "\n}",
+      "response": "log(value)}\\n  process.stdout.write(`value\\n`);",
+      "expected": "log(value)}\n  process.stdout.write(`value\\n`);"
+    },
+    {
+      "name": "restores escaped CRLF and LF as document line breaks",
+      "prefix": "console.",
+      "suffix": "\n}",
+      "response": "log(value);\\r\\n  reset();\\n  finish();",
+      "expected": "log(value);\n  reset();\n  finish();"
+    },
+    {
+      "name": "preserves an existing newline",
+      "prefix": "console.",
+      "suffix": "\n}",
+      "response": "log(value);\n  reset();"
+    },
+    {
+      "name": "preserves an escape in a quoted string",
+      "prefix": "console.",
+      "suffix": "\n}",
+      "response": "log(\"value\\n\");"
+    },
+    {
+      "name": "preserves an escape in a template literal",
+      "prefix": "console.",
+      "suffix": "\n}",
+      "response": "log(`value\\n`);"
+    },
+    {
+      "name": "preserves an escape in a line comment",
+      "prefix": "console.",
+      "suffix": "\n}",
+      "response": "log(value); // display \\n"
+    },
+    {
+      "name": "preserves an escape in a string opened before the cursor",
+      "prefix": "console.log(\"",
+      "suffix": "\n}",
+      "response": "value\\n\");"
+    },
+    {
+      "name": "restores an escaped newline between statements",
+      "prefix": "  ",
+      "suffix": "\n}",
+      "response": "start();\\n  finish();",
+      "expected": "start();\n  finish();"
+    },
+    {
+      "name": "recognizes an explicit no-edit response after a complete typescript function",
+      "prefix": "function done() {\n  return 1;\n}\n",
+      "response": "<|no_completion|>",
+      "expected": null,
+      "status": "no_edit",
+      "assertPrompt": true
+    },
+    {
+      "name": "keeps the legacy wrapper compatible for explicit no-edit",
+      "prefix": "const x = 1;\n",
+      "response": "<|no_completion|>",
+      "expected": null
+    },
+    {
+      "name": "rejects the literal no-completion response in a code expression",
+      "prefix": "const vitestArguments =\n    ",
+      "suffix": "\n  const command = cliArguments.shift();",
+      "response": "No completion.",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects the literal no-completion response after an inline assignment",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "response": "No completion.",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "preserves literal no-completion text in typescript string source",
+      "prefix": "const message = \"",
+      "suffix": "\";",
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "preserves literal no-completion text in typescript line comment",
+      "prefix": "// ",
+      "suffix": "\n",
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "preserves literal no-completion text in typescript block comment",
+      "prefix": "/* explanation: ",
+      "suffix": " */",
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "preserves literal no-completion text in typescript multiline line comment",
+      "prefix": "// comment =\n    ",
+      "suffix": "\n",
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "preserves literal no-completion text in typescript multiline block comment",
+      "prefix": "/* comment\n  value =\n    ",
+      "suffix": "\n*/",
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "preserves literal no-completion text in typescript template",
+      "prefix": "const value = `example\n  value =\n    ",
+      "suffix": "`",
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "rejects the no-completion phrase followed by a terminal FIM frame",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "response": "No completion.<|fim_suffix|>",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "preserves longer text that begins with the no-completion phrase",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "response": "No completion. More",
+      "status": "edit"
+    },
+    {
+      "name": "preserves literal no-completion text when the prefix is cropped",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "start": 100,
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "returns useful insertion text verbatim value",
+      "prefix": "const x = ",
+      "suffix": ";\n",
+      "response": "value",
+      "status": "edit"
+    },
+    {
+      "name": "returns useful insertion text verbatim multiline",
+      "prefix": "const x = ",
+      "suffix": ";\n",
+      "response": "first()\nsecond()",
+      "status": "edit"
+    },
+    {
+      "name": "returns useful insertion text verbatim quoted marker",
+      "prefix": "const x = ",
+      "suffix": ";\n",
+      "response": "\"<|no_completion|>\"",
+      "status": "edit"
+    },
+    {
+      "name": "recovers an exact object-field replay in typescript mkdir",
+      "prefix": "await mkdir(directory, { recursive: ",
+      "suffix": ");\n",
+      "response": "{ recursive: true, mode: 0o700 }",
+      "expected": "true, mode: 0o700 }",
+      "status": "edit"
+    },
+    {
+      "name": "recovers an exact object-field replay in typescript configure",
+      "prefix": "configure({ enabled: ",
+      "suffix": ");",
+      "response": "{ enabled: factory(), retries: 2 }",
+      "expected": "factory(), retries: 2 }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves a legitimate nested object when the suffix closes its parent",
+      "prefix": "configure({ settings: ",
+      "suffix": " });",
+      "response": "{ settings: true, mode: 1 }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves source text in an ambiguous string",
+      "prefix": "log(\"{ recursive: ",
+      "suffix": "\");",
+      "response": "{ recursive: true, mode: 0o700 }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves source text in an ambiguous line comment",
+      "prefix": "// example { recursive: ",
+      "suffix": "\n",
+      "response": "{ recursive: true, mode: 0o700 }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves source text in an ambiguous block comment",
+      "prefix": "/* example\ntext { recursive: ",
+      "suffix": "\n*/",
+      "response": "{ recursive: true, mode: 0o700 }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves source text in an ambiguous template",
+      "prefix": "const example = `example\ntext { recursive: ",
+      "suffix": "`",
+      "response": "{ recursive: true, mode: 0o700 }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves incomplete source in a string",
+      "prefix": "log(\"{ recursive: ",
+      "suffix": "\");",
+      "response": "{ recursive: true",
+      "status": "edit"
+    },
+    {
+      "name": "preserves incomplete source in a line comment",
+      "prefix": "// example { recursive: ",
+      "suffix": "\n",
+      "response": "{ recursive: true",
+      "status": "edit"
+    },
+    {
+      "name": "preserves incomplete source in a block comment",
+      "prefix": "/* example\ntext { recursive: ",
+      "suffix": "\n*/",
+      "response": "{ recursive: true",
+      "status": "edit"
+    },
+    {
+      "name": "ignores braces in a string when recovering an object replay",
+      "prefix": "configure({ label: ",
+      "suffix": ");",
+      "response": "{ label: \"}\", enabled: true }",
+      "expected": "\"}\", enabled: true }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves an ambiguous object completion without space",
+      "prefix": "configure({ enabled: ",
+      "suffix": ");",
+      "response": "{ enabled:true }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves an ambiguous object completion without closing parenthesis",
+      "prefix": "configure({ enabled: ",
+      "suffix": ";",
+      "response": "{ enabled: true }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves an ambiguous object completion with comment",
+      "prefix": "configure({ enabled: ",
+      "suffix": ");",
+      "response": "{ enabled: true /* explanation */ }",
+      "status": "edit"
+    },
+    {
+      "name": "preserves an ambiguous object completion with unfinished string",
+      "prefix": "configure({ enabled: ",
+      "suffix": ");",
+      "response": "{ enabled: \"unfinished }",
+      "status": "edit"
+    },
+    {
+      "name": "recovers an object field before a bracketed call suffix",
+      "prefix": "handlers[configure({ enabled: ",
+      "suffix": ")];",
+      "response": "{ enabled: true }",
+      "expected": "true }",
+      "status": "edit"
+    },
+    {
+      "name": "rejects a replay that duplicates the suffix before an existing comment",
+      "prefix": "configure({ enabled: ",
+      "suffix": "); // preserve\n",
+      "response": "{ enabled: true });",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects duplicated suffix object replay",
+      "prefix": "await mkdir(directory, { recursive: ",
+      "suffix": ");",
+      "response": "{ recursive: true, mode: 0o700 });",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects ambiguous object replay field only",
+      "prefix": "await mkdir(directory, { recursive: ",
+      "suffix": ");",
+      "response": "{ recursive:",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects ambiguous object replay incomplete value",
+      "prefix": "await mkdir(directory, { recursive: ",
+      "suffix": ");",
+      "response": "{ recursive: true",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects ambiguous object replay incomplete call",
+      "prefix": "await mkdir(directory, { recursive: ",
+      "suffix": ");",
+      "response": "{ recursive: factory( }",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "accepts nested test closures without mistaking them for the outer suffix (\"\\n\")",
+      "suffix": "});\n",
+      "requests": [
+        {
+          "prefix": "describe('buffer', () => {\n  it(\"rejects non-positive limits\", () => {\n    expect(() => new ByteRingBuffer(0)).toThrow(TypeError);\n",
+          "response": "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);\n  });\n"
+        },
+        {
+          "prefix": "describe('buffer', () => {\n  it(\"rejects non-positive limits\", () => {\n    expect(() => new ByteRingBuffer(0)).toThrow(TypeError);\n",
+          "response": "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);\n  });",
+          "expected": "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);\n  });\n"
+        },
+        {
+          "prefix": "describe('buffer', () => {\n  it(\"rejects non-positive limits\", () => {\n    expect(() => new ByteRingBuffer(0)).toThrow(TypeError);\n",
+          "response": "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);\n  });\n});\n",
+          "expected": null
+        },
+        {
+          "prefix": "describe('buffer', () => {\n  it(\"retains the tail of an oversized append\", () => {\n    const buffer = new ByteRingBuffer(3);\n    buffer.append(\"abcdef\");\n",
+          "response": "    expect(buffer.toBuffer().toString()).toBe(\"def\");\n  });\n"
+        },
+        {
+          "prefix": "describe('buffer', () => {\n  it(\"retains the tail of an oversized append\", () => {\n    const buffer = new ByteRingBuffer(3);\n    buffer.append(\"abcdef\");\n",
+          "response": "    expect(buffer.toBuffer().toString()).toBe(\"def\");\n  });",
+          "expected": "    expect(buffer.toBuffer().toString()).toBe(\"def\");\n  });\n"
+        },
+        {
+          "prefix": "describe('buffer', () => {\n  it(\"retains the tail of an oversized append\", () => {\n    const buffer = new ByteRingBuffer(3);\n    buffer.append(\"abcdef\");\n",
+          "response": "    expect(buffer.toBuffer().toString()).toBe(\"def\");\n  });\n});\n",
+          "expected": null
+        }
+      ]
+    },
+    {
+      "name": "accepts nested test closures without mistaking them for the outer suffix (\"\\r\\n\")",
+      "suffix": "});\r\n",
+      "requests": [
+        {
+          "prefix": "describe('buffer', () => {\r\n  it(\"rejects non-positive limits\", () => {\r\n    expect(() => new ByteRingBuffer(0)).toThrow(TypeError);\r\n",
+          "response": "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);\r\n  });\r\n"
+        },
+        {
+          "prefix": "describe('buffer', () => {\r\n  it(\"rejects non-positive limits\", () => {\r\n    expect(() => new ByteRingBuffer(0)).toThrow(TypeError);\r\n",
+          "response": "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);\r\n  });",
+          "expected": "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);\r\n  });\r\n"
+        },
+        {
+          "prefix": "describe('buffer', () => {\r\n  it(\"rejects non-positive limits\", () => {\r\n    expect(() => new ByteRingBuffer(0)).toThrow(TypeError);\r\n",
+          "response": "    expect(() => new ByteRingBuffer(-1)).toThrow(TypeError);\r\n  });\r\n});\r\n",
+          "expected": null
+        },
+        {
+          "prefix": "describe('buffer', () => {\r\n  it(\"retains the tail of an oversized append\", () => {\r\n    const buffer = new ByteRingBuffer(3);\r\n    buffer.append(\"abcdef\");\r\n",
+          "response": "    expect(buffer.toBuffer().toString()).toBe(\"def\");\r\n  });\r\n"
+        },
+        {
+          "prefix": "describe('buffer', () => {\r\n  it(\"retains the tail of an oversized append\", () => {\r\n    const buffer = new ByteRingBuffer(3);\r\n    buffer.append(\"abcdef\");\r\n",
+          "response": "    expect(buffer.toBuffer().toString()).toBe(\"def\");\r\n  });",
+          "expected": "    expect(buffer.toBuffer().toString()).toBe(\"def\");\r\n  });\r\n"
+        },
+        {
+          "prefix": "describe('buffer', () => {\r\n  it(\"retains the tail of an oversized append\", () => {\r\n    const buffer = new ByteRingBuffer(3);\r\n    buffer.append(\"abcdef\");\r\n",
+          "response": "    expect(buffer.toBuffer().toString()).toBe(\"def\");\r\n  });\r\n});\r\n",
+          "expected": null
+        }
+      ]
+    },
+    {
+      "name": "rejects an indented echo of the only existing closer (bare call)",
+      "prefix": "describe('buffer', () => {\n",
+      "suffix": "});\n",
+      "response": "  });\n",
+      "expected": null
+    },
+    {
+      "name": "rejects an indented echo of the only existing closer (argument)",
+      "prefix": "call(\n",
+      "suffix": ");\n",
+      "response": "  argument\n  );\n",
+      "expected": null
+    },
+    {
+      "name": "rejects an indented echo of the only existing closer (prior block)",
+      "prefix": "describe('buffer', () => {\n  if (ready) { run(); }\n",
+      "suffix": "});\n",
+      "response": "  });\n",
+      "expected": null
+    },
+    {
+      "name": "rejects an indented echo of the only existing closer (line comment)",
+      "prefix": "describe('buffer', () => {\n  // Prepare the call(\n",
+      "suffix": "});\n",
+      "response": "  });\n",
+      "expected": null
+    },
+    {
+      "name": "rejects an indented echo of the only existing closer (block comment)",
+      "prefix": "describe('buffer', () => {\n  /* fake (\n     { */\n",
+      "suffix": "});\n",
+      "response": "  });\n",
+      "expected": null
+    },
+    {
+      "name": "rejects an indented echo of the only existing closer (template literal)",
+      "prefix": "describe('buffer', () => {\n  const s = `fake (\n    {`;\n",
+      "suffix": "});\n",
+      "response": "  });\n",
+      "expected": null
+    },
+    {
+      "name": "separates a nested closer from an indented outer suffix",
+      "prefix": "describe('outer', () => {\n  it('inner', () => {\n",
+      "suffix": "  });\n",
+      "response": "    expect(value).toBe(true);\n    });",
+      "expected": "    expect(value).toBe(true);\n    });\n"
+    },
+    {
+      "name": "accepts a nested call closer before the outer call closer",
+      "prefix": "outer(\n  inner(\n",
+      "suffix": ");\n",
+      "response": "    value\n  );\n"
+    },
+    {
+      "name": "accepts a nested closer after unrelated closed comments and template literals",
+      "prefix": "/* License */\nconst label = `ready`;\ndescribe('outer', () => {\n  it('inner', () => {\n",
+      "suffix": "});\n",
+      "response": "    expect(label).toBe('ready');\n  });\n"
+    },
+    {
+      "name": "recognizes nested parenthesized calls after a completed call",
+      "prefix": "done();\nouter(\n  inner(\n",
+      "suffix": ");\n",
+      "response": "    value\n  );\n"
+    },
+    {
+      "name": "recognizes nested brackets after an unrelated unmatched closer",
+      "prefix": "]\nouter[[\n  inner[[\n",
+      "suffix": "]];\n",
+      "response": "    value\n  ]];\n"
+    },
+    {
+      "name": "recognizes inner closer indentation already present at the cursor",
+      "prefix": "describe('outer', () => {\n  it('inner', () => {\n  ",
+      "suffix": "});\n",
+      "response": "});\n"
+    },
+    {
+      "name": "removes a standalone terminal FIM suffix marker from useful code (\"\\n\")",
+      "prefix": "function load() {\n    ",
+      "suffix": "\n}",
+      "response": "return vitestNode;\n<|fim_suffix|>",
+      "expected": "return vitestNode;"
+    },
+    {
+      "name": "removes a standalone terminal FIM suffix marker from useful code (\"\\r\\n\")",
+      "prefix": "function load() {\r\n    ",
+      "suffix": "\r\n}",
+      "response": "return vitestNode;\r\n<|fim_suffix|>",
+      "expected": "return vitestNode;"
+    },
+    {
+      "name": "removes an inline terminal FIM suffix marker after useful code",
+      "prefix": "if (!record.identity) {\n    ",
+      "suffix": "\n  }",
+      "response": "throw new Error(\"Cannot safely verify daemon identity for forced cleanup.\");<|fim_suffix|>",
+      "expected": "throw new Error(\"Cannot safely verify daemon identity for forced cleanup.\");"
+    },
+    {
+      "name": "rejects FIM control output without useful code (single marker)",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "response": "<|fim_suffix|>",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects FIM control output without useful code (leading whitespace)",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "response": " \n<|fim_suffix|>",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects FIM control output without useful code (repeated marker)",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "response": "<|fim_suffix|>\n<|fim_suffix|>",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "preserves a FIM marker inside a source string",
+      "prefix": "const marker = ",
+      "suffix": ";",
+      "response": "\"<|fim_suffix|>\""
+    },
+    {
+      "name": "cleans a terminal marker while preserving one inside the source",
+      "prefix": "const marker = ",
+      "suffix": ";",
+      "response": "\"<|fim_suffix|>\"<|fim_suffix|>",
+      "expected": "\"<|fim_suffix|>\""
+    },
+    {
+      "name": "recognizes a terminal marker after a regex containing a quote",
+      "prefix": "const r = /\"/; const value = ",
+      "suffix": "\n",
+      "response": "42;<|fim_suffix|>",
+      "expected": "42;"
+    },
+    {
+      "name": "recognizes a terminal marker after a returned regex containing a quote",
+      "prefix": "function pattern() { return ",
+      "suffix": "\n}",
+      "response": "/\"/;<|fim_suffix|>",
+      "expected": "/\"/;"
+    },
+    {
+      "name": "recognizes a terminal marker after an unfinished string on an earlier line",
+      "prefix": "const unfinished = \"oops\nconst value = ",
+      "suffix": ";",
+      "response": "42<|fim_suffix|>",
+      "expected": "42"
+    },
+    {
+      "name": "removes terminal framing after source containing slash: \"/\"",
+      "suffix": "\n",
+      "response": "/<|fim_suffix|>",
+      "expected": "/"
+    },
+    {
+      "name": "removes terminal framing after source containing slash: \"value / divisor\"",
+      "suffix": "\n",
+      "response": "value / divisor<|fim_suffix|>",
+      "expected": "value / divisor"
+    },
+    {
+      "name": "removes terminal framing after source containing slash: \"value = /unfinished\"",
+      "suffix": "\n",
+      "response": "value = /unfinished<|fim_suffix|>",
+      "expected": "value = /unfinished"
+    },
+    {
+      "name": "preserves a marker inside a regex literal (without a terminal marker)",
+      "prefix": "const pattern = ",
+      "suffix": ";",
+      "response": "/<|fim_suffix|>/"
+    },
+    {
+      "name": "preserves a marker inside a regex literal (with a terminal marker)",
+      "prefix": "const pattern = ",
+      "suffix": ";",
+      "response": "/<|fim_suffix|>/<|fim_suffix|>",
+      "expected": "/<|fim_suffix|>/"
+    },
+    {
+      "name": "preserves multiple markers in a regex before a terminal marker",
+      "prefix": "const pattern = ",
+      "suffix": ";",
+      "response": "/<|fim_suffix|><|fim_suffix|>/<|fim_suffix|>",
+      "expected": "/<|fim_suffix|><|fim_suffix|>/"
+    },
+    {
+      "name": "recognizes a terminal marker after a private field in typescript",
+      "prefix": "class Example { read() { return this.",
+      "suffix": "; } }",
+      "response": "#value<|fim_suffix|>",
+      "expected": "#value"
+    },
+    {
+      "name": "preserves markers in source comments and removes the trailing control token (block comment)",
+      "prefix": "const result = ",
+      "suffix": ";",
+      "response": "/* <|fim_suffix|> */ value<|fim_suffix|>",
+      "expected": "/* <|fim_suffix|> */ value"
+    },
+    {
+      "name": "preserves markers in source comments and removes the trailing control token (quoted block comment)",
+      "prefix": "const result = ",
+      "suffix": ";",
+      "response": "/* quoted ' text <|fim_suffix|> */ value<|fim_suffix|>",
+      "expected": "/* quoted ' text <|fim_suffix|> */ value"
+    },
+    {
+      "name": "preserves markers in source comments and removes the trailing control token (line comment)",
+      "prefix": "const result = ",
+      "suffix": ";",
+      "response": "// <|fim_suffix|>\nvalue<|fim_suffix|>",
+      "expected": "// <|fim_suffix|>\nvalue"
+    },
+    {
+      "name": "preserves a standalone marker line inside a multiline source string (\"\\n\")",
+      "prefix": "const marker = ",
+      "suffix": ";",
+      "eol": "\n",
+      "response": "`before\n<|fim_suffix|>\nafter`"
+    },
+    {
+      "name": "preserves a marker in a continued quoted string (\"\\n\")",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "eol": "\n",
+      "response": "\"before\\\n<|fim_suffix|>after\"<|fim_suffix|>",
+      "expected": "\"before\\\n<|fim_suffix|>after\""
+    },
+    {
+      "name": "preserves a standalone marker line inside a multiline source string (\"\\r\\n\")",
+      "prefix": "const marker = ",
+      "suffix": ";",
+      "eol": "\r\n",
+      "response": "`before\r\n<|fim_suffix|>\r\nafter`"
+    },
+    {
+      "name": "preserves a marker in a continued quoted string (\"\\r\\n\")",
+      "prefix": "const value = ",
+      "suffix": ";",
+      "eol": "\r\n",
+      "response": "\"before\\\r\n<|fim_suffix|>after\"<|fim_suffix|>",
+      "expected": "\"before\\\r\n<|fim_suffix|>after\""
+    },
+    {
+      "name": "rejects a FIM control frame followed by more source: \"<|fim_suffix|>\\nreturn value;\"",
+      "prefix": "function f() {\n  ",
+      "suffix": "\n}",
+      "response": "<|fim_suffix|>\nreturn value;",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects a FIM control frame followed by more source: \"return first;\\n<|fim_suffix|>\\nreturn second;\"",
+      "prefix": "function f() {\n  ",
+      "suffix": "\n}",
+      "response": "return first;\n<|fim_suffix|>\nreturn second;",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "rejects a FIM control frame followed by more source: \"return first;<|fim_suffix|>return second;\"",
+      "prefix": "function f() {\n  ",
+      "suffix": "\n}",
+      "response": "return first;<|fim_suffix|>return second;",
+      "expected": null,
+      "status": "invalid"
+    },
+    {
+      "name": "recovers a replayed cursor-line member prefix (indented)",
+      "prefix": "  process.log",
+      "suffix": "\n",
+      "start": 100,
+      "response": "process.log(value);",
+      "expected": "(value);"
+    },
+    {
+      "name": "recovers a replayed cursor-line member prefix (partial)",
+      "prefix": "console.l",
+      "suffix": "\n",
+      "start": 100,
+      "response": "console.log(value);",
+      "expected": "og(value);"
+    },
+    {
+      "name": "recovers a replayed cursor-line member prefix (short)",
+      "prefix": "a.b",
+      "suffix": "\n",
+      "start": 100,
+      "response": "a.b(value)",
+      "expected": "(value)"
+    },
+    {
+      "name": "recovers a replayed cursor-line member prefix (indent replayed)",
+      "prefix": "  process.log",
+      "suffix": "\n",
+      "start": 100,
+      "response": "  process.log(value);",
+      "expected": "(value);"
+    },
+    {
+      "name": "keeps guards for unsafe cursor-line echo (indent)",
+      "prefix": "  process.log",
+      "suffix": "\n",
+      "response": " process.log(value);",
+      "expected": null
+    },
+    {
+      "name": "keeps guards for unsafe cursor-line echo (identical)",
+      "prefix": "console.l",
+      "suffix": "\n",
+      "response": "console.l",
+      "expected": null
+    },
+    {
+      "name": "keeps guards for unsafe cursor-line echo (suffix)",
+      "prefix": "report.log(",
+      "suffix": ");",
+      "response": "report.log(value);",
+      "expected": null
+    },
+    {
+      "name": "keeps guards for unsafe cursor-line echo (partial suffix)",
+      "prefix": "report.log(",
+      "suffix": ");",
+      "response": "report.log(value)",
+      "expected": null
+    },
+    {
+      "name": "rejects an earlier function replayed into a member name (LF)",
+      "prefix": "async function snapshot(command: ParsedCommand) {\n  const name = validateName(command.name);\n  const response = await loadSnapshot(name);\n  process.st",
+      "suffix": "\n}\nexport const tail = 0;\n",
+      "requests": [
+        {
+          "response": "async function snapshot(command: ParsedCommand) {\n  const name = validateName(command.name);\n  const response = await loadSnapshot(name);",
+          "expected": null
+        },
+        {
+          "response": "dout.write(response.snapshot);"
+        }
+      ]
+    },
+    {
+      "name": "rejects an earlier function replayed into a member name (CRLF)",
+      "prefix": "async function snapshot(command: ParsedCommand) {\r\n  const name = validateName(command.name);\r\n  const response = await loadSnapshot(name);\r\n  process.st",
+      "suffix": "\r\n}\r\nexport const tail = 0;\r\n",
+      "requests": [
+        {
+          "response": "async function snapshot(command: ParsedCommand) {\r\n  const name = validateName(command.name);\r\n  const response = await loadSnapshot(name);",
+          "expected": null
+        },
+        {
+          "response": "dout.write(response.snapshot);"
+        }
+      ]
+    },
+    {
+      "name": "rejects a copied block after message fragment",
+      "prefix": "function snapshot() {\n  const response = await loadSnapshot(name);\n  if (!response) throw new Error('Missing snapshot');\n  process.stdout.write(JSON.stringify(response));\n  console.log(message);\n  c",
+      "suffix": "\n}",
+      "requests": [
+        {
+          "response": "message\");\n  console.log(message);\n  const response = await loadSnapshot(name);\n  if (!response) throw new Error('Missing snapshot');\n  process.stdout.write(JSON.stringify(response));",
+          "expected": null
+        },
+        {
+          "response": "onsole.log(message);\n  reportResult(response);\n  finishSnapshot();"
+        }
+      ]
+    },
+    {
+      "name": "rejects a copied block after console fragment",
+      "prefix": "function snapshot() {\n  const response = await loadSnapshot(name);\n  if (!response) throw new Error('Missing snapshot');\n  process.stdout.write(JSON.stringify(response));\n  console.log(message);\n  c",
+      "suffix": "\n}",
+      "requests": [
+        {
+          "response": "onsole.log(message);\n  console.log(message);\n  const response = await loadSnapshot(name);\n  if (!response) throw new Error('Missing snapshot');\n  process.stdout.write(JSON.stringify(response));",
+          "expected": null
+        },
+        {
+          "response": "onsole.log(message);\n  reportResult(response);\n  finishSnapshot();"
+        }
+      ]
+    },
+    {
+      "name": "rejects a copied block after call fragment",
+      "prefix": "function snapshot() {\n  const response = await loadSnapshot(name);\n  if (!response) throw new Error('Missing snapshot');\n  process.stdout.write(JSON.stringify(response));\n  console.log(message);\n  c",
+      "suffix": "\n}",
+      "requests": [
+        {
+          "response": "(message);\n  console.log(message);\n  const response = await loadSnapshot(name);\n  if (!response) throw new Error('Missing snapshot');\n  process.stdout.write(JSON.stringify(response));",
+          "expected": null
+        },
+        {
+          "response": "onsole.log(message);\n  reportResult(response);\n  finishSnapshot();"
+        }
+      ]
+    },
+    {
+      "name": "handles leading dot after process",
+      "prefix": "  process.",
+      "suffix": "}",
+      "response": ".stdout.write(value);\n",
+      "expected": "stdout.write(value);\n"
+    },
+    {
+      "name": "handles leading dot after closed template",
+      "prefix": "const message = `hello ${JSON.stringify({ status: state })}\n\"quoted\"`;\n  process.",
+      "suffix": "}",
+      "response": ".stdout.write(value);\n",
+      "expected": "stdout.write(value);\n"
+    },
+    {
+      "name": "handles leading dot in open template",
+      "prefix": "const message = `open\n  process.",
+      "suffix": "}",
+      "response": ".stdout.write(value);\n"
+    },
+    {
+      "name": "handles leading dot in open template expression",
+      "prefix": "const message = `open ${\"}\"}\n  process.",
+      "suffix": "}",
+      "response": ".stdout.write(value);\n"
+    },
+    {
+      "name": "handles leading dot after number",
+      "prefix": "  42.",
+      "suffix": "}",
+      "response": ".stdout.write(value);\n"
+    },
+    {
+      "name": "handles leading dot in nonzero excerpt",
+      "prefix": "  process.",
+      "suffix": "}",
+      "start": 100,
+      "response": ".stdout.write(value);\n"
+    },
+    {
+      "name": "normalizes repeated console call after log",
+      "prefix": "  console.log",
+      "suffix": "\n}",
+      "response": ".log(response.snapshot);",
+      "expected": "(response.snapshot);"
+    },
+    {
+      "name": "normalizes repeated console call after l",
+      "prefix": "  console.l",
+      "suffix": "\n}",
+      "response": "og.log(response.snapshot);",
+      "expected": "og(response.snapshot);"
+    },
+    {
+      "name": "normalizes repeated console call after lo",
+      "prefix": "  console.lo",
+      "suffix": "\n}",
+      "response": "g.log(message);",
+      "expected": "g(message);"
+    },
+    {
+      "name": "normalizes repeated console call after lo and dot",
+      "prefix": "  console.lo",
+      "suffix": "\n}",
+      "response": ".log(message);",
+      "expected": "g(message);"
+    },
+    {
+      "name": "normalizes repeated console call after dot",
+      "prefix": "  console.",
+      "suffix": "\n}",
+      "response": "log.log(message);",
+      "expected": "log(message);"
+    },
+    {
+      "name": "preserves different console member",
+      "prefix": "  console.i",
+      "suffix": "\n}",
+      "response": ".log(message);"
+    },
+    {
+      "name": "preserves longer console member",
+      "prefix": "  console.l",
+      "suffix": "\n}",
+      "response": "oger.log(message);"
+    },
+    {
+      "name": "preserves logger member continuation",
+      "prefix": "  logger.l",
+      "suffix": "\n}",
+      "response": "og.log(message);"
+    },
+    {
+      "name": "preserves value member continuation",
+      "prefix": "  value",
+      "suffix": "\n}",
+      "response": ".log(message);"
+    },
+    {
+      "name": "preserves logger log call",
+      "prefix": "  logger.log",
+      "suffix": "\n}",
+      "response": ".log(message);"
+    },
+    {
+      "name": "preserves logLevel member",
+      "prefix": "  console.log",
+      "suffix": "\n}",
+      "response": ".logLevel"
+    },
+    {
+      "name": "preserves call member",
+      "prefix": "  console.log",
+      "suffix": "\n}",
+      "response": ".call(console, message);"
+    },
+    {
+      "name": "preserves console call in template",
+      "prefix": "`template\n  console.log",
+      "suffix": "\n}",
+      "response": ".log(message);"
+    },
+    {
+      "name": "uses document CRLF and checks duplicated suffix after repair",
+      "prefix": "function f() {\r\n  console.",
+      "suffix": "\r\n  finish();\r\n}",
+      "eol": "\r\n",
+      "requests": [
+        {
+          "response": "log(value);\\n  reset();",
+          "expected": "log(value);\r\n  reset();"
+        },
+        {
+          "response": "log(value);\\n  finish();",
+          "expected": null
+        }
+      ]
+    },
+    {
+      "name": "rejects a repeated prefix line and partial suffix",
+      "prefix": "function f() {\n  const value = ",
+      "suffix": ");\n  return value;\n}",
+      "requests": [
+        {
+          "response": "  const value = 42",
+          "expected": null
+        },
+        {
+          "response": "calculate()\n  return value;",
+          "expected": null
+        }
+      ]
+    },
+    {
+      "name": "rejects a duplicated semicolon before an existing suffix",
+      "prefix": "const x = ",
+      "suffix": ";\n",
+      "response": "42;",
+      "expected": null
+    },
+    {
+      "name": "accepts an operator continuation",
+      "prefix": "const predicate = (x: number) =",
+      "suffix": "\n",
+      "response": "> x > 0;"
+    },
+    {
+      "name": "accepts expression beginning with assignment target f",
+      "prefix": "f = ",
+      "suffix": ";\n",
+      "response": "f => f + 1"
+    },
+    {
+      "name": "accepts expression beginning with long assignment target",
+      "prefix": "longVariableName =",
+      "suffix": ";\n",
+      "response": "longVariableName => longVariableName + 1"
+    },
+    {
+      "name": "uses explicit CRLF for newline-free excerpt",
+      "prefix": "function f() {",
+      "suffix": "}",
+      "eol": "\r\n",
+      "requests": [
+        {
+          "response": "\r\n  return 1;\r\n"
+        },
+        {
+          "response": "\n  return 1;\n",
+          "expected": null
+        }
+      ]
+    },
+    {
+      "name": "uses explicit LF when excerpt contains CRLF",
+      "prefix": "// old\r\nfunction f() {",
+      "suffix": "}",
+      "eol": "\n",
+      "requests": [
+        {
+          "response": "\n  return 1;\n"
+        },
+        {
+          "response": "\r\n  return 1;\r\n",
+          "expected": null
+        }
+      ]
+    },
+    {
+      "name": "rejects echoed context and duplicated suffix",
+      "prefix": "const value = ",
+      "suffix": ";\nnext();\n",
+      "requests": [
+        {
+          "response": "const value = 42",
+          "expected": null
+        },
+        {
+          "response": "42;\nnext();\n",
+          "expected": null
+        },
+        {
+          "prefix": "",
+          "suffix": "tail();\n",
+          "response": "tail();\n",
+          "expected": null
+        }
+      ]
+    },
+    {
+      "name": "rejects a fenced TypeScript completion",
+      "prefix": "const x = ",
+      "suffix": ";",
+      "response": "```typescript\n42\n```",
+      "expected": null
+    }
+  ]
+}

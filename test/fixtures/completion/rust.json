@@ -1,0 +1,27 @@
+{
+  "languageId": "rust",
+  "cases": [
+    {
+      "name": "recovers an exact object-field replay in rust",
+      "prefix": "configure(Options { enabled: ",
+      "suffix": ");",
+      "response": "{ enabled: true, retries: 2 }",
+      "expected": "true, retries: 2 }",
+      "status": "edit"
+    },
+    {
+      "name": "recovers a replayed cursor-line member prefix",
+      "prefix": "values.pu",
+      "suffix": "\n",
+      "start": 100,
+      "response": "values.push(value);",
+      "expected": "sh(value);"
+    },
+    {
+      "name": "handles leading dot after process",
+      "prefix": "  process.",
+      "suffix": "}",
+      "response": ".stdout.write(value);\n"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "languageId": "sql",
+  "cases": [
+    {
+      "name": "preserves literal no-completion text in sql source",
+      "prefix": "-- ",
+      "suffix": "\n",
+      "response": "No completion.",
+      "status": "edit"
+    }
+  ]
+}

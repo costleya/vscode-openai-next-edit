@@ -1,0 +1,12 @@
+{
+  "languageId": "markdown",
+  "cases": [
+    {
+      "name": "preserves literal no-completion text in markdown source",
+      "prefix": "The response was: ",
+      "suffix": "\n",
+      "response": "No completion.",
+      "status": "edit"
+    }
+  ]
+}

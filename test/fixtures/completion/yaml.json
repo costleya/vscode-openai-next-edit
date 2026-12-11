@@ -1,0 +1,12 @@
+{
+  "languageId": "yaml",
+  "cases": [
+    {
+      "name": "preserves literal no-completion text in yaml source",
+      "prefix": "message: ",
+      "suffix": "\n",
+      "response": "No completion.",
+      "status": "edit"
+    }
+  ]
+}

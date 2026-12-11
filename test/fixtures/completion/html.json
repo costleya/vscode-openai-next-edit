@@ -1,0 +1,12 @@
+{
+  "languageId": "html",
+  "cases": [
+    {
+      "name": "preserves literal no-completion text in html source",
+      "prefix": "<p>",
+      "suffix": "</p>",
+      "response": "No completion.",
+      "status": "edit"
+    }
+  ]
+}

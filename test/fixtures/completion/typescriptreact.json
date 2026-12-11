@@ -1,0 +1,19 @@
+{
+  "languageId": "typescriptreact",
+  "cases": [
+    {
+      "name": "preserves literal no-completion text in typescriptreact source",
+      "prefix": "const view = <p>",
+      "suffix": "</p>;",
+      "response": "No completion.",
+      "status": "edit"
+    },
+    {
+      "name": "recognizes a terminal marker after a private field in typescriptreact",
+      "prefix": "class Example { read() { return this.",
+      "suffix": "; } }",
+      "response": "#value<|fim_suffix|>",
+      "expected": "#value"
+    }
+  ]
+}
