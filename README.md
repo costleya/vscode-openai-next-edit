@@ -58,7 +58,7 @@ are disabled in those UI contexts, but automatic requests can still run there.
 
 ## Development
 
-Use Node.js 24 and pnpm 12.8.1.
+Use Node.js 26 and pnpm 12.8.1.
 
 ```sh
 vp install --frozen-lockfile

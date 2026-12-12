@@ -6,8 +6,8 @@ specialist agents. Run setup once per checkout on macOS.
 1. Install and enable s-obvious-dev-plugins from a configured Codex
    marketplace. The plugin currently has a personal local registration.
    Contributors installing remotely need access to a configured shared
-   marketplace source for the plugin. Check that Homebrew, Node.js 24 or
-   later, Git, pnpm, and uv are available.
+   marketplace source for the plugin. Check that Homebrew, Node.js 26,
+   Git, pnpm, and uv are available.
 2. Open the checkout in a fresh Codex session and invoke
    `$s-obvious-dev-setup` for this repository. The setup skill uses the
    installed plugin, previews the changes, and applies repository setup. It

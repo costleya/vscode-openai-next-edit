@@ -1,6 +1,6 @@
 # Install dependencies
 
-Use Node.js 24.
+Use Node.js 26.
 Install the Vite+ CLI using its [installation guide](https://viteplus.dev/guide/).
 The project declares pnpm `12.8.1` in `package.json`.
 

@@ -30,7 +30,7 @@ No release limits or installed-editor results have been established by the fixtu
 
 ## Runner and adapter
 
-Use Node 24. The runner imports a dataset and an adapter by path and writes a JSON report. Settings are optional JSON adapter configuration. Set `temperature` to `cold` or `warm` and `anticipation` to `off` or `on` to label the run. The adapter must implement the labeled behavior. The runner carries these labels even if the attempt times out. Supply credentials through the editor's settings or inherited environment and keep them out of the benchmark settings file.
+Use Node 26. The runner imports a dataset and an adapter by path and writes a JSON report. Settings are optional JSON adapter configuration. Set `temperature` to `cold` or `warm` and `anticipation` to `off` or `on` to label the run. The adapter must implement the labeled behavior. The runner carries these labels even if the attempt times out. Supply credentials through the editor's settings or inherited environment and keep them out of the benchmark settings file.
 
 Choose a fresh, unique output path for each run. The runner reserves it before loading the adapter and fails if the path already exists or cannot be created. A failed run may leave an empty or partial report at that path.
 The runner rejects unknown or repeated options and requires settings to be a JSON object. If an adapter does not settle after abort, the CLI saves the partial report and exits with a failure status.
@@ -97,7 +97,7 @@ product safety evidence.
 
 Use the comparison command to run the same synthetic cases and repetitions
 through foreground suggestion generation with two model IDs or two prompt
-revisions. Run it from the repository root with Node 24. The default
+revisions. Run it from the repository root with Node 26. The default
 transport supplies offline responses after the production provider has
 serialized its request.
 
