@@ -305,6 +305,7 @@ import { generateNextEdit } from "../../../src/edits/index";
       variant,
       text,
       status,
+      reason,
       expected,
       replacement,
       finalText,
@@ -328,6 +329,7 @@ import { generateNextEdit } from "../../../src/edits/index";
       };
       const result = await generateNextEdit({ snapshot, context, history: [] }, provider);
       assert.equal(result.status, status, variant);
+      if (status === "suppressed") assert.deepEqual(result, { status, reason }, variant);
       if (status === "edit") {
         if (result.status !== "edit") throw new Error(`Expected edit result: ${variant}`);
         assert.equal(result.edit.expectedText, expected, variant);
@@ -344,7 +346,7 @@ import { generateNextEdit } from "../../../src/edits/index";
           assert.equal(defaultCursor, finalText.indexOf(cursorBefore), variant);
         }
       }
-      process.stdout.write(`${variant}: ${status}\n`);
+      process.stdout.write(`${variant}: ${reason ? `${status} (${reason})` : status}\n`);
     }
   } finally {
     provider.dispose();

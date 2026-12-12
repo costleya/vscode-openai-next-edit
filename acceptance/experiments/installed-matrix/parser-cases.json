@@ -59,11 +59,8 @@
     {
       "variant": "deletion",
       "text": "function example(value: number) {\n    console.log(value);\n    console.debug(value);\n    return value;\n}\n",
-      "status": "edit",
-      "expected": "    console.log(value);\n    console.debug(value);\n",
-      "replacement": "",
-      "finalText": "function example(value: number) {\n    return value;\n}\n",
-      "cursorBefore": "    return value;"
+      "status": "suppressed",
+      "reason": "destructive"
     },
     {
       "variant": "multilineReplacement",

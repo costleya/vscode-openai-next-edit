@@ -131,12 +131,12 @@ target, UTF-16 offset 34 (zero-based line 1, character 0).
 No document bytes should change before acceptance.
 
 For provider parsing use **Matrix: Start Transport Mode**, then Prepare the
-same case in the transport session. Require an
-observed next-edit routing contract and successful validation. These responses
-are next-edit JSON and cannot serve as continuation positive controls. If the
-route differs, record that limitation and use the controlled editor-mode path
-for preview inspection. Follow the existing focus and scenario-isolation gates.
-Do not infer readability from callback completion.
+same case in the transport session. Verify the next-edit routing contract.
+The validator suppresses the two-line `deletion` payload with reason
+`destructive` and accepts the `multilineReplacement` payload. Use editor mode
+to inspect the controlled deletion preview or if the observed route differs.
+Follow the existing focus and scenario-isolation gates and inspect readability
+in the editor.
 
 ### deletion
 
@@ -192,9 +192,12 @@ Acceptance leaves a collapsed selection at UTF-16 offset 274
 the full preview at a narrow editor width and verify indentation, blank line
 and long-line readability. Undo must restore the single original return line.
 
-The finite parser check in this README validates the actual provider envelope
-and next-edit parser for both payloads and checks the resulting document and
-default cursor. It does not establish native editor rendering or undo behavior.
+The finite parser check verifies destructive suppression for `deletion` and
+checks the validated `multilineReplacement` edit and resulting document. The
+finite configuration check verifies the controlled editor deletion's range and
+resulting document against the synthetic fixture. Both checks calculate the
+expected default cursor position. Use the installed editor to verify rendering,
+cursor placement after acceptance and undo behavior.
 
 ## Scrollable multiline insertion input (#30 correction)
 

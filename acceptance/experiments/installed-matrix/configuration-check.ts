@@ -439,6 +439,7 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
       end: Position;
     };
     const preparedCursor = preparedText.indexOf(editorScenarios.variants.deletion.cursorMarker);
+    assert.equal(preparedCursor, 34);
     assert.equal(activeTextEditor.document.offsetAt(selection.active), preparedCursor);
     assert.equal(activeTextEditor.document.offsetAt(selection.start), preparedCursor);
     assert.equal(activeTextEditor.document.offsetAt(selection.end), preparedCursor);
@@ -459,15 +460,18 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
     };
     const deletionResult = await controlledEditorResult();
     assert.ok(deletionResult);
-    const deletionAnchor = editorScenarios.anchoredEdits.deletion.anchor;
-    assert.deepEqual(
-      { ...deletionResult },
-      {
-        start: preparedText.indexOf(deletionAnchor),
-        end: preparedText.indexOf(deletionAnchor) + deletionAnchor.length,
-        text: editorScenarios.anchoredEdits.deletion.text,
-      },
+    assert.deepEqual({ ...deletionResult }, { start: 34, end: 84, text: "" });
+    const { start, end, text } = deletionResult;
+    assert.equal(
+      preparedText.slice(start, end),
+      "    console.log(value);\n    console.debug(value);\n",
     );
+    const appliedText = preparedText.slice(0, start) + text + preparedText.slice(end);
+    assert.equal(appliedText, "function example(value: number) {\n    return value;\n}\n");
+    assert.deepEqual(makeDocument(preparedUri, appliedText).positionAt(start + text.length), {
+      line: 1,
+      character: 0,
+    });
 
     choice = "call";
     await commands.get("nextEditMatrix.result")!();
