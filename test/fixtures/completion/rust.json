@@ -2,6 +2,27 @@
   "languageId": "rust",
   "cases": [
     {
+      "name": "completes only the selected member between Rust namespace separators",
+      "prefix": "fn main() {\n    let counts = std::collections::HashM",
+      "suffix": "::new();\n}\n",
+      "allowedPrefixes": ["ap"],
+      "requests": [
+        {
+          "response": "ap",
+          "status": "edit",
+          "assertPrompt": true
+        },
+        {
+          "response": "ultimap",
+          "status": "suppressed"
+        },
+        {
+          "response": "apEntry",
+          "status": "suppressed"
+        }
+      ]
+    },
+    {
       "name": "recovers an exact object-field replay in rust",
       "prefix": "configure(Options { enabled: ",
       "suffix": ");",

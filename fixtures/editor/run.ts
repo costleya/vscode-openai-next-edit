@@ -6,6 +6,7 @@ import { withFixtureSetup } from "./checks/fixture-setup.js";
 import { runSessionFixture } from "./checks/session-fixture.js";
 import { runFimFixture } from "./checks/fim-fixture.js";
 import { nativeInlineArtifact } from "./checks/native-inline-trace.js";
+import { runIntelliSenseShortlist } from "./checks/shortlist-fixture.js";
 
 export async function run(): Promise<void> {
   const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -40,6 +41,7 @@ export async function run(): Promise<void> {
         };
       }
       const requests = process.env.NEXT_EDIT_FIM_ONLY === "1" ? 0 : await runSessionFixture(setup);
+      await runIntelliSenseShortlist(setup);
       return runFimFixture(setup, requests);
     });
   } catch (error) {

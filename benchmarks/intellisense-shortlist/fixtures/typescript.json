@@ -1,0 +1,38 @@
+{
+  "languageId": "typescript",
+  "cases": [
+    {
+      "order": 1,
+      "id": "ts-console-log-call",
+      "path": "src/dispatchReporter.ts",
+      "prefix": "interface DispatchLogger {\n  log(message: string): void\n}\n\nexport function reportDispatch(console: DispatchLogger, message: string): void {\n  // Forward the original dispatch message to the logger.\n  console.lo",
+      "suffix": "\n}\n",
+      "collection": "typescript-service",
+      "candidates": [],
+      "expectedLine": "^\\s*console\\.log\\(\\s*message\\s*,?\\s*\\);?\\s*$",
+      "expectedInsertion": "g(message)"
+    },
+    {
+      "order": 2,
+      "id": "ts-single-relevant",
+      "path": "src/shippingLabel.ts",
+      "prefix": "interface Shipment {\n  trackingNumber: string\n}\n\nexport function shippingLabel(shipment: Shipment): string {\n  // The carrier identifies every parcel by its tracking number.\n  return shipment.tr",
+      "suffix": "\n}\n",
+      "collection": "typescript-service",
+      "candidates": [],
+      "expectedLine": "^\\s*return shipment\\.trackingNumber;?\\s*$",
+      "expectedInsertion": "ackingNumber"
+    },
+    {
+      "order": 5,
+      "id": "ts-empty",
+      "path": "src/flags.ts",
+      "prefix": "interface FeatureFlags {\n  newCheckout: boolean\n  savedAddresses: boolean\n}\n\nexport function useNewCheckout(flags: FeatureFlags): boolean {\n  return flags.",
+      "suffix": "\n}\n",
+      "collection": "fixture",
+      "candidates": [],
+      "expectedLine": "^\\s*return flags\\.newCheckout;?\\s*$",
+      "expectedInsertion": "newCheckout"
+    }
+  ]
+}

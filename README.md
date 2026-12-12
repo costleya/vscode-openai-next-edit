@@ -18,8 +18,21 @@ Set `openaiNextEdit.relatedContext` to `0` to omit related-file excerpts.
 Git ignore rules and `openaiNextEdit.exclusions` apply to active and related
 files. The sensitive-filename safeguard covers new files. To keep a committed
 sensitive file out of requests, add a matching ignore rule or exclusion.
-Requests use a persistent OpenAI Responses API WebSocket, with HTTPS as a
+Suggestion generation uses a persistent OpenAI Responses API WebSocket, with HTTPS as a
 fallback if the socket cannot open.
+
+IntelliSense-guided fill-in-the-middle (FIM) completions are enabled by
+default. On eligible requests, the extension asks VS Code for completions
+at the cursor and sends plain candidate text and nearby active-file code to
+the OpenAI Decisions API over HTTPS. Decisions compares the eligible
+candidates with a “none” option in one question. Only the selected candidate
+guides FIM, and only when Decisions reports confidence of at least 0.40.
+If you have typed `console.lo` and `log` qualifies, the insertion must start
+with `g`, so accepting it can produce `console.log(message)`.
+If no candidate qualifies or ranking is
+unavailable, FIM can generate an unrestricted insertion. To disable the
+additional Decisions request, set `openaiNextEdit.intelliSenseShortlist` to
+`false` in User Settings.
 
 Use **Request Suggestion** from the Command Palette or the status bar menu.
 Use the contributed acceptance, target navigation, and dismissal commands for

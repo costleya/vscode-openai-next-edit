@@ -195,6 +195,12 @@
           "scope": "application",
           "description": "Workspace-relative glob patterns excluded from suggestions and context."
         },
+        "openaiNextEdit.intelliSenseShortlist": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Send eligible IntelliSense insertions and nearby editor context in an additional OpenAI request to constrain inline completions."
+        },
         "openaiNextEdit.contextExitDelayMs": {
           "type": "integer",
           "default": 1500,

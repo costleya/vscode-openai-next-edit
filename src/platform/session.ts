@@ -64,6 +64,7 @@ import {
 import { registerInlinePresentation } from "../presentation/inline";
 import { createVSCodeEditPreview } from "../presentation/edits";
 import { createModelProvider, modelForRoute, type ProviderOutcome } from "../provider";
+import { requestShortlist } from "../provider/decisions";
 import { reuseCompletion, type CompletedInsertion } from "../reuse";
 import { chooseIntent } from "../routing";
 import type {
@@ -73,6 +74,7 @@ import type {
   SessionObservation,
   SuggestionResult,
 } from "../shared/contracts";
+import { lookupIntelliSense } from "./intellisense";
 import { missingImportCursor } from "./missing-import";
 
 function providerReason(status: Exclude<ProviderOutcome["status"], "completed">): DiagnosticReason {
@@ -1021,14 +1023,61 @@ export function createSession(
       history: request.records,
     };
   }
-  async function insertionFallback(
+  const shortlistEnabled = () => config().get("intelliSenseShortlist", true);
+  function atMemberAccess({ text, cursor }: ForegroundSnapshot): boolean {
+    const start = text.lastIndexOf("\n", cursor - 1) + 1;
+    return /(?:[$\p{ID_Continue}]|[)\]])(?:\??\.|::|->)[$\p{ID_Continue}]*$/u.test(
+      text.slice(start, cursor),
+    );
+  }
+  function atFimInsertionPoint(s: ForegroundSnapshot, outbound: OutboundContext): boolean {
+    return (
+      !outbound.active.text || isBlankInsertionLine(s) || (shortlistEnabled() && atMemberAccess(s))
+    );
+  }
+  async function requestInsertion(
     s: ForegroundSnapshot,
     outbound: OutboundContext,
     diagnostic: DiagnosticScope,
     signal: AbortSignal,
   ): Promise<{ edit?: ForegroundEdit; reason: DiagnosticReason; failed: boolean }> {
+    const input = { ...outbound, languageId: s.languageId };
+    let allowedPrefixes: readonly string[] | undefined;
+    if (shortlistEnabled()) {
+      const document = v.window.activeTextEditor?.document;
+      const current = () =>
+        document === v.window.activeTextEditor?.document &&
+        isSameForegroundSnapshot(s, snapshot()) &&
+        freshClosed(contextStamps.get(outbound));
+      const invalidated = (): { reason: DiagnosticReason; failed: false } => ({
+        reason: signal.aborted ? "cancelled" : "stale",
+        failed: false,
+      });
+      if (signal.aborted || !document || !current()) return invalidated();
+      const nearbyPrefix = outbound.active.text.slice(0, s.cursor - outbound.active.start);
+      const candidates = (await lookupIntelliSense(v.commands, document, s.cursor, signal)).filter(
+        ({ text, insertion }) =>
+          nearbyPrefix.endsWith(text.slice(0, text.length - insertion.length)),
+      );
+      if (signal.aborted || !current()) return invalidated();
+      if (candidates.length) {
+        const result = await requestShortlist(
+          input,
+          candidates,
+          { getApiKey: () => credentials.acquire()?.apiKey },
+          signal,
+        );
+        if (signal.aborted || !current()) return invalidated();
+        const admission = result.prefixes.length ? "success" : "no-edit";
+        diagnostic.record("intellisense-shortlist", {
+          requestCount: 1,
+          reason: result.status === "completed" ? admission : providerReason(result.status),
+        });
+        allowedPrefixes = result.prefixes;
+      }
+    }
     const result = await requestCompletionResult(
-      { ...outbound, languageId: s.languageId },
+      { ...input, allowedPrefixes },
       providerFor(diagnostic),
       signal,
     );
@@ -1104,6 +1153,13 @@ export function createSession(
       const records = await boundedHistory(contextChecks.get(outbound));
       if (signal.aborted || historyRevisions.get(records) !== historyRevision) return undefined;
       const prepared = prepare(s, outbound, records);
+      // A predicted insertion position has no current VS Code CompletionList.
+      if (
+        shortlistEnabled() &&
+        prepared.route === "continuation" &&
+        atFimInsertionPoint(s, outbound)
+      )
+        return undefined;
       const diagnostic = beginScope("speculative");
       const state = { settledWithoutCandidate: false, continuation: false, cursorEdit: false };
       const key = requestKey(s, prepared);
@@ -1177,11 +1233,12 @@ export function createSession(
           if (
             result.status === "suppressed" &&
             result.reason === "destructive" &&
+            !shortlistEnabled() &&
             !signal.aborted &&
             freshClosed(contextStamps.get(request.context)) &&
             s.selection.start === s.selection.end
           ) {
-            const fallback = await insertionFallback(s, request.context, diagnostic, signal);
+            const fallback = await requestInsertion(s, request.context, diagnostic, signal);
             edit = fallback.edit;
             reason = fallback.reason;
             if (edit) {
@@ -1463,7 +1520,7 @@ export function createSession(
         let edit: ForegroundEdit | undefined;
         let reason: DiagnosticReason = "no-edit";
         const fallbackAtCursor = async () => {
-          const fallback = await insertionFallback(s, intent.context, intent.diagnostic, signal);
+          const fallback = await requestInsertion(s, intent.context, intent.diagnostic, signal);
           reason = fallback.reason;
           failed = fallback.failed;
           if (fallback.edit) continuationAttempts.add(s);
@@ -1479,17 +1536,9 @@ export function createSession(
           );
         else if (
           intent.route === "continuation" &&
-          (intent.kind === "manual" || !intent.context.active.text || isBlankInsertionLine(s))
+          (intent.kind === "manual" || atFimInsertionPoint(s, intent.context))
         ) {
-          const result = await requestCompletionResult(
-            { ...intent.context, languageId: s.languageId },
-            providerFor(intent.diagnostic),
-            signal,
-          );
-          if (result.status === "edit") {
-            edit = { start: result.edit.offset, end: result.edit.offset, text: result.edit.text };
-            continuationAttempts.add(s);
-          } else ({ reason, failed } = describeNonEdit(result, signal));
+          edit = await fallbackAtCursor();
         } else if (
           intent.kind !== "manual" &&
           (intent.route === "continuation" ||

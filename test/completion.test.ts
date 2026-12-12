@@ -2,6 +2,7 @@ import { globSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createTestFaker } from "./fixtures/faker";
+import shortlistFixture from "./fixtures/completion-shortlist-provider/typescript.json";
 import { collectContext, type OutboundContext } from "../src/context/index";
 import type { ModelProvider, ProviderOutcome } from "../src/provider/index";
 import { requestCompletion, requestCompletionResult } from "../src/completion/index";
@@ -12,13 +13,15 @@ type FixtureContext = {
   suffix?: string;
   start?: number;
   eol?: "\n" | "\r\n";
+  allowedPrefixes?: string[];
 };
 
 type FixtureResponse = FixtureContext & {
   response: string;
   expected?: string | null;
-  status?: "edit" | "invalid" | "no_edit";
+  status?: "edit" | "invalid" | "no_edit" | "suppressed";
   assertPrompt?: true;
+  assertRequest?: true;
 };
 
 const fixtureDirectory = join(__dirname, "fixtures", "completion");
@@ -100,7 +103,8 @@ describe("completion language cases", () => {
       const suffix = request.suffix ?? fixture.suffix ?? "";
       const start = request.start ?? fixture.start ?? 0;
       const eol = request.eol ?? fixture.eol;
-      const ctx = { ...context(prefix, suffix, languageId, start), eol };
+      const allowedPrefixes = request.allowedPrefixes ?? fixture.allowedPrefixes;
+      const ctx = { ...context(prefix, suffix, languageId, start), eol, allowedPrefixes };
       const mock = provider({ status: "completed", text: request.response });
       const { expected = request.response, status } = request;
       const expectedEdit = expected === null ? undefined : { offset: ctx.cursor, text: expected };
@@ -120,17 +124,59 @@ describe("completion language cases", () => {
           prefix + expected + suffix,
         );
       }
-      if (request.assertPrompt) {
+      if (request.assertPrompt || request.assertRequest) {
         expect(mock.request).toHaveBeenCalledTimes(1);
+      }
+      if (request.assertPrompt) {
         const { input } = firstCall(mock.request.mock.calls)[0];
         if (typeof input !== "string") throw new Error("Expected string input");
-        expect(JSON.parse(input)).toEqual({ languageId, prefix, suffix });
+        expect(JSON.parse(input)).toEqual({
+          languageId,
+          prefix,
+          suffix,
+          ...(allowedPrefixes?.length ? { allowedPrefixes } : {}),
+        });
       }
     }
   });
 });
 
 describe("requestCompletionResult", () => {
+  it.each([undefined, []])(
+    "keeps FIM unrestricted with a shortlist of %j",
+    async (allowedPrefixes) => {
+      const { prefix, suffix, response } = shortlistFixture.unrestricted;
+      const ctx = context(prefix, suffix, shortlistFixture.languageId);
+      const mock = provider({ status: "completed", text: response });
+      expect(await requestCompletionResult({ ...ctx, allowedPrefixes }, mock)).toEqual({
+        status: "edit",
+        edit: { offset: ctx.cursor, text: response },
+      });
+      expect(firstCall(mock.request.mock.calls)[0].input).toBe(
+        JSON.stringify({ languageId: shortlistFixture.languageId, prefix, suffix }),
+      );
+      expect(mock.request).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps shortlist prefixes out of the stable cache partition", async () => {
+    const fixture = shortlistFixture.partition;
+    const prefix = `${cachePartitionText(26000, "completion-shortlist-partition")}${fixture.prefix}`;
+    const ctx = context(prefix, fixture.suffix, shortlistFixture.languageId);
+    const outcome = { status: "completed", text: "<|no_completion|>" } as const;
+    const baseline = provider(outcome);
+    const enriched = provider(outcome);
+    await requestCompletionResult(ctx, baseline);
+    await requestCompletionResult({ ...ctx, allowedPrefixes: fixture.allowedPrefixes }, enriched);
+    const original = partitionedInput(baseline);
+    const guided = partitionedInput(enriched);
+    expect(guided.stablePrefix).toBe(original.stablePrefix);
+    expect(JSON.parse(guided.liveSuffix)).toEqual({
+      ...JSON.parse(original.liveSuffix),
+      allowedPrefixes: fixture.allowedPrefixes,
+    });
+  });
+
   it("propagates an unexpected provider rejection through both APIs", async () => {
     const error = new Error("provider rejected");
     const mock = { request: vi.fn().mockRejectedValue(error) };

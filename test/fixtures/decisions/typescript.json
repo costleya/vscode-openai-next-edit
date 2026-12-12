@@ -1,0 +1,13 @@
+{
+  "languageId": "typescript",
+  "activePath": "active.ts",
+  "relatedPath": "related.ts",
+  "relatedText": "unrelated source",
+  "prefix": "console.lo",
+  "suffix": "(42);",
+  "candidates": [
+    { "text": "log", "insertion": "g" },
+    { "text": "lookup", "insertion": "okup" },
+    { "text": "load", "insertion": "ad" }
+  ]
+}

@@ -20,6 +20,27 @@
   ],
   "cases": [
     {
+      "name": "completes only the selected underscored member after a partial fragment",
+      "prefix": "def retries(config):\n    return config.get_",
+      "suffix": "()\n",
+      "allowedPrefixes": ["retry_count"],
+      "requests": [
+        {
+          "response": "retry_count",
+          "status": "edit",
+          "assertPrompt": true
+        },
+        {
+          "response": "retry_limit",
+          "status": "suppressed"
+        },
+        {
+          "response": "retry_count_default",
+          "status": "suppressed"
+        }
+      ]
+    },
+    {
       "name": "recognizes an explicit no-edit response after a complete python function",
       "prefix": "def done():\n    return 1\n",
       "response": "<|no_completion|>",

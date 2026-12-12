@@ -1,0 +1,17 @@
+{
+  "languageId": "typescript",
+  "receiver": "console.",
+  "suffix": "(42);",
+  "receivers": ["console.", "console?.", "array[0].", "factory()."],
+  "unqualifiedPrefix": "message ",
+  "additionalEdit": "import { log } from './logger';",
+  "member": "log",
+  "memberInsertion": "g",
+  "alternative": "lookup",
+  "alternativeInsertion": "okup",
+  "differentMember": "warn",
+  "typedPrefix": "lo",
+  "memberCall": "log(42)",
+  "snippet": "log(${1:value})",
+  "multiline": "log\n(42)"
+}

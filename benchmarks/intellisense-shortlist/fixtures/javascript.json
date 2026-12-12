@@ -1,0 +1,28 @@
+{
+  "languageId": "javascript",
+  "cases": [
+    {
+      "order": 3,
+      "id": "js-many-relevant",
+      "path": "src/receipt.js",
+      "prefix": "/**\n * @param {{subtotalCents: number, totalCents: number, taxCents: number,\n *   discountCents: number, shippingCents: number, refundCents: number,\n *   currency: string, id: string, status: string, customerEmail: string}} order\n */\nexport function amountCharged(order) {\n  // Read the finalized total in cents from the order without recomputing it.\n  return order.",
+      "suffix": "\n}\n",
+      "collection": "typescript-service",
+      "candidates": [],
+      "expectedLine": "^\\s*return order\\.totalCents;?\\s*$",
+      "expectedInsertion": "totalCents"
+    },
+    {
+      "order": 7,
+      "id": "js-multiple-plausible",
+      "path": "src/ticketBadge.js",
+      "prefix": "/**\n * @param {{shortLabel: string, compactTitle: string, statusText: string,\n *   fullDescription: string, id: string, updatedAt: Date, unreadCount: number,\n *   archived: boolean}} badge\n */\nexport function ticketBadgeText(badge) {\n  // A compact user-facing string is sufficient for this density preview.\n  return badge.",
+      "suffix": "\n}\n",
+      "collection": "typescript-service",
+      "candidates": [],
+      "expectedLine": "^\\s*return badge\\.(?:shortLabel|compactTitle|statusText);?\\s*$",
+      "expectedInsertion": "shortLabel",
+      "alternativeInsertions": ["compactTitle", "statusText"]
+    }
+  ]
+}

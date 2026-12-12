@@ -1,0 +1,34 @@
+{
+  "languageId": "typescript",
+  "typedFragment": {
+    "beforeTyping": "console.l",
+    "typedText": "o",
+    "receiver": "console.",
+    "suffix": ";",
+    "candidates": [
+      { "label": "log", "detail": "logger declaration" },
+      { "label": "lookup", "documentation": "lookup declaration" }
+    ],
+    "guidedInsertion": "g",
+    "guidedDocument": "console.log;",
+    "outOfShortlistReply": ["g", "ger"],
+    "unchangedDocument": "console.lo;",
+    "fallbackInsertion": "okup",
+    "fallbackDocument": "console.lookup;"
+  },
+  "disabled": {
+    "prefix": "console.",
+    "suffix": "(42);",
+    "insertion": "log",
+    "completedDocument": "console.log(42);"
+  },
+  "closedDuringStartup": {
+    "source": "console."
+  },
+  "anticipatedBlankLine": {
+    "source": "a\n  \nnext",
+    "acceptedEdit": { "start": 1, "end": 1, "text": ";" },
+    "insertion": "const value = 42;",
+    "completedDocument": "a;\nconst value = 42;  \nnext"
+  }
+}

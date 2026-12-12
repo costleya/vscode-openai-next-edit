@@ -32,6 +32,46 @@
   ],
   "cases": [
     {
+      "name": "validates a normalized insertion and accepts useful text beyond a shortlist candidate",
+      "prefix": "console.",
+      "suffix": "\n",
+      "allowedPrefixes": ["warn", "log"],
+      "response": ".log(42);",
+      "expected": "log(42);",
+      "status": "edit",
+      "assertPrompt": true
+    },
+    {
+      "name": "allows an argument after a shortlist candidate ending in punctuation",
+      "prefix": "console.",
+      "suffix": "\n",
+      "allowedPrefixes": ["log("],
+      "response": "log(42);",
+      "status": "edit"
+    },
+    {
+      "name": "suppresses replies that do not complete a shortlisted identifier",
+      "prefix": "console.",
+      "suffix": "(42);",
+      "allowedPrefixes": ["log"],
+      "requests": [
+        { "response": "warn", "status": "suppressed", "assertRequest": true },
+        { "response": "lo", "status": "suppressed", "assertRequest": true },
+        { "response": "logarithm", "status": "suppressed", "assertRequest": true },
+        { "response": "logé", "status": "suppressed", "assertRequest": true },
+        { "response": "log", "suffix": "ger(42);", "status": "suppressed", "assertRequest": true }
+      ]
+    },
+    {
+      "name": "preserves an explicit abstention with a shortlist",
+      "prefix": "console.",
+      "suffix": "\n",
+      "allowedPrefixes": ["log"],
+      "response": "<|no_completion|>",
+      "status": "no_edit",
+      "assertRequest": true
+    },
+    {
       "name": "repairs an escape after a shebang and preserves one in a template literal",
       "prefix": "#!/usr/bin/env node\nfunction f() {\n  console.",
       "suffix": "\n}",

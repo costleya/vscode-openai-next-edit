@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { createTestFaker } from "./fixtures/faker";
+import shortlistFixture from "./fixtures/extension-shortlist/typescript.json";
 import type * as VSCode from "vscode";
 
 const vscodeMock = vi.hoisted(() => ({}));
@@ -332,6 +333,60 @@ function delayedCompletionFixture(prefix = "const value = ", seedHistory = false
     session,
     finish: (text = "a+b;") => finish(response(text)),
   };
+}
+
+function intelliSenseShortlistFixture() {
+  const h = setup();
+  const { beforeTyping, typedText, receiver, suffix, candidates, guidedInsertion } =
+    shortlistFixture.typedFragment;
+  const prefix = beforeTyping + typedText;
+  h.document.languageId = shortlistFixture.languageId;
+  h.document.text = beforeTyping + suffix;
+  const cursor = h.document.positionAt(prefix.length);
+  const start = h.document.positionAt(receiver.length);
+  const beforeCursor = h.document.positionAt(beforeTyping.length);
+  h.editor.selection = { active: beforeCursor, start: beforeCursor, end: beforeCursor };
+  Object.assign(h.document, {
+    lineAt: () => ({ text: h.document.text }),
+    getWordRangeAtPosition: () => ({ start, end: cursor }),
+  });
+  const lookup = vi.fn<() => unknown>().mockResolvedValue({ items: candidates });
+  h.commands.set("vscode.executeCompletionItemProvider", lookup);
+  const decisions = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      answers: [
+        {
+          name: "completion",
+          type: "choice",
+          choice: "candidate_0",
+          confidence: 0.91,
+        },
+      ],
+    }),
+  );
+  vi.stubGlobal("fetch", decisions);
+  const request = vi.fn<providerModule.ModelProvider["request"]>().mockResolvedValue({
+    status: "completed",
+    text: guidedInsertion,
+  });
+  vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+  const session = createExtensionSession(h.api, h.context);
+  h.document.text = prefix + suffix;
+  h.document.version++;
+  h.editor.selection = { active: cursor, start: cursor, end: cursor };
+  h.changes.fire({
+    document: h.document,
+    contentChanges: [{ rangeOffset: beforeTyping.length, rangeLength: 0, text: typedText }],
+  });
+  h.selection.fire({ textEditor: h.editor });
+  const items = () =>
+    h.inlineProvider.provideInlineCompletionItems(
+      h.document,
+      cursor,
+      {},
+      { isCancellationRequested: false },
+    );
+  return { h, session, cursor, prefix, suffix, items, lookup, decisions, request };
 }
 
 function recentFixture() {
@@ -2286,9 +2341,10 @@ describe("extension editor boundary", () => {
     ["the pending target", 1],
     ["an unrelated line", 2],
   ] as const)(
-    "skips speculative context lookup on selection of %s and makes a foreground request",
+    "skips speculative context lookup on blank-line selection of %s and makes a foreground request",
     async (_description, line) => {
       const h = setup();
+      h.settings.intelliSenseShortlist = false;
       h.document.text = "a\n  \n  \nlast";
       const origin = { line: 0, character: 1 };
       h.editor.selection = { active: origin, start: origin, end: origin };
@@ -2307,6 +2363,8 @@ describe("extension editor boundary", () => {
         await h.commands.get("openaiNextEdit.acceptSuggestion")!();
         const signal = await bounded(started);
         expect(signal.aborted).toBe(false);
+        const predictedPosition = h.document.positionAt(request.mock.calls[1]![0].cursor);
+        expect(predictedPosition.line).toBe(1);
         const collect = vi.spyOn(contextModule, "collectContext");
         const cursor = { line, character: 0 };
         h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -2669,6 +2727,283 @@ describe("extension editor boundary", () => {
       }
     },
   );
+
+  it("uses an ordinary FIM request when IntelliSense shortlisting is explicitly disabled", async () => {
+    const h = setup();
+    h.settings.intelliSenseShortlist = false;
+    const { prefix, suffix, insertion, completedDocument } = shortlistFixture.disabled;
+    const { languageId } = shortlistFixture;
+    h.document.languageId = languageId;
+    h.document.text = prefix + suffix;
+    const cursor = h.document.positionAt(prefix.length);
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const request = vi.fn<providerModule.ModelProvider["request"]>().mockResolvedValue({
+      status: "completed",
+      text: insertion,
+    });
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      await session.trigger("manual");
+      const commands = vi.mocked(h.api.commands.executeCommand).mock.calls.map(([id]) => id);
+      expect(commands).not.toContain("vscode.executeCompletionItemProvider");
+      expect(request).toHaveBeenCalledOnce();
+      expect(request.mock.calls[0]![0].input).toBe(JSON.stringify({ languageId, prefix, suffix }));
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+      expect(h.document.text).toBe(completedDocument);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each(["manual", "automatic"] as const)(
+    "uses IntelliSense and Decisions by default to constrain a %s FIM suggestion at a typed fragment",
+    async (kind) => {
+      const { h, session, cursor, prefix, suffix, items, decisions, request } =
+        intelliSenseShortlistFixture();
+      const { guidedInsertion, guidedDocument } = shortlistFixture.typedFragment;
+      try {
+        await session.trigger(kind);
+        expect(h.api.commands.executeCommand).toHaveBeenCalledWith(
+          "vscode.executeCompletionItemProvider",
+          h.document.uri,
+          cursor,
+          undefined,
+          24,
+        );
+        expect(decisions).toHaveBeenCalledOnce();
+        expect(decisions.mock.calls[0]![0]).toBe("https://api.openai.com/v1/decisions");
+        expect(request).toHaveBeenCalledOnce();
+        const { input, instructions } = request.mock.calls[0]![0];
+        expect(JSON.parse(String(input))).toEqual({
+          languageId: shortlistFixture.languageId,
+          prefix,
+          suffix,
+          allowedPrefixes: [guidedInsertion],
+        });
+        expect(instructions).toContain("must begin with one exact string from allowedPrefixes");
+        expect(await items()).toEqual([expect.objectContaining({ insertText: guidedInsertion })]);
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        expect(h.document.text).toBe(guidedDocument);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("waits for a completed guided FIM reply and discards an out-of-shortlist insertion", async () => {
+    const { h, session, items, request } = intelliSenseShortlistFixture();
+    const { outOfShortlistReply, unchangedDocument } = shortlistFixture.typedFragment;
+    let markDispatched!: () => void;
+    const dispatched = new Promise<void>((resolve) => {
+      markDispatched = resolve;
+    });
+    let finish!: (result: providerModule.ProviderOutcome) => void;
+    request.mockImplementation(() => {
+      markDispatched();
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    });
+    try {
+      const pending = session.trigger("manual");
+      await bounded(dispatched);
+      const onDelta = request.mock.calls[0]![3];
+      for (const chunk of outOfShortlistReply) onDelta?.(chunk);
+      expect(await items()).toEqual([]);
+      expect(onDelta).toBeUndefined();
+      finish({ status: "completed", text: outOfShortlistReply.join("") });
+      await pending;
+      expect(request).toHaveBeenCalledOnce();
+      expect(await items()).toEqual([]);
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+      expect(h.document.text).toBe(unchangedDocument);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it.each(["empty", "unavailable", "irrelevant", "low-confidence", "failed"] as const)(
+    "uses unrestricted FIM when the shortlist is %s",
+    async (scenario) => {
+      const { h, session, prefix, suffix, lookup, decisions, request } =
+        intelliSenseShortlistFixture();
+      const { fallbackInsertion, fallbackDocument } = shortlistFixture.typedFragment;
+      if (scenario === "empty") lookup.mockResolvedValue({ items: [] });
+      if (scenario === "unavailable") lookup.mockRejectedValue(new Error("no completion provider"));
+      if (scenario === "irrelevant" || scenario === "low-confidence")
+        decisions.mockResolvedValue(
+          Response.json({
+            answers: [
+              {
+                name: "completion",
+                type: "choice",
+                choice: scenario === "irrelevant" ? "none" : "candidate_0",
+                confidence: scenario === "irrelevant" ? 0.7 : 0.39,
+              },
+            ],
+          }),
+        );
+      if (scenario === "failed") decisions.mockResolvedValue(new Response(null, { status: 503 }));
+      request.mockResolvedValue({ status: "completed", text: fallbackInsertion });
+      try {
+        await session.trigger("manual");
+        expect(lookup).toHaveBeenCalledOnce();
+        expect(decisions).toHaveBeenCalledTimes(
+          scenario === "empty" || scenario === "unavailable" ? 0 : 1,
+        );
+        expect(request).toHaveBeenCalledOnce();
+        expect(JSON.parse(String(request.mock.calls[0]![0].input))).toEqual({
+          languageId: shortlistFixture.languageId,
+          prefix,
+          suffix,
+        });
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        expect(h.document.text).toBe(fallbackDocument);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it.each(["IntelliSense", "Decisions"] as const)(
+    "does not dispatch FIM after %s shortlisting is invalidated",
+    async (stage) => {
+      const { h, session, lookup, decisions, request, items } = intelliSenseShortlistFixture();
+      let markEntered!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        markEntered = resolve;
+      });
+      let finish!: () => void;
+      if (stage === "IntelliSense") {
+        lookup.mockImplementation(() => {
+          markEntered();
+          return new Promise((resolve) => {
+            finish = () => resolve({ items: shortlistFixture.typedFragment.candidates });
+          });
+        });
+      } else {
+        decisions.mockImplementation(() => {
+          markEntered();
+          return new Promise((resolve) => {
+            finish = () => resolve(new Response(null, { status: 503 }));
+          });
+        });
+      }
+      try {
+        const pending = session.trigger("manual");
+        await bounded(entered);
+        h.api.window.state = { focused: false, active: false };
+        h.windowState.fire(h.api.window.state);
+        await pending;
+        finish();
+        expect(decisions).toHaveBeenCalledTimes(stage === "IntelliSense" ? 0 : 1);
+        expect(request).not.toHaveBeenCalled();
+        expect(await items()).toEqual([]);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  it("does not start native collection after the editor closes during request startup", async () => {
+    const h = setup();
+    h.settings.intelliSenseShortlist = true;
+    h.document.languageId = shortlistFixture.languageId;
+    h.document.text = shortlistFixture.closedDuringStartup.source;
+    const cursor = h.document.positionAt(h.document.text.length);
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const lookup = vi.fn();
+    h.commands.set("vscode.executeCompletionItemProvider", lookup);
+    const markClosed = vi.fn(() => {
+      h.api.window.activeTextEditor = undefined;
+    });
+    const status = {
+      tooltip: "",
+      dispose: vi.fn(),
+      show() {
+        if (status.tooltip === "Requesting suggestion") markClosed();
+      },
+    };
+    vi.spyOn(h.api.window, "createStatusBarItem").mockReturnValue(
+      status as unknown as VSCode.StatusBarItem,
+    );
+    const request = vi.fn<providerModule.ModelProvider["request"]>();
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    const events: SessionObservation[] = [];
+    const session = createExtensionSession(h.api, h.context, {
+      observeDiagnostic: (event) => {
+        events.push(event);
+      },
+    });
+    try {
+      await session.trigger("manual");
+      expect(markClosed).toHaveBeenCalledOnce();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      expect(events).toContainEqual(
+        expect.objectContaining({ stage: "validation", reason: "stale" }),
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("waits for a foreground request before completing an anticipated blank line with shortlisting", async () => {
+    const h = setup();
+    h.settings.intelliSenseShortlist = true;
+    const { source, acceptedEdit, insertion, completedDocument } =
+      shortlistFixture.anticipatedBlankLine;
+    h.document.languageId = shortlistFixture.languageId;
+    h.document.text = source;
+    const cursor = h.document.positionAt(acceptedEdit.start);
+    h.editor.selection = { active: cursor, start: cursor, end: cursor };
+    const lookup = vi.fn().mockResolvedValue({ items: [] });
+    h.commands.set("vscode.executeCompletionItemProvider", lookup);
+    Object.assign(h.document, {
+      lineAt: (line: number) => ({ text: h.document.text.split("\n")[line] }),
+      getWordRangeAtPosition: () => undefined,
+    });
+    const request = vi.fn<providerModule.ModelProvider["request"]>().mockResolvedValue({
+      status: "completed",
+      text: insertion,
+    });
+    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
+    let markAnticipated!: () => void;
+    const anticipated = new Promise<void>((resolve) => {
+      markAnticipated = resolve;
+    });
+    const create = anticipationModule.createAnticipationCoordinator;
+    vi.spyOn(anticipationModule, "createAnticipationCoordinator").mockImplementation((host) => {
+      const coordinator = create(host);
+      return {
+        ...coordinator,
+        speculate: async () => {
+          await coordinator.speculate();
+          markAnticipated();
+        },
+      };
+    });
+    const session = createExtensionSession(h.api, h.context);
+    try {
+      expect(session.publish(session.snapshot()!, acceptedEdit)).toBe(true);
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+      await bounded(anticipated);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+
+      const blank = { line: 1, character: 0 };
+      h.editor.selection = { active: blank, start: blank, end: blank };
+      await Promise.all(h.selection.fire({ textEditor: h.editor }));
+      await session.trigger("manual");
+      expect(lookup).toHaveBeenCalledOnce();
+      expect(request).toHaveBeenCalledOnce();
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+      expect(h.document.text).toBe(completedDocument);
+    } finally {
+      session.dispose();
+    }
+  });
 
   it("accepts a validated FIM suggestion without a native provider query", async () => {
     const h = setup();
@@ -3291,6 +3626,7 @@ describe("extension editor boundary", () => {
 
   it("rejects an invalid off-cursor speculative edit during selection handoff", async () => {
     const h = setup();
+    h.settings.intelliSenseShortlist = false;
     h.document.text = "const x = 1;\n  ";
     const initial = { line: 0, character: 12 };
     h.editor.selection = { active: initial, start: initial, end: initial };
@@ -5443,6 +5779,7 @@ describe("extension editor boundary", () => {
 
   it("uses FIM for a blank predicted line and reuses only the matching foreground request", async () => {
     const h = setup();
+    h.settings.intelliSenseShortlist = false;
     h.document.text = "a\n  ";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -7031,6 +7368,7 @@ describe("extension editor boundary", () => {
 
   it("falls back to a foreground request when continuation speculation returns no edit", async () => {
     const h = setup();
+    h.settings.intelliSenseShortlist = false;
     h.document.text = "a\n  ";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -8883,15 +9221,7 @@ describe("extension editor boundary", () => {
       h.selection.fire({ textEditor: h.editor });
       await vi.advanceTimersByTimeAsync(300);
       await started;
-      finish(
-        JSON.stringify({
-          edit: {
-            anchor: "process.",
-            occurrence: 0,
-            replacement: "process.stdout.write(value);",
-          },
-        }),
-      );
+      finish("stdout.write(value);");
       await vi.advanceTimersByTimeAsync(0);
       const items = h.inlineProvider.provideInlineCompletionItems(
         h.document,
@@ -9206,6 +9536,7 @@ describe("extension editor boundary", () => {
     "reports %s from speculative continuation",
     async (reason) => {
       const h = setup();
+      h.settings.intelliSenseShortlist = false;
       h.document.text = "a\n  ";
       const cursor = { line: 0, character: 1 };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -9325,6 +9656,7 @@ describe("extension editor boundary", () => {
 
   it("reports a suppressed speculative continuation without claiming cancellation", async () => {
     const h = setup();
+    h.settings.intelliSenseShortlist = false;
     h.document.text = "a\n  ";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -9721,13 +10053,7 @@ describe("extension editor boundary", () => {
                     content: [
                       {
                         type: "output_text",
-                        text: JSON.stringify({
-                          edit: {
-                            anchor: shortened,
-                            occurrence: 0,
-                            replacement: `${shortened}fresh;`,
-                          },
-                        }),
+                        text: "fresh;",
                       },
                     ],
                   },
@@ -9738,7 +10064,7 @@ describe("extension editor boundary", () => {
           await vi.advanceTimersByTimeAsync(1000);
           expect(fetch).toHaveBeenCalledTimes(2);
           const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-          expect(JSON.parse(request.input).active.text).toBe(shortened);
+          expect(JSON.parse(request.input)).toMatchObject({ prefix: shortened, suffix: "" });
           expect(items()[0]?.insertText).toBe("fresh;");
         }
       } finally {
@@ -9945,13 +10271,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: JSON.stringify({
-                      edit: {
-                        anchor: "process.stdoux",
-                        occurrence: 0,
-                        replacement: "process.stdouxfresh;",
-                      },
-                    }),
+                    text: "fresh;",
                   },
                 ],
               },
@@ -9964,7 +10284,7 @@ describe("extension editor boundary", () => {
       await vi.advanceTimersByTimeAsync(1000);
       expect(fetch).toHaveBeenCalledTimes(2);
       const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-      expect(JSON.parse(request.input).active.text).toBe("process.stdoux");
+      expect(JSON.parse(request.input)).toMatchObject({ prefix: "process.stdoux", suffix: "" });
       const items = h.inlineProvider.provideInlineCompletionItems(
         h.document,
         position,
@@ -10570,6 +10890,7 @@ describe("extension editor boundary", () => {
     "preserves a real speculative completion remainder after a diagnostic change with %s",
     async (order) => {
       const h = setup();
+      h.settings.intelliSenseShortlist = false;
       h.document.text = "a\n  ";
       const cursor = { line: 0, character: 1 };
       h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -10652,6 +10973,7 @@ describe("extension editor boundary", () => {
 
   it("discards a speculative completion canceled synchronously by its response observer", async () => {
     const h = setup();
+    h.settings.intelliSenseShortlist = false;
     h.document.text = "a\n  ";
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -11079,6 +11401,7 @@ describe("extension editor boundary", () => {
     ["a\n  ", "continuation"],
   ] as const)("reports the speculative route %s as %s", async (text, route) => {
     const h = setup();
+    h.settings.intelliSenseShortlist = false;
     h.document.text = text;
     const cursor = { line: 0, character: 1 };
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -14406,6 +14729,7 @@ describe("extension editor boundary", () => {
       async (_name, outcome, abortDuringFallback) => {
         const { h, session, host, target, request, signal, controller } =
           await createPreparedRequest();
+        h.settings.intelliSenseShortlist = false;
         const generate = vi.spyOn(edits, "generateCursorEdit").mockResolvedValue({
           status: "suppressed",
           reason: "destructive",

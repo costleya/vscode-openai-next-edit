@@ -1,0 +1,27 @@
+{
+  "languageId": "python",
+  "cases": [
+    {
+      "order": 4,
+      "id": "py-irrelevant",
+      "path": "billing/recipient.py",
+      "prefix": "from collections.abc import Mapping\n\n\ndef email_recipient(invoice: Mapping[str, str]) -> str:\n    # Read the \"billing_email\" key, returning an empty string if it is missing.\n    return invoice.",
+      "suffix": "\n",
+      "collection": "fixture",
+      "candidates": ["items", "keys", "values"],
+      "expectedLine": "^\\s*return invoice\\.get\\((['\"])billing_email\\1[ \\t]*,[ \\t]*(['\"])\\2\\)[ \\t]*\\n?$",
+      "expectedInsertion": "get(\"billing_email\", \"\")"
+    },
+    {
+      "order": 6,
+      "id": "py-unavailable",
+      "path": "support/tickets.py",
+      "prefix": "from dataclasses import dataclass\n\n\n@dataclass\nclass Ticket:\n    title: str\n    owner: str\n\n\ndef ticket_owner(ticket: Ticket) -> str:\n    return ticket.",
+      "suffix": "\n",
+      "collection": "unavailable",
+      "candidates": [],
+      "expectedLine": "^\\s*return ticket\\.owner\\s*$",
+      "expectedInsertion": "owner"
+    }
+  ]
+}

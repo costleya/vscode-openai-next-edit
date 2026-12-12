@@ -1,0 +1,5 @@
+{
+  "languageId": "typescript",
+  "unrestricted": { "prefix": "console.", "suffix": "(42);", "response": "warn" },
+  "partition": { "prefix": "\nconsole.", "suffix": "(42);", "allowedPrefixes": ["log"] }
+}

@@ -1,0 +1,10 @@
+{
+  "languageId": "typescript",
+  "cases": [
+    {
+      "file": "shortlist-fixture.ts",
+      "prefix": "const fixtureLogger = { log(message: string) {} };\nfixtureLogger.lo",
+      "expected": { "text": "log", "insertion": "g" }
+    }
+  ]
+}

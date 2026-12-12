@@ -1,0 +1,10 @@
+{
+  "languageId": "javascript",
+  "cases": [
+    {
+      "file": "shortlist-fixture.js",
+      "prefix": "const fixtureDepot = { regionName: \"Kanto\", routeCode: \"A1\" };\nfixtureDepot.reg",
+      "expected": { "text": "regionName", "insertion": "ionName" }
+    }
+  ]
+}

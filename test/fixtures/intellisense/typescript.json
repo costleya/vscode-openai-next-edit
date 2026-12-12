@@ -1,0 +1,6 @@
+{
+  "path": "file:///example.ts",
+  "line": "console.",
+  "lateMember": "late",
+  "member": "log"
+}

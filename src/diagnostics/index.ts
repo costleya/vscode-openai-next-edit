@@ -1,6 +1,7 @@
 const stages = [
   "eligibility",
   "routing",
+  "intellisense-shortlist",
   "request-start",
   "first-token",
   "response-usable",

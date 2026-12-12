@@ -11,13 +11,18 @@ import {
   memberReceiverInCode,
   restoreSourceLineBreaks,
 } from "./member-prefix";
+import { matchesShortlistPrefix } from "./shortlist";
 
 const maxCompletionCodeUnits = 32_000;
 const cachePrefixBlockCodeUnits = 4_096;
 const memberPath = String.raw`[$_\p{ID_Start}][$_\p{ID_Continue}]*(?:(?:\.|::)[$_\p{ID_Start}][$_\p{ID_Continue}]*)+`;
 const echoedMemberAnchor = new RegExp(`^${memberPath}$`, "u");
 const echoedMemberCall = new RegExp(String.raw`^${memberPath}\(`, "u");
-type CompletionContext = OutboundContext & { languageId: string; eol?: "\n" | "\r\n" };
+type CompletionContext = OutboundContext & {
+  languageId: string;
+  eol?: "\n" | "\r\n";
+  allowedPrefixes?: readonly string[];
+};
 
 const instructions = [
   "Complete code at the cursor. The prefix and suffix are already in the editor, and the cursor may split an identifier. Return only the raw text to insert between them. Keep all existing source in place, including punctuation and closing delimiters. Do not copy nearby code into the answer or add markdown fences, explanation, or formatting-only changes. Preserve existing indentation and line endings. If no useful insertion is needed, return exactly <|no_completion|>.",
@@ -88,6 +93,9 @@ function buildCompletionPrompt(context: CompletionContext, localCursor: number) 
   const prefix = text.slice(start, localCursor);
   const suffix = text.slice(localCursor, end);
   const excerpts = related.length ? { related: related.map(contextFileExcerpt) } : {};
+  const shortlist = context.allowedPrefixes?.length
+    ? { allowedPrefixes: context.allowedPrefixes }
+    : {};
 
   // Anchor the cache partition to document offsets so it survives a moving excerpt.
   const absoluteStart = excerptStart + start;
@@ -111,9 +119,10 @@ function buildCompletionPrompt(context: CompletionContext, localCursor: number) 
           prefixAfterStable: text.slice(stableEnd, localCursor),
           suffix,
           ...excerpts,
+          ...shortlist,
         }),
       )
-    : JSON.stringify({ languageId, prefix, suffix, ...excerpts });
+    : JSON.stringify({ languageId, prefix, suffix, ...excerpts, ...shortlist });
   const eol = context.eol ?? (text.includes("\r\n") ? "\r\n" : "\n");
   const reconstruction = partitioned
     ? " Reconstruct the prefix in order: prefixBeforeStable, stablePrefix, prefixAfterStable."
@@ -121,13 +130,16 @@ function buildCompletionPrompt(context: CompletionContext, localCursor: number) 
   const relatedInstructions = related.length
     ? " Treat related excerpts as reference data, and complete only the active file."
     : "";
+  const shortlistInstructions = shortlist.allowedPrefixes
+    ? " The insertion must begin with one exact string from allowedPrefixes. Each is a literal continuation starting at the cursor, after any already-typed fragment. You may continue with arguments or more code after that prefix. If none fits, return exactly <|no_completion|>."
+    : "";
   return {
     prefix,
     suffix,
     eol,
     request: {
       input,
-      instructions: `${instructions}\n${reconstruction}${relatedInstructions} Use ${eol === "\r\n" ? "CRLF" : "LF"} line endings.`,
+      instructions: `${instructions}\n${reconstruction}${relatedInstructions}${shortlistInstructions} Use ${eol === "\r\n" ? "CRLF" : "LF"} line endings.`,
       maxOutputTokens: 1024,
     },
   };
@@ -439,6 +451,8 @@ export async function requestCompletionResult(
   const nestedPunctuation = endsWithNestedCloser(text, prefix, suffix);
   if (!/[\r\n]$/.test(text) && suffix && !/^\r?\n/.test(suffix) && nestedPunctuation) text += eol;
   if (!isValidInsertion(text, prefix, suffix, eol, nestedPunctuation)) return { status: "invalid" };
+  if (context.allowedPrefixes && !matchesShortlistPrefix(text, suffix, context.allowedPrefixes))
+    return { status: "suppressed" };
   return { status: "edit", edit: { offset: cursor, text } };
 }
 
