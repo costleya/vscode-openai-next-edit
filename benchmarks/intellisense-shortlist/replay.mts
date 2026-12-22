@@ -187,7 +187,18 @@ function offlineCompletion(text) {
 let offlineInsertion;
 const fim = provider.createModelProvider({
   getApiKey,
-  ...(values.live ? {} : { fetch: async () => offlineCompletion(offlineInsertion) }),
+  ...(values.live
+    ? {}
+    : {
+        fetch: async (_url, init) => {
+          const { input } = JSON.parse(init.body);
+          const live = typeof input === "string" ? input : input[0].content.at(-1).text;
+          const { before, after } = JSON.parse(live);
+          if (typeof before !== "string" || typeof after !== "string")
+            throw new Error("Offline FIM request is missing cursor spans");
+          return offlineCompletion(before + offlineInsertion + after);
+        },
+      }),
 });
 
 async function runAttempt(prepared, variant) {

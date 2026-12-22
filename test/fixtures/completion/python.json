@@ -3,94 +3,23 @@
   "insertions": [
     {
       "name": "completes an assignment before an existing statement",
-      "source": "total = ⟦sum(values)⟧\nprint(total)\n"
+      "source": "total = ⟦sum(values)⟧\nprint(total)\n",
+      "response": "total = sum(values)"
     },
     {
       "name": "adds a return inside a function",
-      "source": "def greet():\n    ⟦return \"hello\"⟧\n"
+      "source": "def greet():\n    ⟦return \"hello\"⟧\n",
+      "response": "def greet():\n    return \"hello\""
     },
     {
       "name": "inserts an assignment between functions",
-      "source": "def first():\n    pass\n\n⟦value = 1\n\n⟧def second():\n    pass\n"
+      "source": "def first():\n    pass\n\n⟦value = 1\n\n⟧def second():\n    pass\n",
+      "response": "value = 1\n\ndef second():"
     },
     {
       "name": "preserves CRLF in an indented block",
-      "source": "if ready:\r\n    ⟦run()\r\n    finish()⟧\r\nnext_step()\r\n"
-    }
-  ],
-  "cases": [
-    {
-      "name": "completes only the selected underscored member after a partial fragment",
-      "prefix": "def retries(config):\n    return config.get_",
-      "suffix": "()\n",
-      "allowedPrefixes": ["retry_count"],
-      "requests": [
-        {
-          "response": "retry_count",
-          "status": "edit",
-          "assertPrompt": true
-        },
-        {
-          "response": "retry_limit",
-          "status": "suppressed"
-        },
-        {
-          "response": "retry_count_default",
-          "status": "suppressed"
-        }
-      ]
-    },
-    {
-      "name": "recognizes an explicit no-edit response after a complete python function",
-      "prefix": "def done():\n    return 1\n",
-      "response": "<|no_completion|>",
-      "expected": null,
-      "status": "no_edit",
-      "assertPrompt": true
-    },
-    {
-      "name": "preserves a marker in a Python triple-quoted string",
-      "prefix": "value = ",
-      "suffix": "\n",
-      "response": "\"\"\"before\n<|fim_suffix|>\nafter\"\"\"<|fim_suffix|>",
-      "expected": "\"\"\"before\n<|fim_suffix|>\nafter\"\"\""
-    },
-    {
-      "name": "rejects a repeated short assignment",
-      "prefix": "x = ",
-      "suffix": "\n",
-      "response": "x = 1",
-      "expected": null
-    },
-    {
-      "name": "accepts an operator continuation",
-      "prefix": "if x =",
-      "suffix": "\n",
-      "response": "= 1:"
-    },
-    {
-      "name": "accepts an operator continuation after long name",
-      "prefix": "if long_variable_name =",
-      "suffix": "\n",
-      "response": "= other:"
-    },
-    {
-      "name": "accepts expression beginning with assignment target x",
-      "prefix": "x = ",
-      "suffix": "\n",
-      "response": "x == 1"
-    },
-    {
-      "name": "accepts expression beginning with long assignment target",
-      "prefix": "long_variable_name = ",
-      "suffix": "\n",
-      "response": "long_variable_name == 1"
-    },
-    {
-      "name": "accepts expression beginning with unspaced assignment target",
-      "prefix": "long_variable_name =",
-      "suffix": "\n",
-      "response": "long_variable_name == 1"
+      "source": "if ready:\r\n    ⟦run()\r\n    finish()⟧\r\nnext_step()\r\n",
+      "response": "if ready:\r\n    run()\r\n    finish()\r\nnext_step()"
     }
   ],
   "relatedContext": {
@@ -111,11 +40,59 @@
     },
     "excludedFile": "omitted.py",
     "ignoredFile": "ignored.py",
-    "longFile": {
-      "path": "long.py",
-      "length": 8000,
-      "seed": "completion-related-excerpt"
-    },
+    "longFile": { "path": "long.py", "length": 8000, "seed": "completion-related-excerpt" },
     "expectedRelatedPaths": ["constants.py", "long.py", "third.js", "fourth.py", "fifth.py"]
-  }
+  },
+  "cases": [
+    {
+      "name": "completes a name in the middle of an expression",
+      "prefix": "def remaining(timeout):\n    deadline = clock() + timeout\n    return min(dead",
+      "suffix": "ine, timeout)\n",
+      "response": "    return min(deadline, timeout)",
+      "expected": "l"
+    },
+    {
+      "name": "rejects a legacy overlap without the required span",
+      "prefix": "def remaining(timeout):\n    deadline = clock() + timeout\n    dead",
+      "suffix": "\n    return timeout\n",
+      "response": "eadline = clock() + timeout",
+      "status": "invalid"
+    },
+    {
+      "name": "preserves spaces inside a quoted value when anchors match",
+      "prefix": "message = \"two  spaces\"\nmess",
+      "suffix": "\n",
+      "response": "message = \"two  spaces\"",
+      "expected": "age = \"two  spaces\""
+    },
+    {
+      "name": "completes only the selected underscored member after a partial fragment",
+      "prefix": "def retries(config):\n    return config.get_",
+      "suffix": "()\n",
+      "allowedPrefixes": ["retry_count"],
+      "requests": [
+        {
+          "response": "    return config.get_retry_count()",
+          "expected": "retry_count",
+          "status": "edit",
+          "assertRequest": true
+        },
+        { "response": "    return config.get_retry_limit()", "status": "suppressed" },
+        { "response": "    return config.get_retry_count_default()", "status": "suppressed" }
+      ]
+    },
+    {
+      "name": "recognizes an exact no-edit response at a line boundary",
+      "prefix": "def done():\n    return 1\n",
+      "response": "<|no_completion|>",
+      "status": "no_edit"
+    },
+    {
+      "name": "preserves a walrus operator after the echo span",
+      "prefix": "if (value ",
+      "suffix": "):",
+      "response": "if (value := read()):",
+      "expected": ":= read()"
+    }
+  ]
 }

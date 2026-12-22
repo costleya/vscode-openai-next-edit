@@ -7,7 +7,6 @@ import {
 import {
   deletedBeforeCursor,
   inFlightCompletionAfterChanges,
-  inFlightCompletionAfterTyping,
   reuseCompletion,
   type CompletedInsertion,
 } from "../src/reuse";
@@ -76,36 +75,36 @@ describe("in-flight completion after edits", () => {
     });
   });
 
-  it("repairs a duplicate dot after mixed edits leave a typed dot", () => {
-    const text = "process.stdout";
-    const cursor = text.length;
-    const original = {
-      ...snapshot(),
-      text,
-      cursor,
-      selection: { start: cursor, end: cursor },
-    };
-    const current = {
-      ...original,
-      version: original.version + 3,
-      text: `${text}.`,
-      cursor: cursor + 1,
-      selection: { start: cursor + 1, end: cursor + 1 },
-    };
-    expect(
-      inFlightCompletionAfterChanges(
-        { start: cursor, end: cursor, text: "..write()" },
-        original,
-        current,
-      ),
-    ).toEqual({
-      kind: "remainder",
-      candidate: {
-        snapshot: current,
-        edit: { start: cursor + 1, end: cursor + 1, text: "write()" },
-      },
-    });
-  });
+  it.each([
+    ["typescript", "process.stdout", ".", "..write()", ".write()"],
+    ["javascript", "process.stdout", ".", ".process.stdout.write()", "process.stdout.write()"],
+    ["rust", "low", ".", "..high", ".high"],
+    ["python", "count", " + count", " + count + 1", " + 1"],
+    ["inventory-dsl", "sku::sku", "::sku", "::sku::quantity", "::quantity"],
+  ])(
+    "subtracts only the verified text in %s after %j and typing %j",
+    (languageId, text, input, response, remainder) => {
+      const cursor = text.length;
+      const original: CompletedInsertion = {
+        snapshot: {
+          ...snapshot(),
+          languageId,
+          text: `${text};after`,
+          cursor,
+          selection: { start: cursor, end: cursor },
+        },
+        edit: { start: cursor, end: cursor, text: response },
+      };
+      const [next] = typed(original, input);
+      expect(inFlightCompletionAfterChanges(original.edit, original.snapshot, next)).toEqual({
+        kind: "remainder",
+        candidate: {
+          snapshot: next,
+          edit: { start: next.cursor, end: next.cursor, text: remainder },
+        },
+      });
+    },
+  );
 
   it("accepts successive local deletions and rebases the eventual response", () => {
     const original = candidate("hello");
@@ -118,6 +117,11 @@ describe("in-flight completion after edits", () => {
     expect(inFlightCompletionAfterChanges(original.edit, original.snapshot, second)).toEqual({
       kind: "remainder",
       candidate: { snapshot: second, edit: { start: 4, end: 4, text: "rehello" } },
+    });
+    const [mixed] = typed({ ...original, snapshot: second }, "rehel");
+    expect(inFlightCompletionAfterChanges(original.edit, original.snapshot, mixed)).toEqual({
+      kind: "remainder",
+      candidate: { snapshot: mixed, edit: { start: 9, end: 9, text: "lo" } },
     });
     const restored = {
       ...second,
@@ -206,9 +210,12 @@ describe("in-flight completion after edits", () => {
   it("rejects non-insertion responses and changed suffixes", () => {
     const original = candidate("hello");
     const [current] = typed(original, "he");
-    expect(
-      inFlightCompletionAfterChanges({ ...original.edit, start: 5 }, original.snapshot, current),
-    ).toBeUndefined();
+    for (const edit of [
+      { ...original.edit, start: 5 },
+      { ...original.edit, end: 7 },
+    ]) {
+      expect(inFlightCompletionAfterChanges(edit, original.snapshot, current)).toBeUndefined();
+    }
     expect(
       inFlightCompletionAfterChanges(original.edit, original.snapshot, {
         ...current,
@@ -220,93 +227,43 @@ describe("in-flight completion after edits", () => {
         ...current,
         text: "beforehelloo;after",
         cursor: 12,
+        selection: { start: 12, end: 12 },
       }),
     ).toBeUndefined();
   });
-});
 
-describe("completed insertion reuse", () => {
-  it.each([
-    ["// Comment\u2028const text = `\nprocess.stdout", ".", "..write()", ".write()"],
-    ["<!-- /*\nconst text = `\n*/\nprocess.stdout", ".", "..write()", ".write()"],
-    ["#!/usr/bin/env node\nprocess.stdout", ".", "..write()", "write()"],
-    ["process.stdout", ".process", "..process.stdout.write()", ".stdout.write()"],
-    ["process.stdout", ".other", "..write()", undefined],
-    ["process.stdout", ".", "write()", undefined],
-  ] as const)(
-    "reconciles an in-flight member response after %j and typing %j",
-    (text, input, response, expected) => {
-      const cursor = text.length;
-      const original: CompletedInsertion = {
-        snapshot: { ...snapshot(), text, cursor, selection: { start: cursor, end: cursor } },
-        edit: { start: cursor, end: cursor, text: response },
-      };
+  it("rejects typed text that would require inventing or dropping punctuation", () => {
+    const cursor = "process.stdout".length;
+    const origin = {
+      ...snapshot(),
+      text: "process.stdout",
+      cursor,
+      selection: { start: cursor, end: cursor },
+    };
+    for (const [input, text] of [
+      [".", "write()"],
+      [".wr", "..write()"],
+    ]) {
+      const original = { snapshot: origin, edit: { start: cursor, end: cursor, text } };
       const [next] = typed(original, input);
-      const result = inFlightCompletionAfterTyping(original.edit, original.snapshot, next, input);
-      expect(result?.kind === "remainder" ? result.candidate.edit.text : result).toBe(expected);
-    },
-  );
-
-  it("leaves a simple receiver's valid member response unchanged", () => {
-    const text = "process";
-    const cursor = text.length;
-    const original: CompletedInsertion = {
-      snapshot: { ...snapshot(), text, cursor, selection: { start: cursor, end: cursor } },
-      edit: { start: cursor, end: cursor, text: ".write()" },
-    };
-    const [next] = typed(original, ".");
-
-    expect(inFlightCompletionAfterTyping(original.edit, original.snapshot, next, ".")).toEqual({
-      kind: "remainder",
-      candidate: {
-        snapshot: next,
-        edit: { start: next.cursor, end: next.cursor, text: "write()" },
-      },
-    });
+      expect(inFlightCompletionAfterChanges(original.edit, origin, next)).toBeUndefined();
+    }
   });
 
-  it("keeps a non-identifier member response on the ordinary prefix-reuse path", () => {
-    const text = "process.stdout";
-    const cursor = text.length;
-    const original: CompletedInsertion = {
-      snapshot: { ...snapshot(), text, cursor, selection: { start: cursor, end: cursor } },
-      edit: { start: cursor, end: cursor, text: ".!" },
-    };
-    const [next] = typed(original, ".");
-
-    expect(inFlightCompletionAfterTyping(original.edit, original.snapshot, next, ".")).toEqual({
-      kind: "remainder",
-      candidate: { snapshot: next, edit: { start: next.cursor, end: next.cursor, text: "!" } },
-    });
-  });
-
-  it("does not repair a duplicate-dot response into a non-identifier token", () => {
-    const text = "process.stdout";
-    const cursor = text.length;
-    const original: CompletedInsertion = {
-      snapshot: { ...snapshot(), text, cursor, selection: { start: cursor, end: cursor } },
-      edit: { start: cursor, end: cursor, text: "..!" },
-    };
-    const [next] = typed(original, ".");
-
-    expect(inFlightCompletionAfterTyping(original.edit, original.snapshot, next, ".")).toEqual({
-      kind: "remainder",
-      candidate: { snapshot: next, edit: { start: next.cursor, end: next.cursor, text: ".!" } },
-    });
-  });
-
-  it("preserves the response bytes when an in-flight edit has an explicit cursor target", () => {
+  it("preserves the explicit resulting-document cursor while consuming an exact prefix", () => {
     const original: CompletedInsertion = {
       snapshot: { ...snapshot(), text: "output" },
       edit: { start: 6, end: 6, text: "..write()", postApplyCursor: 15 },
     };
     const [next] = typed(original, ".");
-    expect(inFlightCompletionAfterTyping(original.edit, original.snapshot, next, ".")).toEqual({
+    expect(inFlightCompletionAfterChanges(original.edit, original.snapshot, next)).toEqual({
       kind: "remainder",
       candidate: { snapshot: next, edit: { ...original.edit, start: 7, end: 7, text: ".write()" } },
     });
   });
+});
 
+describe("completed insertion reuse", () => {
   it.each([
     { target: 0, valid: true },
     { target: -1, valid: false },

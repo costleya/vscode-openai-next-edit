@@ -1,10 +1,6 @@
 import type { TextRange } from "../context/index";
-import {
-  deletedBeforeCursor,
-  inFlightCompletionAfterChanges,
-  inFlightCompletionAfterTyping,
-  insertedAtCursor,
-} from "../reuse";
+import { deletedBeforeCursor, inFlightCompletionAfterChanges, insertedAtCursor } from "../reuse";
+import { splitsTextPair } from "../text-boundary";
 
 /** All offsets are UTF-16 offsets into text. Revision identities must change whenever
  * the corresponding configuration or credential changes, including removal. */
@@ -78,6 +74,18 @@ export interface ForegroundHost<Context, History, Intent> {
   contextExitDelay?: "off" | true | number;
   /** Hosts with their own request ownership can route the delayed retrigger through it. */
   contextExitTrigger?(): void;
+}
+
+interface TypingState {
+  snapshot: ForegroundSnapshot;
+  interimCursors: number[];
+  ready: Promise<void>;
+  resolve: () => void;
+}
+
+function settleTyping(state: TypingState): void {
+  state.interimCursors.length = 0;
+  state.resolve();
 }
 
 function capture(snapshot: ForegroundSnapshot | undefined): ForegroundSnapshot | undefined {
@@ -155,15 +163,8 @@ function normalizeEdit(
   if (
     !Number.isSafeInteger(postApplyCursor) ||
     postApplyCursor < 0 ||
-    postApplyCursor > result.length
-  )
-    return undefined;
-  const before = result.charCodeAt(postApplyCursor - 1);
-  const after = result.charCodeAt(postApplyCursor);
-  // Reject cursor offsets between the high and low UTF-16 surrogates or between CR and LF.
-  if (
-    (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) ||
-    (before === 13 && after === 10)
+    postApplyCursor > result.length ||
+    splitsTextPair(result, postApplyCursor)
   )
     return undefined;
   return Object.freeze({
@@ -186,15 +187,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
         snapshot: ForegroundSnapshot;
         controller: AbortController;
         promise: Promise<void>;
-        typing?: {
-          snapshot: ForegroundSnapshot;
-          observed: ForegroundSnapshot;
-          text: string;
-          changed: boolean;
-          deleted: boolean;
-          ready: Promise<void>;
-          resolve: () => void;
-        };
+        typing?: TypingState;
       }
     | undefined;
   let preview: { snapshot: ForegroundSnapshot; edit: ForegroundEdit } | undefined;
@@ -265,10 +258,7 @@ export function createForegroundCoordinator<Context, History, Intent>(
         if (host.typing?.allows(intent) && active?.controller === controller) {
           active.typing = {
             snapshot,
-            observed: snapshot,
-            text: "",
-            changed: false,
-            deleted: false,
+            interimCursors: [],
             ready: Promise.resolve(),
             resolve: () => {},
           };
@@ -278,7 +268,8 @@ export function createForegroundCoordinator<Context, History, Intent>(
         if (!result) {
           const typing = active.typing;
           if (
-            typing?.changed &&
+            typing &&
+            typing.snapshot !== snapshot &&
             (await waitForTyping(typing, controller)) &&
             host.typing?.current(snapshot)
           )
@@ -305,38 +296,69 @@ export function createForegroundCoordinator<Context, History, Intent>(
   ): boolean {
     const state = active?.typing;
     if (!state) return false;
-    const text = insertedAtCursor(state.snapshot, next, changes);
-    const deleted = text === undefined && deletedBeforeCursor(state.snapshot, next, changes);
-    if (text === undefined && !deleted) return false;
+    if (
+      insertedAtCursor(state.snapshot, next, changes) === undefined &&
+      !deletedBeforeCursor(state.snapshot, next, changes)
+    )
+      return false;
     state.resolve();
+    state.interimCursors.push(state.snapshot.cursor);
     state.snapshot = capture(next)!;
-    state.observed = capture(live)!;
-    state.text += text ?? "";
-    state.changed = true;
-    state.deleted ||= deleted;
     state.ready = new Promise<void>((resolve) => {
       state.resolve = resolve;
     });
-    if (isSameEligibleSnapshot(state.snapshot, live)) state.resolve();
+    if (isSameEligibleSnapshot(state.snapshot, live)) settleTyping(state);
     return true;
   }
-  function typingSelection(): boolean {
-    const state = active?.typing;
-    if (!state?.changed || !isSameEligibleSnapshot(state.snapshot, host.snapshot())) return false;
-    state.resolve();
-    return true;
+  /** Classify selection notifications that follow verified document changes. */
+  function typingSelection(live = host.snapshot()): "settled" | "interim" | undefined {
+    return observeTypingSelection(live, true);
   }
-  function continuationCurrent(live: ForegroundSnapshot): boolean {
+  function observeTypingSelection(
+    live: ForegroundSnapshot | undefined,
+    requireChange: boolean,
+  ): "settled" | "interim" | undefined {
     const request = active;
     const state = request?.typing;
-    return (
-      !!state &&
-      eligible(live) &&
-      (isSameForegroundSnapshot(state.snapshot, live) ||
-        isSameForegroundSnapshot(state.observed, live)) &&
-      !!request &&
-      !!host.typing?.current(request.snapshot)
-    );
+    if (
+      !state ||
+      (requireChange && state.snapshot === request.snapshot) ||
+      !eligible(live) ||
+      live.selection.start !== live.cursor ||
+      live.selection.end !== live.cursor
+    )
+      return undefined;
+    const { snapshot } = state;
+    const settled = isSameForegroundSnapshot(snapshot, live);
+    const interimIndex = state.interimCursors.indexOf(live.cursor);
+    if (
+      !settled &&
+      (interimIndex === -1 ||
+        splitsTextPair(live.text, live.cursor) ||
+        !isSameForegroundSnapshot(snapshot, {
+          ...live,
+          cursor: snapshot.cursor,
+          selection: snapshot.selection,
+        }))
+    )
+      return undefined;
+    if (
+      !host.typing?.current(request.snapshot) ||
+      active !== request ||
+      state.snapshot !== snapshot
+    )
+      return undefined;
+    if (settled) {
+      settleTyping(state);
+      return "settled";
+    }
+    // Selection can lag several document changes. Once it advances to a verified
+    // boundary, earlier notifications can no longer explain a move back.
+    state.interimCursors.splice(0, interimIndex);
+    return "interim";
+  }
+  function continuationCurrent(live: ForegroundSnapshot): boolean {
+    return observeTypingSelection(live, false) !== undefined;
   }
   function present(
     snapshot: ForegroundSnapshot,
@@ -367,11 +389,13 @@ export function createForegroundCoordinator<Context, History, Intent>(
     }
     return false;
   }
-  async function waitForTyping(
-    typing: NonNullable<NonNullable<typeof active>["typing"]>,
-    controller: AbortController,
-  ): Promise<boolean> {
-    while (!isSameEligibleSnapshot(typing.snapshot, host.snapshot())) {
+  async function waitForTyping(typing: TypingState, controller: AbortController): Promise<boolean> {
+    function atExpectedCaret(): boolean {
+      const live = host.snapshot();
+      return isSameEligibleSnapshot(typing.snapshot, live);
+    }
+
+    while (!atExpectedCaret()) {
       const ready = typing.ready;
       let timeout: ReturnType<typeof setTimeout> | undefined;
       const settled = await Promise.race([
@@ -382,18 +406,15 @@ export function createForegroundCoordinator<Context, History, Intent>(
       ]);
       clearTimeout(timeout);
       if (controller.signal.aborted || active?.controller !== controller) return false;
-      if (!settled && !isSameEligibleSnapshot(typing.snapshot, host.snapshot())) {
+      if (!settled && !atExpectedCaret()) {
         host.typing!.expired();
         return false;
       }
-      if (
-        settled &&
-        ready === typing.ready &&
-        !isSameEligibleSnapshot(typing.snapshot, host.snapshot())
-      )
-        return false;
+      if (settled && ready === typing.ready && !atExpectedCaret()) return false;
     }
-    return !controller.signal.aborted && active?.controller === controller;
+    if (controller.signal.aborted || active?.controller !== controller) return false;
+    settleTyping(typing);
+    return true;
   }
   async function validateAndPresent(
     origin: ForegroundSnapshot,
@@ -406,13 +427,11 @@ export function createForegroundCoordinator<Context, History, Intent>(
       const typing = active.typing;
       let snapshot = origin;
       let edit = originalEdit;
-      if (typing?.changed) {
+      if (typing && typing.snapshot !== origin) {
         if (!(await waitForTyping(typing, controller))) return false;
         if (!isSameEligibleSnapshot(typing.snapshot, host.snapshot())) continue;
         if (!host.typing?.current(origin)) return false;
-        const reused = typing.deleted
-          ? inFlightCompletionAfterChanges(originalEdit, origin, typing.snapshot)
-          : inFlightCompletionAfterTyping(originalEdit, origin, typing.snapshot, typing.text);
+        const reused = inFlightCompletionAfterChanges(originalEdit, origin, typing.snapshot);
         if (!reused) {
           host.typing.retry();
           return false;
@@ -432,7 +451,8 @@ export function createForegroundCoordinator<Context, History, Intent>(
       // Typing may advance while validation is pending. Rebase and validate the new edit
       // instead of presenting a candidate validated against an older document.
       const latestTyping = active.typing;
-      if (latestTyping?.changed) {
+      const typingAdvanced = latestTyping && latestTyping.snapshot !== origin;
+      if (typingAdvanced) {
         if (!isSameEligibleSnapshot(snapshot, latestTyping.snapshot)) continue;
         if (!isSameEligibleSnapshot(snapshot, host.snapshot())) continue;
         if (!host.typing?.current(origin)) return false;
@@ -441,16 +461,16 @@ export function createForegroundCoordinator<Context, History, Intent>(
       }
 
       if (!validated) {
-        if (latestTyping?.changed) host.typing!.retry();
+        if (typingAdvanced) host.typing!.retry();
         return false;
       }
       const finalEdit = normalizeEdit(validated, snapshot);
       if (!finalEdit) {
-        if (latestTyping?.changed) host.typing!.retry();
+        if (typingAdvanced) host.typing!.retry();
         return false;
       }
 
-      if (latestTyping?.changed) {
+      if (typingAdvanced) {
         // Transfer only after validation succeeds, so retries never consume the origin.
         host.typing!.transfer(origin, snapshot);
         return present(

@@ -40,7 +40,8 @@ export async function run(): Promise<void> {
           trace: nativeInlineArtifact,
         };
       }
-      const requests = process.env.NEXT_EDIT_FIM_ONLY === "1" ? 0 : await runSessionFixture(setup);
+      if (process.env.NEXT_EDIT_FIM_ONLY === "1") return runFimFixture(setup);
+      const requests = await runSessionFixture(setup);
       await runIntelliSenseShortlist(setup);
       return runFimFixture(setup, requests);
     });

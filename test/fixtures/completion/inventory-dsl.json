@@ -1,0 +1,62 @@
+{
+  "languageId": "inventory-dsl",
+  "cases": [
+    {
+      "name": "extracts the exact Unicode continuation in a custom language",
+      "prefix": "select préférence\nmatch préf",
+      "suffix": "\nlog préférence\n",
+      "response": "match préférence",
+      "expected": "érence"
+    },
+    {
+      "name": "requires replay evidence on both sides and preserves quoted whitespace",
+      "prefix": "section\nsay \"a  b\"\n\t",
+      "suffix": "\n\tsave\nfinish\nnext",
+      "requests": [
+        {
+          "response": "say \"a  b\"\n\tsay \"a  b\"\n\tfinish\n\tsave\n\tsave\nfinish",
+          "status": "invalid"
+        },
+        {
+          "response": "say \"a  b\"\n\tsay \"a b\"\n\tfinish\n\tsave\n\tsave\nfinish",
+          "expected": "say \"a b\"\n\tfinish\n\tsave"
+        },
+        {
+          "response": "say \"a  b\"\n\tlog started\n\tfinish\n\tsave\n\tsave\nfinish",
+          "expected": "log started\n\tfinish\n\tsave"
+        },
+        {
+          "response": "say \"a  b\"\n\tsay \"a  b\"\n\tsave\n\tsave\nfinish",
+          "expected": "say \"a  b\"\n\tsave"
+        },
+        {
+          "prefix": "say \"a  b\"\n\t",
+          "start": 100,
+          "response": "say \"a  b\"\n\tsay \"a  b\"\n\tfinish\n\tsave\n\tsave\nfinish",
+          "expected": "say \"a  b\"\n\tfinish\n\tsave"
+        },
+        {
+          "suffix": "\n\tsave\nfinish",
+          "response": "say \"a  b\"\n\tsay \"a  b\"\n\tfinish\n\tsave\n\tsave\nfinish",
+          "expected": "say \"a  b\"\n\tfinish\n\tsave"
+        }
+      ]
+    },
+    {
+      "name": "preserves spaces before opening punctuation inside a literal",
+      "prefix": "section\nsay \"a (b)\"\n\t",
+      "suffix": "\n\tsave\nfinish\nnext",
+      "requests": [
+        {
+          "response": "say \"a (b)\"\n\tsay \"a(b)\"\n\tfinish\n\tsave\n\tsave\nfinish",
+          "expected": "say \"a(b)\"\n\tfinish\n\tsave"
+        },
+        {
+          "prefix": "section\nprint(\"a (b)\")\n\t",
+          "response": "print(\"a (b)\")\n\tprint(\"a(b)\")\n\tfinish\n\tsave\n\tsave\nfinish",
+          "expected": "print(\"a(b)\")\n\tfinish\n\tsave"
+        }
+      ]
+    }
+  ]
+}

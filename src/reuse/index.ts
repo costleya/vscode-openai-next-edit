@@ -1,5 +1,5 @@
-import { memberReceiverInCode } from "../completion/member-prefix";
 import type { ForegroundEdit, ForegroundSnapshot } from "../lifecycle";
+import { splitsTextPair } from "../text-boundary";
 
 export type CompletedInsertion = Readonly<{
   snapshot: ForegroundSnapshot;
@@ -27,16 +27,6 @@ function eligible(snapshot: ForegroundSnapshot): boolean {
     snapshot.cursor <= snapshot.text.length &&
     snapshot.selection.start === snapshot.cursor &&
     snapshot.selection.end === snapshot.cursor
-  );
-}
-
-function splitsPair(text: string, offset: number): boolean {
-  if (offset <= 0 || offset >= text.length) return false;
-  const before = text.charCodeAt(offset - 1);
-  const after = text.charCodeAt(offset);
-  return (
-    (before === 13 && after === 10) ||
-    (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff)
   );
 }
 
@@ -82,8 +72,8 @@ export function insertedAtCursor(
     !next.text.startsWith(previous.text.slice(0, previous.cursor)) ||
     !next.text.startsWith(change.text, previous.cursor) ||
     !next.text.endsWith(previous.text.slice(previous.cursor)) ||
-    splitsPair(previous.text, previous.cursor) ||
-    splitsPair(next.text, cursor)
+    splitsTextPair(previous.text, previous.cursor) ||
+    splitsTextPair(next.text, cursor)
   )
     return undefined;
 
@@ -107,10 +97,10 @@ export function deletedBeforeCursor(
     change.end !== previous.cursor ||
     change.text !== "" ||
     /[\r\n\u2028\u2029]/.test(previous.text.slice(change.start, change.end)) ||
-    splitsPair(previous.text, change.start) ||
-    splitsPair(previous.text, change.end) ||
+    splitsTextPair(previous.text, change.start) ||
+    splitsTextPair(previous.text, change.end) ||
     next.cursor !== change.start ||
-    splitsPair(next.text, next.cursor)
+    splitsTextPair(next.text, next.cursor)
   )
     return false;
   return next.text === previous.text.slice(0, change.start) + previous.text.slice(previous.cursor);
@@ -121,87 +111,39 @@ export function inFlightCompletionAfterChanges(
   edit: ForegroundEdit,
   original: ForegroundSnapshot,
   current: ForegroundSnapshot,
-): ReturnType<typeof completionAfterTyping> {
-  if (edit.start !== original.cursor || edit.end !== original.cursor) return undefined;
-  const right = original.text.slice(original.cursor);
-  const originalLeft = original.text.slice(0, original.cursor);
-  const left = current.text.slice(0, current.cursor);
-  if (current.text.slice(current.cursor) !== right) return undefined;
-  if (left.startsWith(originalLeft))
-    return inFlightCompletionAfterTyping(edit, original, current, left.slice(originalLeft.length));
-  if (!originalLeft.startsWith(left) || splitsPair(originalLeft, left.length)) return undefined;
-  const missing = originalLeft.slice(left.length) + edit.text;
+): { kind: "remainder"; candidate: CompletedInsertion } | { kind: "consumed" } | undefined {
+  if (
+    edit.start !== original.cursor ||
+    edit.end !== original.cursor ||
+    typeof edit.text !== "string" ||
+    current.text.slice(current.cursor) !== original.text.slice(original.cursor)
+  )
+    return undefined;
+
+  const completedLeft = original.text.slice(0, original.cursor) + edit.text;
+  if (
+    !completedLeft.startsWith(current.text.slice(0, current.cursor)) ||
+    splitsTextPair(completedLeft, current.cursor)
+  )
+    return undefined;
+
+  const remaining = completedLeft.slice(current.cursor);
+  if (!remaining) return { kind: "consumed" };
   return {
     kind: "remainder",
     candidate: {
       snapshot: current,
-      edit: { ...edit, start: current.cursor, end: current.cursor, text: missing },
+      edit: { ...edit, start: current.cursor, end: current.cursor, text: remaining },
     },
   };
-}
-
-function completionAfterTyping(
-  edit: ForegroundEdit,
-  previous: ForegroundSnapshot,
-  next: ForegroundSnapshot,
-  text: string,
-): { kind: "remainder"; candidate: CompletedInsertion } | { kind: "consumed" } | undefined {
-  if (
-    edit.start !== previous.cursor ||
-    edit.end !== previous.cursor ||
-    typeof edit.text !== "string" ||
-    !edit.text.startsWith(text) ||
-    splitsPair(edit.text, text.length)
-  )
-    return undefined;
-  if (text.length === edit.text.length) return { kind: "consumed" };
-  return {
-    kind: "remainder",
-    candidate: {
-      snapshot: next,
-      edit: { ...edit, start: next.cursor, end: next.cursor, text: edit.text.slice(text.length) },
-    },
-  };
-}
-
-export function inFlightCompletionAfterTyping(
-  edit: ForegroundEdit,
-  previous: ForegroundSnapshot,
-  next: ForegroundSnapshot,
-  typed: string,
-): ReturnType<typeof completionAfterTyping> {
-  const reused = completionAfterTyping(edit, previous, next, typed);
-  const duplicateDot = edit.text.startsWith("..");
-  if (
-    (!duplicateDot && reused) ||
-    edit.postApplyCursor !== undefined ||
-    !/^\.(?:[$_\p{ID_Start}][$\p{ID_Continue}]*)?$/u.test(typed) ||
-    !edit.text.startsWith(".")
-  )
-    return reused;
-
-  const receiver = memberReceiverInCode(previous.text, previous.cursor, next.languageId);
-  if (!receiver) return reused;
-
-  const afterDot = duplicateDot ? edit.text.slice(1) : edit.text;
-  const echo = `.${receiver}.`;
-  const stripEcho =
-    receiver.includes(".") &&
-    afterDot.startsWith(echo) &&
-    (typed === "." || !afterDot.startsWith(typed));
-  const repaired = stripEcho ? afterDot.slice(echo.length - 1) : afterDot;
-  if (repaired === edit.text || !/^\.(?:[$_\p{ID_Start}]|$)/u.test(repaired)) return reused;
-
-  return completionAfterTyping({ ...edit, text: repaired }, previous, next, typed) ?? reused;
 }
 
 export function reuseCompletion(
   candidate: CompletedInsertion,
   next: ForegroundSnapshot,
   changes: readonly ForegroundEdit[],
-): { kind: "remainder"; candidate: CompletedInsertion } | { kind: "consumed" } | undefined {
-  const text = insertedAtCursor(candidate.snapshot, next, changes);
-  return text === undefined
+): ReturnType<typeof inFlightCompletionAfterChanges> {
+  return insertedAtCursor(candidate.snapshot, next, changes) === undefined
     ? undefined
-    : completionAfterTyping(candidate.edit, candidate.snapshot, next, text);
+    : inFlightCompletionAfterChanges(candidate.edit, candidate.snapshot, next);
 }

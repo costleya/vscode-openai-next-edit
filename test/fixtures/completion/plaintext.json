@@ -3,42 +3,52 @@
   "insertions": [
     {
       "name": "inserts refusal wording as literal text",
-      "source": "Reply: ⟦I cannot help with that request.⟧\n"
+      "source": "Reply: ⟦I cannot help with that request.⟧\n",
+      "response": "Reply: I cannot help with that request."
     }
   ],
   "cases": [
     {
+      "name": "keeps an exact completion even if a repeated spelling appears plausible",
+      "prefix": "The labels are banana and bananana.\nSelected: banan",
+      "suffix": ".\nOptions include banana and bananana.\n",
+      "response": "Selected: bananana.",
+      "expected": "ana"
+    },
+    {
+      "name": "preserves digits in a number despite a nearby shorter number",
+      "prefix": "The previous amount was 1000.\nThe new amount is 100",
+      "suffix": ".\nThe reference amount is 1000.\n",
+      "response": "The new amount is 100000.",
+      "expected": "000"
+    },
+    {
+      "name": "preserves a pair of repeated words",
+      "prefix": "Whenever we can",
+      "suffix": " on Saturday.\n",
+      "response": "Whenever we can can on Saturday.",
+      "expected": " can"
+    },
+    {
       "name": "preserves a literal escape",
       "prefix": "A literal escape is ",
       "suffix": "\n}",
-      "response": "\\n"
+      "response": "A literal escape is \\n",
+      "expected": "\\n"
     },
     {
-      "name": "preserves literal no-completion text in plaintext source",
+      "name": "preserves a human-readable no-completion phrase",
       "prefix": "The response was: ",
       "suffix": "\n",
-      "response": "No completion.",
-      "status": "edit"
+      "response": "The response was: No completion.",
+      "expected": "No completion."
     },
     {
-      "name": "preserves repeated fields in plaintext",
-      "prefix": "example { recursive: ",
-      "suffix": ")",
-      "response": "{ recursive: true, mode: 0o700 }",
-      "status": "edit"
-    },
-    {
-      "name": "keeps guards for unsafe cursor-line echo",
-      "prefix": "console.l",
-      "suffix": "\n",
-      "response": "console.log(value);",
-      "expected": null
-    },
-    {
-      "name": "preserves repeated console call",
-      "prefix": "  console.log",
-      "suffix": "\n}",
-      "response": ".log(message);"
+      "name": "preserves characters repeated in either anchor",
+      "prefix": "Before: [",
+      "suffix": "] after",
+      "response": "Before: [[nested]] after",
+      "expected": "[nested]"
     }
   ]
 }

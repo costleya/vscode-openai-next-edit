@@ -231,6 +231,7 @@ function setup() {
       executeCommand: vi.fn((id: string, ...args: unknown[]) => commands.get(id)?.(...args)),
     },
     TextDocumentChangeReason: { Undo: 1, Redo: 2 },
+    TextEditorSelectionChangeKind: { Keyboard: 1, Mouse: 2, Command: 3 },
     EndOfLine: { LF: 1, CRLF: 2 },
   };
   const context = {
@@ -277,11 +278,11 @@ function setup() {
   };
 }
 
-function delayedCompletionFixture(prefix = "const value = ", seedHistory = false) {
+function delayedCompletionFixture(prefix = "const value = ", seedHistory = false, suffix = "") {
   const h = setup();
-  h.document.text = seedHistory ? "" : prefix;
-  const offset = h.document.text.length;
-  const initial = { line: 0, character: offset };
+  h.document.text = seedHistory ? suffix : prefix + suffix;
+  const offset = seedHistory ? 0 : prefix.length;
+  const initial = h.document.positionAt(offset);
   h.editor.selection = { active: initial, start: initial, end: initial };
   let finish!: (response: Response) => void;
   let entered!: () => void;
@@ -302,6 +303,10 @@ function delayedCompletionFixture(prefix = "const value = ", seedHistory = false
         ],
       }),
     );
+  const anchors = (index: number): { before: string; after: string } => {
+    const call = fetch.mock.calls[index]!;
+    return JSON.parse(JSON.parse(String(call[1].body)).input);
+  };
   const fetch = vi
     .fn()
     .mockImplementationOnce(() => {
@@ -310,11 +315,14 @@ function delayedCompletionFixture(prefix = "const value = ", seedHistory = false
         finish = resolve;
       });
     })
-    .mockResolvedValue(response("fresh;"));
+    .mockImplementation(() => {
+      const { before, after } = anchors(fetch.mock.calls.length - 1);
+      return Promise.resolve(response(`${before}fresh;${after}`));
+    });
   vi.stubGlobal("fetch", fetch);
   const session = createExtensionSession(h.api, h.context);
   if (seedHistory) {
-    h.document.text = prefix;
+    h.document.text = prefix + suffix;
     h.document.version++;
     h.changes.fire({
       document: h.document,
@@ -330,12 +338,17 @@ function delayedCompletionFixture(prefix = "const value = ", seedHistory = false
     initial,
     started,
     fetch,
+    response,
     session,
-    finish: (text = "a+b;") => finish(response(text)),
+    finish: (insertion = "a+b;") => {
+      const { before, after } = anchors(0);
+      finish(response(before + insertion + after));
+    },
+    finishRaw: (text: string) => finish(response(text)),
   };
 }
 
-function intelliSenseShortlistFixture() {
+function intelliSenseShortlistFixture(observeDiagnostic?: (event: SessionObservation) => void) {
   const h = setup();
   const { beforeTyping, typedText, receiver, suffix, candidates, guidedInsertion } =
     shortlistFixture.typedFragment;
@@ -367,10 +380,10 @@ function intelliSenseShortlistFixture() {
   vi.stubGlobal("fetch", decisions);
   const request = vi.fn<providerModule.ModelProvider["request"]>().mockResolvedValue({
     status: "completed",
-    text: guidedInsertion,
+    text: prefix + guidedInsertion + suffix,
   });
   vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
-  const session = createExtensionSession(h.api, h.context);
+  const session = createExtensionSession(h.api, h.context, { observeDiagnostic });
   h.document.text = prefix + suffix;
   h.document.version++;
   h.editor.selection = { active: cursor, start: cursor, end: cursor };
@@ -961,7 +974,7 @@ describe("extension editor boundary", () => {
           h.editor.selection = { active: moved, start: moved, end: moved };
           h.selection.fire({ textEditor: h.editor });
         }
-        finishFim({ status: "completed", text: " + 1" });
+        finishFim({ status: "completed", text: "const count = 2 + 1;" });
         await bounded(work);
         const items = h.inlineProvider.provideInlineCompletionItems(
           h.document,
@@ -2487,9 +2500,9 @@ describe("extension editor boundary", () => {
   });
 
   it.each([
-    ["const value = ;\n", 14, "const value = ;", "const value = 42;", true],
-    ["const value = ;\n", 14, "const value = ;", "const value = 42 + * 2;", false],
-    ["const old = 1;\nconst value = 2;\n", 29, "const old = 1;", "const old = 1 + * 2;", false],
+    ["const value = ;\n", 15, "const value = ;", "const value = 42;", true],
+    ["const value = ;\n", 15, "const value = ;", "const value = 42 + * 2;", false],
+    ["const old = 1;\nconst value = 2;\n", 31, "const old = 1;", "const old = 1 + * 2;", false],
   ])(
     "validates a structured cursor edit against the resulting document",
     async (text, cursor, anchor, replacement, visible) => {
@@ -2614,7 +2627,7 @@ describe("extension editor boundary", () => {
         active: { line: 0, character: end },
       };
       const output = isContinuation
-        ? "42"
+        ? "const value = 42"
         : JSON.stringify({
             edits: [{ kind: "edit", anchor: "old", occurrence: 0, replacement: "new" }],
           });
@@ -2674,12 +2687,13 @@ describe("extension editor boundary", () => {
   );
 
   it.each([
-    ["typescript", "const value = ", ";\n", "42 + * 2", false],
-    ["typescript", "const broken = ;\nconst value = ", ";\n", "42", true],
-    ["plaintext", "Reply: ", "\n", "hello", true],
+    ["typescript", "const value = ", ";\n", "const value = 42 + * 2;", "42 + * 2", false],
+    ["typescript", "const broken = ;\nconst value = ", ";\n", "const value = 42;", "42", true],
+    ["plaintext", "Reply: ", "\n", "Reply: hello", "hello", true],
+    ["plaintext", "echo:", "echo:", "echo:echo:echo:", "echo:", true],
   ])(
     "validates the actual %s FIM suggestion before native handoff",
-    async (languageId, prefix, suffix, output, visible) => {
+    async (languageId, prefix, suffix, output, insertion, visible) => {
       const h = setup();
       h.document.languageId = languageId;
       h.document.text = prefix + suffix;
@@ -2719,11 +2733,36 @@ describe("extension editor boundary", () => {
           { isCancellationRequested: false },
         );
         expect(items).toHaveLength(visible ? 1 : 0);
-        if (visible) expect(items[0].insertText).toBe(output);
+        if (visible) expect(items[0].insertText).toBe(insertion);
       } finally {
         session.dispose();
         comparison.mockRestore();
         vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+  ] as const)(
+    "uses the editor's %s setting when the FIM snapshot has only one line",
+    async (eol, newline) => {
+      const { h, initial, started, fetch, finishRaw, session } = delayedCompletionFixture();
+      Object.assign(h.document, { eol: h.api.EndOfLine[eol] });
+      try {
+        const work = session.trigger("manual");
+        await bounded(started);
+        const request = JSON.parse(String(fetch.mock.calls[0]![1].body));
+        expect(request.instructions).toContain(`Use ${eol} line endings for the insertion`);
+        finishRaw(`const value = 42;${newline}const next = 43;`);
+        await work;
+        const [item] = h.inlineProvider.provideInlineCompletionItems(h.document, initial, {}, {});
+        expect(item.insertText).toBe(`42;${newline}const next = 43;`);
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        expect(h.document.text).toBe(`const value = 42;${newline}const next = 43;`);
+      } finally {
+        session.dispose();
       }
     },
   );
@@ -2739,7 +2778,7 @@ describe("extension editor boundary", () => {
     h.editor.selection = { active: cursor, start: cursor, end: cursor };
     const request = vi.fn<providerModule.ModelProvider["request"]>().mockResolvedValue({
       status: "completed",
-      text: insertion,
+      text: prefix + insertion + suffix,
     });
     vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
     const session = createExtensionSession(h.api, h.context);
@@ -2748,7 +2787,13 @@ describe("extension editor boundary", () => {
       const commands = vi.mocked(h.api.commands.executeCommand).mock.calls.map(([id]) => id);
       expect(commands).not.toContain("vscode.executeCompletionItemProvider");
       expect(request).toHaveBeenCalledOnce();
-      expect(request.mock.calls[0]![0].input).toBe(JSON.stringify({ languageId, prefix, suffix }));
+      expect(JSON.parse(String(request.mock.calls[0]![0].input))).toEqual({
+        languageId,
+        prefix: "",
+        before: prefix,
+        after: suffix,
+        suffix: "",
+      });
       expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
       expect(h.document.text).toBe(completedDocument);
     } finally {
@@ -2777,8 +2822,10 @@ describe("extension editor boundary", () => {
         const { input, instructions } = request.mock.calls[0]![0];
         expect(JSON.parse(String(input))).toEqual({
           languageId: shortlistFixture.languageId,
-          prefix,
-          suffix,
+          prefix: "",
+          before: prefix,
+          after: suffix,
+          suffix: "",
           allowedPrefixes: [guidedInsertion],
         });
         expect(instructions).toContain("must begin with one exact string from allowedPrefixes");
@@ -2828,7 +2875,7 @@ describe("extension editor boundary", () => {
     async (scenario) => {
       const { h, session, prefix, suffix, lookup, decisions, request } =
         intelliSenseShortlistFixture();
-      const { fallbackInsertion, fallbackDocument } = shortlistFixture.typedFragment;
+      const { fallbackDocument } = shortlistFixture.typedFragment;
       if (scenario === "empty") lookup.mockResolvedValue({ items: [] });
       if (scenario === "unavailable") lookup.mockRejectedValue(new Error("no completion provider"));
       if (scenario === "irrelevant" || scenario === "low-confidence")
@@ -2845,7 +2892,7 @@ describe("extension editor boundary", () => {
           }),
         );
       if (scenario === "failed") decisions.mockResolvedValue(new Response(null, { status: 503 }));
-      request.mockResolvedValue({ status: "completed", text: fallbackInsertion });
+      request.mockResolvedValue({ status: "completed", text: fallbackDocument });
       try {
         await session.trigger("manual");
         expect(lookup).toHaveBeenCalledOnce();
@@ -2855,8 +2902,10 @@ describe("extension editor boundary", () => {
         expect(request).toHaveBeenCalledOnce();
         expect(JSON.parse(String(request.mock.calls[0]![0].input))).toEqual({
           languageId: shortlistFixture.languageId,
-          prefix,
-          suffix,
+          prefix: "",
+          before: prefix,
+          after: suffix,
+          suffix: "",
         });
         expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
         expect(h.document.text).toBe(fallbackDocument);
@@ -2906,53 +2955,142 @@ describe("extension editor boundary", () => {
     },
   );
 
-  it("does not start native collection after the editor closes during request startup", async () => {
-    const h = setup();
-    h.settings.intelliSenseShortlist = true;
-    h.document.languageId = shortlistFixture.languageId;
-    h.document.text = shortlistFixture.closedDuringStartup.source;
-    const cursor = h.document.positionAt(h.document.text.length);
-    h.editor.selection = { active: cursor, start: cursor, end: cursor };
-    const lookup = vi.fn();
-    h.commands.set("vscode.executeCompletionItemProvider", lookup);
-    const markClosed = vi.fn(() => {
-      h.api.window.activeTextEditor = undefined;
+  it("does not dispatch FIM when a shortlist diagnostic synchronously invalidates the request", async () => {
+    const invalidate = vi.fn(() => {
+      h.api.window.state = { focused: false, active: false };
+      h.windowState.fire(h.api.window.state);
     });
-    const status = {
-      tooltip: "",
-      dispose: vi.fn(),
-      show() {
-        if (status.tooltip === "Requesting suggestion") markClosed();
-      },
-    };
-    vi.spyOn(h.api.window, "createStatusBarItem").mockReturnValue(
-      status as unknown as VSCode.StatusBarItem,
-    );
-    const request = vi.fn<providerModule.ModelProvider["request"]>();
-    vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
-    const events: SessionObservation[] = [];
-    const session = createExtensionSession(h.api, h.context, {
-      observeDiagnostic: (event) => {
-        events.push(event);
-      },
+    const { h, session, items, request } = intelliSenseShortlistFixture((event) => {
+      if (event.stage === "intellisense-shortlist") invalidate();
     });
     try {
       await session.trigger("manual");
-      expect(markClosed).toHaveBeenCalledOnce();
-      expect(lookup).not.toHaveBeenCalled();
+      expect(invalidate).toHaveBeenCalledOnce();
       expect(request).not.toHaveBeenCalled();
-      expect(events).toContainEqual(
-        expect.objectContaining({ stage: "validation", reason: "stale" }),
-      );
+      expect(await items()).toEqual([]);
     } finally {
       session.dispose();
     }
   });
 
+  it.each(["IntelliSense", "Decisions"] as const)(
+    "restarts FIM from the live snapshot when typing supersedes pending %s shortlisting",
+    async (stage) => {
+      vi.useFakeTimers();
+      const { h, session, prefix, suffix, lookup, decisions, request } =
+        intelliSenseShortlistFixture();
+      let markEntered!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        markEntered = resolve;
+      });
+      let finish!: () => void;
+      if (stage === "IntelliSense") {
+        lookup.mockImplementationOnce(() => {
+          markEntered();
+          return new Promise((resolve) => {
+            finish = () => resolve({ items: shortlistFixture.typedFragment.candidates });
+          });
+        });
+      } else {
+        decisions.mockImplementationOnce(() => {
+          markEntered();
+          return new Promise((resolve) => {
+            finish = () => resolve(new Response(null, { status: 503 }));
+          });
+        });
+      }
+      try {
+        const pending = session.trigger("automatic");
+        await bounded(entered);
+        lookup.mockResolvedValue({ items: [] });
+        const before = prefix + "g";
+        const cursor = h.document.positionAt(before.length);
+        h.document.text = before + suffix;
+        h.document.version++;
+        h.editor.selection = { active: cursor, start: cursor, end: cursor };
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: prefix.length, rangeLength: 0, text: "g" }],
+        });
+        h.selection.fire({ textEditor: h.editor });
+
+        request.mockResolvedValue({ status: "completed", text: before + "Value" + suffix });
+        finish();
+        await pending;
+        expect(request).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(request).toHaveBeenCalledOnce();
+        expect(JSON.parse(String(request.mock.calls[0]![0].input))).toMatchObject({
+          before,
+          after: suffix,
+        });
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        expect(h.document.text).toBe(before + "Value" + suffix);
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["editor closes", "cursor moves"] as const)(
+    "does not start native collection when the %s during request startup",
+    async (change) => {
+      const h = setup();
+      h.settings.intelliSenseShortlist = true;
+      h.document.languageId = shortlistFixture.languageId;
+      h.document.text = shortlistFixture.invalidatedDuringStartup.source;
+      const cursor = h.document.positionAt(h.document.text.length);
+      h.editor.selection = { active: cursor, start: cursor, end: cursor };
+      const lookup = vi.fn();
+      h.commands.set("vscode.executeCompletionItemProvider", lookup);
+      const invalidate = vi.fn(() => {
+        if (change === "editor closes") h.api.window.activeTextEditor = undefined;
+        else {
+          // The selection can change before VS Code delivers its notification.
+          const moved = h.document.positionAt(0);
+          h.editor.selection = { active: moved, start: moved, end: moved };
+        }
+      });
+      const status = {
+        tooltip: "",
+        dispose: vi.fn(),
+        show() {
+          if (status.tooltip === "Requesting suggestion") invalidate();
+        },
+      };
+      vi.spyOn(h.api.window, "createStatusBarItem").mockReturnValue(
+        status as unknown as VSCode.StatusBarItem,
+      );
+      const request = vi.fn<providerModule.ModelProvider["request"]>();
+      vi.spyOn(providerModule, "createModelProvider").mockReturnValue({
+        request,
+        dispose: vi.fn(),
+      });
+      const events: SessionObservation[] = [];
+      const session = createExtensionSession(h.api, h.context, {
+        observeDiagnostic: (event) => {
+          events.push(event);
+        },
+      });
+      try {
+        await session.trigger("manual");
+        expect(invalidate).toHaveBeenCalledOnce();
+        expect(lookup).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+        expect(events).toContainEqual(
+          expect.objectContaining({ stage: "validation", reason: "stale" }),
+        );
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
   it("waits for a foreground request before completing an anticipated blank line with shortlisting", async () => {
     const h = setup();
     h.settings.intelliSenseShortlist = true;
-    const { source, acceptedEdit, insertion, completedDocument } =
+    const { source, acceptedEdit, reply, completedDocument } =
       shortlistFixture.anticipatedBlankLine;
     h.document.languageId = shortlistFixture.languageId;
     h.document.text = source;
@@ -2966,7 +3104,7 @@ describe("extension editor boundary", () => {
     });
     const request = vi.fn<providerModule.ModelProvider["request"]>().mockResolvedValue({
       status: "completed",
-      text: insertion,
+      text: reply,
     });
     vi.spyOn(providerModule, "createModelProvider").mockReturnValue({ request, dispose: vi.fn() });
     let markAnticipated!: () => void;
@@ -3024,13 +3162,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: JSON.stringify({
-                      edit: {
-                        anchor: "const value = ",
-                        occurrence: 0,
-                        replacement: "const value = 42",
-                      },
-                    }),
+                    text: "const value = 42",
                   },
                 ],
               },
@@ -3080,13 +3212,7 @@ describe("extension editor boundary", () => {
       );
     const fetch = vi
       .fn()
-      .mockResolvedValueOnce(
-        envelope(
-          JSON.stringify({
-            edit: { anchor: prefix, occurrence: 0, replacement: `${prefix}42;` },
-          }),
-        ),
-      )
+      .mockResolvedValueOnce(envelope(`${prefix}42;`))
       .mockResolvedValueOnce(envelope(JSON.stringify({ edits: [] })));
     vi.stubGlobal("fetch", fetch);
     const comparison = vi.spyOn(syntaxGate, "compareReplacementDiagnostics");
@@ -3137,7 +3263,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: "42" }],
+                content: [{ type: "output_text", text: "const value = 42" }],
               },
             ],
           }),
@@ -3206,7 +3332,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: "42",
+                    text: "const value = 42",
                   },
                 ],
               },
@@ -3275,13 +3401,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: JSON.stringify({
-                      edit: {
-                        anchor: prefix + suffix,
-                        occurrence: 0,
-                        replacement: prefix + "foo({ a: 1 })" + suffix,
-                      },
-                    }),
+                    text: prefix + "foo({ a: 1 })" + suffix,
                   },
                 ],
               },
@@ -3349,9 +3469,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: JSON.stringify({
-                      edit: { anchor: prefix, occurrence: 0, replacement: prefix + "a+b;" },
-                    }),
+                    text: prefix + "a+b;",
                   },
                 ],
               },
@@ -3426,8 +3544,8 @@ describe("extension editor boundary", () => {
       );
     const fetch = vi
       .fn()
-      .mockResolvedValueOnce(response("42 + * 2"))
-      .mockResolvedValueOnce(response("42"));
+      .mockResolvedValueOnce(response("const value = 42 + * 2"))
+      .mockResolvedValueOnce(response("const value = 42"));
     vi.stubGlobal("fetch", fetch);
     const comparison = vi.spyOn(syntaxGate, "compareReplacementDiagnostics");
     const session = createExtensionSession(h.api, h.context);
@@ -3468,7 +3586,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: "42" }],
+                content: [{ type: "output_text", text: "const value = 42" }],
               },
             ],
           }),
@@ -3627,7 +3745,7 @@ describe("extension editor boundary", () => {
   it("rejects an invalid off-cursor speculative edit during selection handoff", async () => {
     const h = setup();
     h.settings.intelliSenseShortlist = false;
-    h.document.text = "const x = 1;\n  ";
+    h.document.text = "const x = 1;\nnext";
     const initial = { line: 0, character: 12 };
     h.editor.selection = { active: initial, start: initial, end: initial };
     let started!: () => void;
@@ -3649,7 +3767,11 @@ describe("extension editor boundary", () => {
                 {
                   type: "output_text",
                   text: JSON.stringify({
-                    edit: { anchor: "const x = 1;", occurrence: 0, replacement: "const x = ;" },
+                    edit: {
+                      anchor: "const x = 1;",
+                      occurrence: 0,
+                      replacement: "const x = 1 + * 2;",
+                    },
                   }),
                 },
               ],
@@ -3659,6 +3781,7 @@ describe("extension editor boundary", () => {
       }),
     );
     const comparison = vi.spyOn(syntaxGate, "compareReplacementDiagnostics");
+    vi.spyOn(HistoryTracker.prototype, "getRecords").mockReturnValue([]);
     const session = createExtensionSession(h.api, h.context);
     try {
       expect(session.publish(session.snapshot()!, { start: 12, end: 12, text: " " })).toBe(true);
@@ -3671,7 +3794,7 @@ describe("extension editor boundary", () => {
       expect(comparison).toHaveBeenCalled();
       expect((await comparison.mock.results.at(-1)!.value).status).toBe("introduced");
       expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
-      expect(h.document.text).toBe("const x = 1; \n  ");
+      expect(h.document.text).toBe("const x = 1; \nnext");
     } finally {
       session.dispose();
       comparison.mockRestore();
@@ -5682,7 +5805,7 @@ describe("extension editor boundary", () => {
           content: [
             {
               type: "output_text",
-              text: "42",
+              text: "const value = 42",
             },
           ],
         },
@@ -5812,7 +5935,7 @@ describe("extension editor boundary", () => {
       )
       .mockImplementationOnce(async () => {
         started();
-        return envelope("value");
+        return envelope("a!\nvalue  ");
       });
     vi.stubGlobal("fetch", fetch);
     const session = createExtensionSession(h.api, h.context);
@@ -5832,7 +5955,7 @@ describe("extension editor boundary", () => {
       });
       expect(speculativeBody.text).not.toHaveProperty("format");
       const input = JSON.parse(speculativeBody.input);
-      expect(input).toMatchObject({ prefix: "a!\n", suffix: "  " });
+      expect(input).toMatchObject({ prefix: "", before: "a!\n", after: "  ", suffix: "" });
       const target = { line: 1, character: 0 };
       h.editor.selection = { active: target, start: target, end: target };
       h.selection.fire({ textEditor: h.editor });
@@ -6426,7 +6549,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: "42",
+                    text: "const value = 42",
                   },
                 ],
               },
@@ -8258,13 +8381,7 @@ describe("extension editor boundary", () => {
                 content: [
                   {
                     type: "output_text",
-                    text: JSON.stringify({
-                      edit: {
-                        anchor: "const value = ",
-                        occurrence: 0,
-                        replacement: "const value = 42",
-                      },
-                    }),
+                    text: "const value = 42",
                   },
                 ],
               },
@@ -8483,7 +8600,7 @@ describe("extension editor boundary", () => {
           }),
         ),
       )
-      .mockResolvedValueOnce(response(" + 1"));
+      .mockResolvedValueOnce(response("const count = 2 + 1;"));
     vi.stubGlobal("fetch", fetch);
     const session = createExtensionSession(h.api, h.context);
     try {
@@ -8978,6 +9095,190 @@ describe("extension editor boundary", () => {
     }
   });
 
+  it("expires a held completion without retrying when the editor disappears during caret settlement", async () => {
+    vi.useFakeTimers();
+    const { h, offset, started, fetch, finish, session } = delayedCompletionFixture();
+    try {
+      const work = session.trigger("manual");
+      const settled = vi.fn();
+      void work.then(settled);
+      await bounded(started);
+      h.document.text += "a";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "a" }],
+      });
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).not.toHaveBeenCalled();
+      h.api.window.activeTextEditor = undefined;
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await work;
+      expect(settled).toHaveBeenCalledOnce();
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(h.api.commands.executeCommand).not.toHaveBeenCalledWith(
+        "editor.action.inlineSuggest.trigger",
+      );
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+      expect(h.document.text).toBe("const value = a");
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("discards pending insertion placement when a manual request supersedes retained typing", async () => {
+    vi.useFakeTimers();
+    const prefix = "const values = ";
+    const { h, offset, started, fetch, response, finishRaw, session } =
+      delayedCompletionFixture(prefix);
+    try {
+      const work = session.trigger("automatic");
+      await bounded(started);
+      const [, init] = fetch.mock.calls[0]!;
+      h.document.text += "[]";
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "[]" }],
+      });
+      expect(init.signal.aborted).toBe(false);
+
+      fetch.mockResolvedValueOnce(response('{"edits":[]}'));
+      await session.trigger("manual");
+      expect(init.signal.aborted).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const second = JSON.parse(String(fetch.mock.calls[1]![1].body));
+      expect(second.model).toBe(providerModule.modelForRoute("next-edit"));
+      finishRaw(prefix + "[];");
+      await work;
+
+      const inside = h.document.positionAt(offset + 1);
+      h.editor.selection = { active: inside, start: inside, end: inside };
+      h.selection.fire({
+        textEditor: h.editor,
+        kind: h.api.TextEditorSelectionChangeKind.Keyboard,
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(h.inlineProvider.provideInlineCompletionItems(h.document, inside, {}, {})).toEqual([]);
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+      expect(h.document.text).toBe(prefix + "[]");
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    "before the final caret",
+    "after the final caret",
+    "after unrelated navigation",
+    "after an intermediate mouse move",
+    "after an intermediate command move",
+  ] as const)(
+    "handles staggered VS Code typing notifications with a response %s",
+    async (timing) => {
+      vi.useFakeTimers();
+      const prefix = "function sayHello() {\n    ";
+      const suffix = "\n}\n";
+      const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(
+        prefix,
+        false,
+        suffix,
+      );
+      const select = (at: number, kind?: keyof typeof h.api.TextEditorSelectionChangeKind) => {
+        const position = h.document.positionAt(at);
+        h.editor.selection = { active: position, start: position, end: position };
+        h.selection.fire({
+          textEditor: h.editor,
+          kind: kind && h.api.TextEditorSelectionChangeKind[kind],
+        });
+        return position;
+      };
+      const insert = (at: number, text: string) => {
+        h.document.text = h.document.text.slice(0, at) + text + h.document.text.slice(at);
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: at, rangeLength: 0, text }],
+        });
+      };
+      const insertion = 'console.log("Hello!");';
+      try {
+        const work = session.trigger("automatic");
+        await bounded(started);
+        const [, init] = fetch.mock.calls[0]!;
+        expect(JSON.parse(String(init.body)).model).toBe(
+          providerModule.modelForRoute("continuation"),
+        );
+        insert(offset, "c");
+        h.changes.fire({ document: h.document, contentChanges: [] });
+        insert(offset + 1, "o");
+        const navigationKind =
+          timing === "after an intermediate mouse move"
+            ? "Mouse"
+            : timing === "after an intermediate command move"
+              ? "Command"
+              : undefined;
+        const intermediateKind =
+          timing === "after the final caret" ? undefined : (navigationKind ?? "Keyboard");
+        const intermediate = select(offset + 1, intermediateKind);
+        expect(init.signal.aborted).toBe(navigationKind !== undefined);
+
+        if (timing === "after unrelated navigation" || navigationKind) {
+          const navigated = timing === "after unrelated navigation" ? select(0) : intermediate;
+          expect(init.signal.aborted).toBe(true);
+          finish(insertion);
+          await work;
+          expect(
+            h.inlineProvider.provideInlineCompletionItems(h.document, navigated, {}, {}),
+          ).toEqual([]);
+          expect(h.document.text).toBe(prefix + "co" + suffix);
+          return;
+        }
+
+        if (timing === "before the final caret") {
+          finish(insertion);
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(h.api.commands.executeCommand).not.toHaveBeenCalledWith(
+          "editor.action.inlineSuggest.trigger",
+        );
+        const final = select(offset + 2, "Keyboard");
+        if (timing === "after the final caret") finish(insertion);
+        await work;
+
+        const items = () =>
+          h.inlineProvider.provideInlineCompletionItems(
+            h.document,
+            h.editor.selection.active,
+            {},
+            {},
+          );
+        expect(items()).toEqual([
+          expect.objectContaining({
+            insertText: 'nsole.log("Hello!");',
+            range: { start: final, end: final },
+          }),
+        ]);
+        expect(init.signal.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(fetch).toHaveBeenCalledOnce();
+
+        select(offset + 1, "Keyboard");
+        expect(items()).toEqual([]);
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+        expect(h.document.text).toBe(prefix + "co" + suffix);
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it.each([
     ["before", "a"],
     ["after", "a"],
@@ -9009,33 +9310,6 @@ describe("extension editor boundary", () => {
       h.editor.selection = { active: moved, start: moved, end: moved };
       h.selection.fire({ textEditor: h.editor });
       if (timing === "after") changeDiagnostics();
-      if (typed === "z")
-        fetch.mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              status: "completed",
-              output: [
-                {
-                  type: "message",
-                  role: "assistant",
-                  status: "completed",
-                  content: [
-                    {
-                      type: "output_text",
-                      text: JSON.stringify({
-                        edit: {
-                          anchor: "const value = z",
-                          occurrence: 0,
-                          replacement: "const value = zfresh;",
-                        },
-                      }),
-                    },
-                  ],
-                },
-              ],
-            }),
-          ),
-        );
       finish();
       await work;
       await vi.advanceTimersByTimeAsync(1000);
@@ -9051,7 +9325,7 @@ describe("extension editor boundary", () => {
       expect(fetch).toHaveBeenCalledTimes(typed === "a" ? 1 : 2);
       if (typed === "z") {
         const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-        expect(JSON.parse(request.input).active.text).toBe("const value = z");
+        expect(JSON.parse(request.input)).toMatchObject({ before: "const value = z", after: "" });
       }
     } finally {
       session.dispose();
@@ -9105,9 +9379,6 @@ describe("extension editor boundary", () => {
 
   it.each([
     ["typescript", "  process.stdout", ".", ".write(value);", "write(value);"],
-    ["typescript", "  process.stdout", ".", "..write(value);", "write(value);"],
-    ["typescript", "  process.stdout", ".", "..process.stdout.write(value);", "write(value);"],
-    ["typescript", "  process.stdout", ".", "..process.stdout.", ""],
     [
       "typescript",
       "  process.stdout",
@@ -9115,19 +9386,18 @@ describe("extension editor boundary", () => {
       ".process.stdout.write(value);",
       "process.stdout.write(value);",
     ],
-    ["typescript", "  process.stdout", ".wr", "..write(value);", "ite(value);"],
-    ["typescript", "  process.stdout", ".wr", ".process.stdout.write(value);", "ite(value);"],
+    ["typescript", "  process.stdout", ".wr", ".write(value);", "ite(value);"],
     ["typescript", "  node", ".", ".node.child", "node.child"],
     ["typescript", "  42", ".", "..toString()", ".toString()"],
     ["typescript", "const values = [", ".", "...items];", "..items];"],
     ["rust", "fn f() { let range = start", ".", "..end; }", ".end; }"],
-    ["typescript", "const text = `\nprocess.stdout", ".", "..example", ".example"],
-    ["typescript", "const text = `done`;\nprocess.stdout", ".", "..write(value);", "write(value);"],
+    ["typescript", "const text = `\nprocess.stdout", ".", "..example`", ".example`"],
+    ["typescript", "const text = `done`;\nprocess.stdout", ".", ".write(value);", "write(value);"],
     [
       "typescript",
       'const text = `hello ${name}\n"quoted"`;\nprocess.stdout',
       ".",
-      "..write(value);",
+      ".write(value);",
       "write(value);",
     ],
   ])(
@@ -9157,12 +9427,10 @@ describe("extension editor boundary", () => {
           {},
           { isCancellationRequested: false },
         );
-        expect(items.map((item: { insertText: string }) => item.insertText)).toEqual(
-          remainder ? [remainder] : [],
-        );
+        expect(items.map((item: { insertText: string }) => item.insertText)).toEqual([remainder]);
         await vi.advanceTimersByTimeAsync(1000);
         expect(fetch).toHaveBeenCalledOnce();
-        if (remainder) await h.commands.get("openaiNextEdit.acceptSuggestion")!();
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
         expect(h.document.text).toBe(prefix + typed + remainder);
       } finally {
         session.dispose();
@@ -9247,6 +9515,158 @@ describe("extension editor boundary", () => {
     }
   });
 
+  it.each([
+    {
+      name: "copied branch and following assignment",
+      insertion: "if (messageOf(error)) {\n      process.exitCode = 1;\n    }",
+      visible: false,
+    },
+    { name: "new branch body", insertion: "console.error(error);", visible: true },
+  ])("handles a $name in a blank line completion", async ({ insertion, visible }) => {
+    const outerPrefix = "function handle(error: unknown) {\n";
+    const before = "  if(messageOf(error)) {\n    ";
+    const after = "\n  }\n  process.exitCode = 1;";
+    const outerSuffix = "\n}\n";
+    const { h, initial, started, fetch, finishRaw, session } = delayedCompletionFixture(
+      outerPrefix + before,
+      false,
+      after + outerSuffix,
+    );
+    try {
+      const work = session.trigger("automatic");
+      await bounded(started);
+      const request = JSON.parse(String(fetch.mock.calls[0]![1].body));
+      expect(request.model).toBe(providerModule.modelForRoute("continuation"));
+      expect(JSON.parse(request.input)).toEqual({
+        languageId: "typescript",
+        prefix: outerPrefix,
+        before,
+        after,
+        suffix: outerSuffix,
+      });
+      finishRaw(before + insertion + after);
+      await work;
+      const items = h.inlineProvider.provideInlineCompletionItems(h.document, initial, {}, {});
+      if (visible) {
+        expect(items).toEqual([
+          expect.objectContaining({
+            insertText: insertion,
+            range: { start: initial, end: initial },
+          }),
+        ]);
+      } else {
+        expect(items).toEqual([]);
+        expect(h.appendOutputLine.mock.calls.map(([line]) => line)).toContainEqual(
+          expect.stringMatching(/stage=validation\b.*\breason=invalid-response\b/),
+        );
+      }
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(visible);
+      expect(h.document.text).toBe(
+        outerPrefix + before + (visible ? insertion : "") + after + outerSuffix,
+      );
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("rejects the unanchored deadline reply after automatic typing on a new line", async () => {
+    vi.useFakeTimers();
+    const outerPrefix = "  const deadline = Date.now() + timeout;\n";
+    const suffix = "\n  while (Date.now() < deadline) {\n  }";
+    const { h, offset, started, fetch, finishRaw, session } = delayedCompletionFixture(
+      outerPrefix + "  dea",
+      false,
+      suffix,
+    );
+    try {
+      h.document.text = outerPrefix + "  dead" + suffix;
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "d" }],
+      });
+      const position = h.document.positionAt(offset + 1);
+      h.editor.selection = { active: position, start: position, end: position };
+      h.selection.fire({ textEditor: h.editor });
+      await vi.advanceTimersByTimeAsync(300);
+      await bounded(started);
+      const request = JSON.parse(String(fetch.mock.calls[0]![1].body));
+      expect(request.model).toBe(providerModule.modelForRoute("continuation"));
+      expect(JSON.parse(request.input)).toEqual({
+        languageId: "typescript",
+        prefix: outerPrefix,
+        before: "  dead",
+        after: "",
+        suffix,
+      });
+      finishRaw("eadline = Date.now() + timeout;");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.appendOutputLine.mock.calls.map(([line]) => line)).toContainEqual(
+        expect.stringMatching(/stage=validation\b.*\breason=invalid-response\b/),
+      );
+      expect(h.api.commands.executeCommand).not.toHaveBeenCalledWith(
+        "editor.action.inlineSuggest.trigger",
+      );
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+      expect(h.document.text).toBe(outerPrefix + "  dead" + suffix);
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("hands off and natively accepts only line when ead was typed during the deadline request", async () => {
+    vi.useFakeTimers();
+    const { h, offset, started, fetch, finishRaw, session } = delayedCompletionFixture(
+      "  ",
+      false,
+      "\nwhile (Date.now() < deadline) {}",
+    );
+    const applyTyping = (at: number, text: string) => {
+      h.document.text = h.document.text.slice(0, at) + text + h.document.text.slice(at);
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: at, rangeLength: 0, text }],
+      });
+      const position = h.document.positionAt(at + text.length);
+      h.editor.selection = { active: position, start: position, end: position };
+      h.selection.fire({ textEditor: h.editor });
+      return position;
+    };
+    try {
+      applyTyping(offset, "d");
+      await vi.advanceTimersByTimeAsync(300);
+      await bounded(started);
+      const request = JSON.parse(String(fetch.mock.calls[0]![1].body));
+      expect(JSON.parse(request.input)).toMatchObject({ before: "  d", after: "" });
+
+      const position = applyTyping(offset + 1, "ead");
+      expect(fetch.mock.calls[0]![1].signal.aborted).toBe(false);
+      finishRaw("  deadline");
+      await vi.advanceTimersByTimeAsync(0);
+
+      const [item] = h.inlineProvider.provideInlineCompletionItems(h.document, position, {}, {});
+      expect(item.insertText).toBe("line");
+      expect(item.range).toEqual({ start: position, end: position });
+      expect(item.command.arguments).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledOnce();
+
+      applyTyping(offset + "dead".length, item.insertText);
+      h.commands.get(item.command.command)!(...item.command.arguments);
+      expect(h.document.text).toBe("  deadline\nwhile (Date.now() < deadline) {}");
+      expect(h.appendOutputLine.mock.calls.map(([line]) => line)).toContainEqual(
+        expect.stringMatching(/stage=accepted\b/),
+      );
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("previews and accepts a fresh completion after an existing member dot", async () => {
     const prefix =
       'const message = `hello ${JSON.stringify({ status: state })}\n"quoted"`;\n  process.';
@@ -9254,7 +9674,7 @@ describe("extension editor boundary", () => {
     try {
       const work = session.trigger("manual");
       await started;
-      finish(".stdout.write(value);\n");
+      finish("stdout.write(value);\n");
       await work;
       const position = h.document.positionAt(prefix.length);
       const items = h.inlineProvider.provideInlineCompletionItems(
@@ -10041,30 +10461,10 @@ describe("extension editor boundary", () => {
           expect(h.document.text).toBe("process.stdout.write(message);");
         } else {
           expect(items()).toEqual([]);
-          fetch.mockResolvedValueOnce(
-            new Response(
-              JSON.stringify({
-                status: "completed",
-                output: [
-                  {
-                    type: "message",
-                    role: "assistant",
-                    status: "completed",
-                    content: [
-                      {
-                        type: "output_text",
-                        text: "fresh;",
-                      },
-                    ],
-                  },
-                ],
-              }),
-            ),
-          );
           await vi.advanceTimersByTimeAsync(1000);
           expect(fetch).toHaveBeenCalledTimes(2);
           const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-          expect(JSON.parse(request.input)).toMatchObject({ prefix: shortened, suffix: "" });
+          expect(JSON.parse(request.input)).toMatchObject({ before: shortened, after: "" });
           expect(items()[0]?.insertText).toBe("fresh;");
         }
       } finally {
@@ -10111,56 +10511,65 @@ describe("extension editor boundary", () => {
     }
   });
 
-  it.each(["immediate", "deferred", "response-before-selection"] as const)(
-    "requests a fresh snapshot after auto-closing parentheses with %s caret update",
-    async (ordering) => {
+  it.each(
+    (
+      [
+        "immediate",
+        "deferred",
+        "response-before-selection",
+        "silent-before-response",
+        "silent-after-response",
+      ] as const
+    ).flatMap((ordering) => [
+      {
+        ordering,
+        pairName: "parentheses",
+        beforePair: "console.log",
+        opening: "(",
+        closing: ")",
+        oldInsertion: "(old);",
+      },
+      {
+        ordering,
+        pairName: "brackets",
+        beforePair: "const values = ",
+        opening: "[",
+        closing: "]",
+        oldInsertion: "[];",
+      },
+    ]),
+  )(
+    "requests a fresh snapshot inside $pairName with $ordering caret update",
+    async ({ ordering, beforePair, opening, closing, oldInsertion }) => {
       vi.useFakeTimers();
-      const prefix = "console.log";
-      const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(prefix, true);
+      const { h, offset, started, fetch, response, finish, session } = delayedCompletionFixture(
+        beforePair,
+        true,
+      );
+      const before = beforePair + opening;
+      const pair = opening + closing;
+      const silent = ordering === "silent-before-response" || ordering === "silent-after-response";
+      const replyFirst =
+        ordering === "response-before-selection" || ordering === "silent-after-response";
       try {
         const work = session.trigger("manual");
         await started;
-        fetch.mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              status: "completed",
-              output: [
-                {
-                  type: "message",
-                  role: "assistant",
-                  status: "completed",
-                  content: [
-                    {
-                      type: "output_text",
-                      text: JSON.stringify({
-                        edit: {
-                          anchor: "console.log()",
-                          occurrence: 0,
-                          replacement: "console.log(message)",
-                        },
-                      }),
-                    },
-                  ],
-                },
-              ],
-            }),
-          ),
-        );
-        h.document.text += "()";
+        fetch.mockResolvedValueOnce(response(before + "message" + closing));
+        h.document.text += pair;
         h.document.version++;
         const position = h.document.positionAt(offset + 1);
         if (ordering === "immediate")
           h.editor.selection = { active: position, start: position, end: position };
         h.changes.fire({
           document: h.document,
-          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "()" }],
+          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: pair }],
         });
-        if (ordering === "response-before-selection") {
-          finish("(old);");
+        if (replyFirst) {
+          finish(oldInsertion);
           await vi.advanceTimersByTimeAsync(0);
         }
         h.editor.selection = { active: position, start: position, end: position };
-        h.selection.fire({ textEditor: h.editor });
+        if (!silent) h.selection.fire({ textEditor: h.editor });
         if (ordering === "response-before-selection") {
           expect(
             h.inlineProvider.provideInlineCompletionItems(
@@ -10170,17 +10579,17 @@ describe("extension editor boundary", () => {
               { isCancellationRequested: false },
             ),
           ).toEqual([]);
-        } else {
+        } else if (!silent) {
           expect(fetch.mock.calls[0]![1].signal.aborted).toBe(true);
         }
-        if (ordering !== "response-before-selection") finish("(old);");
+        if (!replyFirst) finish(oldInsertion);
+        if (silent) await vi.advanceTimersByTimeAsync(2000);
         await work;
         await vi.advanceTimersByTimeAsync(1000);
         expect(fetch).toHaveBeenCalledTimes(2);
         const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
         const input = JSON.parse(request.input);
-        expect(input.active.text).toBe("console.log()");
-        expect(input.cursor).toEqual({ offset: offset + 1, line: 0, column: offset + 1 });
+        expect(input).toMatchObject({ before, after: closing });
         const items = h.inlineProvider.provideInlineCompletionItems(
           h.document,
           position,
@@ -10188,8 +10597,14 @@ describe("extension editor boundary", () => {
           { isCancellationRequested: false },
         );
         expect(items.map((item: { insertText: string }) => item.insertText)).toEqual(["message"]);
+        if (silent)
+          expect(
+            vi
+              .mocked(h.api.commands.executeCommand)
+              .mock.calls.filter(([id]) => id === "editor.action.inlineSuggest.trigger"),
+          ).toHaveLength(1);
         await h.commands.get("openaiNextEdit.acceptSuggestion")!();
-        expect(h.document.text).toBe("console.log(message)");
+        expect(h.document.text).toBe(before + "message" + closing);
       } finally {
         session.dispose();
         vi.unstubAllGlobals();
@@ -10198,25 +10613,251 @@ describe("extension editor boundary", () => {
     },
   );
 
-  it("reuses a matching in-flight completion after pasting parentheses", async () => {
+  it.each([false, true])(
+    "handles an insertion after an automatic request with no caret notification (dismissed: %s)",
+    async (dismissed) => {
+      vi.useFakeTimers();
+      const prefix = "const values =";
+      const { h, offset, started, fetch, response, finishRaw, session } =
+        delayedCompletionFixture(prefix);
+      try {
+        h.document.text += " ";
+        h.document.version++;
+        const afterSpace = h.document.positionAt(offset + 1);
+        h.editor.selection = { active: afterSpace, start: afterSpace, end: afterSpace };
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: " " }],
+        });
+        await vi.advanceTimersByTimeAsync(300);
+        await bounded(started);
+        expect(fetch).toHaveBeenCalledOnce();
+        const [, init] = fetch.mock.calls[0]!;
+        const first = JSON.parse(String(init.body));
+        expect(first.model).toBe(providerModule.modelForRoute("continuation"));
+        expect(JSON.parse(first.input)).toMatchObject({ before: prefix + " ", after: "" });
+        fetch.mockResolvedValueOnce(response(prefix + " [message]"));
+
+        h.document.text += "[]";
+        h.document.version++;
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: offset + 1, rangeLength: 0, text: "[]" }],
+        });
+        expect(init.signal.aborted).toBe(false);
+        if (dismissed) await h.commands.get("openaiNextEdit.dismissSuggestion")!();
+        const inside = h.document.positionAt(offset + 2);
+        h.editor.selection = { active: inside, start: inside, end: inside };
+        h.selection.fire({
+          textEditor: h.editor,
+          kind: h.api.TextEditorSelectionChangeKind.Keyboard,
+        });
+        expect(init.signal.aborted).toBe(true);
+        finishRaw(prefix + " [];");
+        await vi.advanceTimersByTimeAsync(1000);
+        if (dismissed) {
+          expect(fetch).toHaveBeenCalledOnce();
+          expect(h.inlineProvider.provideInlineCompletionItems(h.document, inside, {}, {})).toEqual(
+            [],
+          );
+          expect(h.document.text).toBe(prefix + " []");
+          return;
+        }
+        expect(fetch).toHaveBeenCalledTimes(2);
+        const second = JSON.parse(String(fetch.mock.calls[1]![1].body));
+        expect(second.model).toBe(providerModule.modelForRoute("continuation"));
+        expect(JSON.parse(second.input)).toMatchObject({ before: prefix + " [", after: "]" });
+        const [item] = h.inlineProvider.provideInlineCompletionItems(h.document, inside, {}, {});
+        expect(item.insertText).toBe("message");
+        expect(item.range).toEqual({ start: inside, end: inside });
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(true);
+        expect(h.document.text).toBe(prefix + " [message]");
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    "already placed without a notification",
+    "already placed with a duplicate notification",
+    "moved silently after the document change",
+  ] as const)("uses an interior caret once when it is %s", async (ordering) => {
     vi.useFakeTimers();
-    const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(
-      "console.log",
-      true,
-    );
+    const h = setup();
+    const prefix = "const values = ";
+    const pair = "[ ]";
+    const offset = prefix.length;
+    h.document.text = prefix;
+    const initial = h.document.positionAt(offset);
+    h.editor.selection = { active: initial, start: initial, end: initial };
+    const response = (text: string) =>
+      Response.json({
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text }],
+          },
+        ],
+      });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(response("<|no_completion|>"))
+      .mockResolvedValueOnce(response('{"edits":[]}'));
+    vi.stubGlobal("fetch", fetch);
+    const session = createExtensionSession(h.api, h.context);
     try {
-      const work = session.trigger("manual");
-      await started;
-      h.document.text += "()";
+      h.document.text += pair;
+      h.document.version++;
+      const inside = h.document.positionAt(offset + 1);
+      const placement = { active: inside, start: inside, end: inside };
+      const movedSilently = ordering === "moved silently after the document change";
+      if (!movedSilently) h.editor.selection = placement;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: pair }],
+      });
+      if (movedSilently) {
+        await vi.advanceTimersByTimeAsync(150);
+        expect(fetch).not.toHaveBeenCalled();
+        h.editor.selection = placement;
+      }
+      if (ordering === "already placed with a duplicate notification") {
+        h.selection.fire({
+          textEditor: h.editor,
+          kind: h.api.TextEditorSelectionChangeKind.Keyboard,
+        });
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledOnce();
+      const first = JSON.parse(String(fetch.mock.calls[0]![1].body));
+      expect(first.model).toBe(providerModule.modelForRoute("continuation"));
+      expect(JSON.parse(first.input)).toMatchObject({ before: prefix + "[", after: " ]" });
+
+      const navigated = h.document.positionAt(offset + 2);
+      h.editor.selection = { active: navigated, start: navigated, end: navigated };
+      h.selection.fire({
+        textEditor: h.editor,
+        kind: h.api.TextEditorSelectionChangeKind.Keyboard,
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledOnce();
+      await session.trigger("manual");
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const second = JSON.parse(String(fetch.mock.calls[1]![1].body));
+      expect(second.model).toBe(providerModule.modelForRoute("next-edit"));
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels an active interior completion when Left moves back to the insertion start", async () => {
+    vi.useFakeTimers();
+    const prefix = "const values = ";
+    const { h, offset, initial, started, fetch, finishRaw, session } =
+      delayedCompletionFixture(prefix);
+    try {
+      h.document.text += "[]";
       h.document.version++;
       h.changes.fire({
         document: h.document,
-        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "()" }],
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "[]" }],
+      });
+      const inside = h.document.positionAt(offset + 1);
+      h.editor.selection = { active: inside, start: inside, end: inside };
+      await vi.advanceTimersByTimeAsync(300);
+      await bounded(started);
+      expect(fetch).toHaveBeenCalledOnce();
+      const [, init] = fetch.mock.calls[0]!;
+      const first = JSON.parse(String(init.body));
+      expect(JSON.parse(first.input)).toMatchObject({ before: prefix + "[", after: "]" });
+
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      h.selection.fire({
+        textEditor: h.editor,
+        kind: h.api.TextEditorSelectionChangeKind.Keyboard,
+      });
+      expect(init.signal.aborted).toBe(true);
+      finishRaw(prefix + "[message]");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(h.inlineProvider.provideInlineCompletionItems(h.document, initial, {}, {})).toEqual(
+        [],
+      );
+      expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+      expect(h.document.text).toBe(prefix + "[]");
+    } finally {
+      session.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["inside", "at the end of"] as const)(
+    "cancels pending automatic work after the editor already placed the caret %s a paste",
+    async (placement) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const prefix = "const values = ";
+      const paste = "[ ]";
+      const offset = prefix.length;
+      h.document.text = prefix;
+      const initial = h.document.positionAt(offset);
+      h.editor.selection = { active: initial, start: initial, end: initial };
+      const session = createExtensionSession(h.api, h.context);
+      try {
+        h.document.text += paste;
+        h.document.version++;
+        const placedOffset = offset + paste.length - (placement === "inside" ? 1 : 0);
+        const placed = h.document.positionAt(placedOffset);
+        h.editor.selection = { active: placed, start: placed, end: placed };
+        h.changes.fire({
+          document: h.document,
+          contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: paste }],
+        });
+        await vi.advanceTimersByTimeAsync(150);
+        expect(unexpectedFetch).not.toHaveBeenCalled();
+
+        const moved = h.document.positionAt(placedOffset - 1);
+        h.editor.selection = { active: moved, start: moved, end: moved };
+        h.selection.fire({
+          textEditor: h.editor,
+          kind: h.api.TextEditorSelectionChangeKind.Keyboard,
+        });
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(unexpectedFetch).not.toHaveBeenCalled();
+        expect(await h.commands.get("openaiNextEdit.acceptSuggestion")!()).toBe(false);
+        expect(h.document.text).toBe(prefix + paste);
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    ["console.log", "()"],
+    ["const values = ", "[]"],
+  ] as const)("reuses a matching in-flight completion at the end of %s%s", async (prefix, pair) => {
+    vi.useFakeTimers();
+    const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(prefix, true);
+    try {
+      const work = session.trigger("manual");
+      await started;
+      h.document.text += pair;
+      h.document.version++;
+      h.changes.fire({
+        document: h.document,
+        contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: pair }],
       });
       const position = h.document.positionAt(offset + 2);
       h.editor.selection = { active: position, start: position, end: position };
       h.selection.fire({ textEditor: h.editor });
-      finish("();");
+      finish(pair + ";");
       await work;
       const items = h.inlineProvider.provideInlineCompletionItems(
         h.document,
@@ -10259,32 +10900,12 @@ describe("extension editor boundary", () => {
       position = h.document.positionAt(offset);
       h.editor.selection = { active: position, start: position, end: position };
       h.selection.fire({ textEditor: h.editor });
-      fetch.mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            status: "completed",
-            output: [
-              {
-                type: "message",
-                role: "assistant",
-                status: "completed",
-                content: [
-                  {
-                    type: "output_text",
-                    text: "fresh;",
-                  },
-                ],
-              },
-            ],
-          }),
-        ),
-      );
       finish(".write(message);");
       await work;
       await vi.advanceTimersByTimeAsync(1000);
       expect(fetch).toHaveBeenCalledTimes(2);
       const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-      expect(JSON.parse(request.input)).toMatchObject({ prefix: "process.stdoux", suffix: "" });
+      expect(JSON.parse(request.input)).toMatchObject({ before: "process.stdoux", after: "" });
       const items = h.inlineProvider.provideInlineCompletionItems(
         h.document,
         position,
@@ -10299,7 +10920,7 @@ describe("extension editor boundary", () => {
     }
   });
 
-  it("reuses a repaired member completion after typing and correcting a character", async () => {
+  it("reuses a member completion after typing and correcting a character", async () => {
     vi.useFakeTimers();
     const { h, offset, started, fetch, finish, session } = delayedCompletionFixture(
       "process.stdout",
@@ -10326,7 +10947,7 @@ describe("extension editor boundary", () => {
         h.editor.selection = { active: position, start: position, end: position };
         h.selection.fire({ textEditor: h.editor });
       }
-      finish("..write(message);");
+      finish(".write(message);");
       await work;
       const items = h.inlineProvider.provideInlineCompletionItems(
         h.document,
@@ -10391,14 +11012,14 @@ describe("extension editor boundary", () => {
   );
 
   it.each([
-    ["a+b;", false],
-    ["a+b;", true],
+    ["const value = a+b;", false],
+    ["const value = a+b;", true],
     ["<|no_completion|>", false],
   ])(
     "requests the current document after typing and an in-flight response of %s (delayed selection: %s)",
     async (firstResponse, delayedSelection) => {
       vi.useFakeTimers();
-      const { h, offset, started, fetch, finish, session } = delayedCompletionFixture();
+      const { h, offset, started, fetch, finishRaw, session } = delayedCompletionFixture();
       const moved = { line: 0, character: offset + 1 };
       try {
         const work = session.trigger("manual");
@@ -10410,34 +11031,8 @@ describe("extension editor boundary", () => {
           contentChanges: [{ rangeOffset: offset, rangeLength: 0, text: "z" }],
         });
         h.editor.selection = { active: moved, start: moved, end: moved };
-        fetch.mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              status: "completed",
-              output: [
-                {
-                  type: "message",
-                  role: "assistant",
-                  status: "completed",
-                  content: [
-                    {
-                      type: "output_text",
-                      text: JSON.stringify({
-                        edit: {
-                          anchor: "const value = z",
-                          occurrence: 0,
-                          replacement: "const value = zfresh;",
-                        },
-                      }),
-                    },
-                  ],
-                },
-              ],
-            }),
-          ),
-        );
         if (!delayedSelection) h.selection.fire({ textEditor: h.editor });
-        finish(firstResponse);
+        finishRaw(firstResponse);
         if (delayedSelection) {
           await vi.advanceTimersByTimeAsync(0);
           h.selection.fire({ textEditor: h.editor });
@@ -10446,7 +11041,7 @@ describe("extension editor boundary", () => {
         await vi.advanceTimersByTimeAsync(1000);
         expect(fetch).toHaveBeenCalledTimes(2);
         const request = JSON.parse(String(fetch.mock.calls[1]![1].body));
-        expect(JSON.parse(request.input).active.text).toBe("const value = z");
+        expect(JSON.parse(request.input)).toMatchObject({ before: "const value = z", after: "" });
         const items = h.inlineProvider.provideInlineCompletionItems(
           h.document,
           moved,
@@ -10485,7 +11080,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: "a+b;" }],
+                content: [{ type: "output_text", text: "const value = a+b;" }],
               },
             ],
           }),
@@ -10556,7 +11151,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: "a+b;" }],
+                content: [{ type: "output_text", text: "const value = a+b;" }],
               },
             ],
           }),
@@ -10751,7 +11346,9 @@ describe("extension editor boundary", () => {
       });
       await session.trigger("manual");
       expect(fetch).toHaveBeenCalledOnce();
-      expect(String(fetch.mock.calls[0][1].body)).not.toContain("Complete code at the cursor");
+      expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toMatchObject({
+        model: providerModule.modelForRoute("next-edit"),
+      });
       h.document.text = "a";
       h.document.version++;
       h.changes.fire({
@@ -10806,7 +11403,7 @@ describe("extension editor boundary", () => {
                 type: "message",
                 role: "assistant",
                 status: "completed",
-                content: [{ type: "output_text", text: "a+b;" }],
+                content: [{ type: "output_text", text: "const value = a+b;" }],
               },
             ],
           }),
@@ -10923,7 +11520,7 @@ describe("extension editor boundary", () => {
         )
         .mockImplementationOnce(async () => {
           ready();
-          return envelope("a+b;");
+          return envelope("a!\na+b;  ");
         });
       vi.stubGlobal("fetch", fetch);
       const session = createExtensionSession(h.api, h.context);
@@ -11004,7 +11601,7 @@ describe("extension editor boundary", () => {
           }),
         ),
       )
-      .mockResolvedValueOnce(envelope("a+b;"));
+      .mockResolvedValueOnce(envelope("a!\na+b;  "));
     vi.stubGlobal("fetch", fetch);
     const session = createExtensionSession(h.api, h.context, {
       observeDiagnostic: (event) => {
@@ -13601,7 +14198,7 @@ describe("extension editor boundary", () => {
       const fetch = vi
         .fn()
         .mockResolvedValueOnce(response("ab;"))
-        .mockResolvedValue(response("bc;"));
+        .mockResolvedValue(response("abc;"));
       vi.stubGlobal("fetch", fetch);
       const comparison = vi.spyOn(syntaxGate, "compareReplacementDiagnostics");
       let resolveFirst!: (
@@ -13697,7 +14294,7 @@ describe("extension editor boundary", () => {
       const fetch = vi
         .fn()
         .mockResolvedValueOnce(response("first"))
-        .mockResolvedValue(response("second"));
+        .mockResolvedValue(response("xsecond"));
       vi.stubGlobal("fetch", fetch);
       const comparison = vi.spyOn(syntaxGate, "compareReplacementDiagnostics");
       let resolveFirst!: (
@@ -13897,7 +14494,7 @@ describe("extension editor boundary", () => {
               type: "message",
               role: "assistant",
               status: "completed",
-              content: [{ type: "output_text", text: "a+b;" }],
+              content: [{ type: "output_text", text: "const value = a+b;" }],
             },
           ],
         }),
@@ -14200,7 +14797,7 @@ describe("extension editor boundary", () => {
               type: "message",
               role: "assistant",
               status: "completed",
-              content: [{ type: "output_text", text: "a+b;" }],
+              content: [{ type: "output_text", text: "const value = a+b;" }],
             },
           ],
         }),

@@ -21,6 +21,7 @@ import {
   defaultActiveSuffixCodeUnits,
   isAllowed,
   type OutboundContext,
+  type TextRange,
 } from "../context";
 import { getGitContextState } from "../context/git";
 import {
@@ -206,6 +207,7 @@ export function createSession(
         scope: DiagnosticScope;
         promise: Promise<void>;
         sequence?: Sequence;
+        insertedSpan?: TextRange;
       }
     | undefined;
   let previewScope: DiagnosticScope | undefined;
@@ -280,14 +282,13 @@ export function createSession(
   let publicationStamps: readonly ClosedStamp[] | undefined;
   let commandStamps: readonly ClosedStamp[] | undefined;
   let commandStampGeneration = 0;
-  let navigationExpected:
-    | {
-        editor: ForegroundSnapshot["editor"];
-        cursor: number;
-        version: number;
-        insidePair?: boolean;
-      }
-    | undefined;
+  type ExpectedSelection = {
+    editor: ForegroundSnapshot["editor"];
+    version: number;
+    cursor: number;
+    insertionStart?: number;
+  };
+  let navigationExpected: ExpectedSelection | undefined;
   type NativeEvidence = {
     before: ForegroundSnapshot;
     uri: string;
@@ -336,18 +337,66 @@ export function createSession(
   let pendingApply: CompletedInsertion | undefined;
   const automaticDelayMs = 300;
   let debounce: ReturnType<typeof setTimeout> | undefined;
-  let automaticIntent: object | undefined;
+  type InsertionArrival = { snapshot: ForegroundSnapshot; span: TextRange };
+  let automaticIntent: { insertion?: InsertionArrival } | undefined;
   let diagnosticProjection: string | undefined;
   let documentSelectionPending:
-    | {
-        editor: ForegroundSnapshot["editor"];
-        version: number;
-        cursor: number;
-        insidePair?: boolean;
-        interimCursor?: number;
+    | (ExpectedSelection & {
         interimDeadline?: number;
-      }
+      })
     | undefined;
+  function insertionArrival(
+    snapshot: ForegroundSnapshot,
+    expected: Pick<ExpectedSelection, "insertionStart" | "cursor">,
+  ): InsertionArrival | undefined {
+    const { insertionStart, cursor: end } = expected;
+    const { cursor, selection } = snapshot;
+    if (
+      insertionStart !== undefined &&
+      insertionStart < cursor &&
+      cursor < end &&
+      selection.start === cursor &&
+      selection.end === cursor
+    )
+      return { snapshot, span: { start: insertionStart, end } };
+    return undefined;
+  }
+  function expectedAfterChange(
+    snapshot: ForegroundSnapshot,
+    placement: Pick<ExpectedSelection, "insertionStart" | "cursor">,
+    arrival?: InsertionArrival,
+  ): ExpectedSelection {
+    const cursor = arrival ? snapshot.cursor : placement.cursor;
+    return {
+      editor: snapshot.editor,
+      version: snapshot.version,
+      cursor,
+      insertionStart:
+        snapshot.selection.start === cursor && snapshot.selection.end === cursor
+          ? undefined
+          : placement.insertionStart,
+    };
+  }
+  function settleUnreportedInsertion(
+    live: ForegroundSnapshot,
+    expected: ExpectedSelection | undefined,
+  ): InsertionArrival | undefined {
+    if (
+      expected?.insertionStart === undefined ||
+      live.editor !== expected.editor ||
+      live.version !== expected.version ||
+      live.selection.start !== live.cursor ||
+      live.selection.end !== live.cursor
+    )
+      return undefined;
+    const arrival = insertionArrival(live, expected);
+    if (arrival || live.cursor === expected.cursor) {
+      documentSelectionPending = undefined;
+      // A later duplicate notification can still arrive for the observed caret.
+      navigationExpected = expectedAfterChange(live, expected, arrival);
+    }
+    return arrival;
+  }
   let bulkUntil = 0;
   const config = () => v.workspace.getConfiguration("openaiNextEdit");
   const numberSetting = (name: string, fallback: number, max: number) => {
@@ -994,6 +1043,7 @@ export function createSession(
     outbound: OutboundContext,
     records: readonly HistoryRecord[],
     kind: TriggerKind = "automatic",
+    insertedSpan?: TextRange,
   ): Prepared {
     return {
       context: outbound,
@@ -1007,6 +1057,7 @@ export function createSession(
         },
         history: records,
         automatic: kind === "automatic",
+        insertedSpan,
       }),
     };
   }
@@ -1024,42 +1075,40 @@ export function createSession(
     };
   }
   const shortlistEnabled = () => config().get("intelliSenseShortlist", true);
-  function atMemberAccess({ text, cursor }: ForegroundSnapshot): boolean {
-    const start = text.lastIndexOf("\n", cursor - 1) + 1;
-    return /(?:[$\p{ID_Continue}]|[)\]])(?:\??\.|::|->)[$\p{ID_Continue}]*$/u.test(
-      text.slice(start, cursor),
-    );
-  }
-  function atFimInsertionPoint(s: ForegroundSnapshot, outbound: OutboundContext): boolean {
-    return (
-      !outbound.active.text || isBlankInsertionLine(s) || (shortlistEnabled() && atMemberAccess(s))
-    );
-  }
   async function requestInsertion(
     s: ForegroundSnapshot,
     outbound: OutboundContext,
     diagnostic: DiagnosticScope,
     signal: AbortSignal,
+    position: "live" | "predicted" = "live",
   ): Promise<{ edit?: ForegroundEdit; reason: DiagnosticReason; failed: boolean }> {
-    const input = { ...outbound, languageId: s.languageId };
+    const document = v.window.activeTextEditor?.document;
+    const invalidated = (): { reason: DiagnosticReason; failed: false } => ({
+      reason: signal.aborted ? "cancelled" : "stale",
+      failed: false,
+    });
+    if (!document) return invalidated();
+    const current = () =>
+      !signal.aborted &&
+      document === v.window.activeTextEditor?.document &&
+      (position === "predicted" || isSameForegroundSnapshot(s, snapshot())) &&
+      freshClosed(contextStamps.get(outbound));
+    if (!current()) return invalidated();
+    const eol =
+      document.eol === v.EndOfLine.CRLF
+        ? "\r\n"
+        : document.eol === v.EndOfLine.LF
+          ? "\n"
+          : undefined;
+    const input = { ...outbound, languageId: s.languageId, eol } as const;
     let allowedPrefixes: readonly string[] | undefined;
-    if (shortlistEnabled()) {
-      const document = v.window.activeTextEditor?.document;
-      const current = () =>
-        document === v.window.activeTextEditor?.document &&
-        isSameForegroundSnapshot(s, snapshot()) &&
-        freshClosed(contextStamps.get(outbound));
-      const invalidated = (): { reason: DiagnosticReason; failed: false } => ({
-        reason: signal.aborted ? "cancelled" : "stale",
-        failed: false,
-      });
-      if (signal.aborted || !document || !current()) return invalidated();
+    if (position === "live" && shortlistEnabled()) {
       const nearbyPrefix = outbound.active.text.slice(0, s.cursor - outbound.active.start);
       const candidates = (await lookupIntelliSense(v.commands, document, s.cursor, signal)).filter(
         ({ text, insertion }) =>
           nearbyPrefix.endsWith(text.slice(0, text.length - insertion.length)),
       );
-      if (signal.aborted || !current()) return invalidated();
+      if (!current()) return invalidated();
       if (candidates.length) {
         const result = await requestShortlist(
           input,
@@ -1067,17 +1116,18 @@ export function createSession(
           { getApiKey: () => credentials.acquire()?.apiKey },
           signal,
         );
-        if (signal.aborted || !current()) return invalidated();
+        if (!current()) return invalidated();
         const admission = result.prefixes.length ? "success" : "no-edit";
         diagnostic.record("intellisense-shortlist", {
           requestCount: 1,
           reason: result.status === "completed" ? admission : providerReason(result.status),
         });
         allowedPrefixes = result.prefixes;
+        if (!current()) return invalidated();
       }
     }
     const result = await requestCompletionResult(
-      { ...input, allowedPrefixes },
+      { ...input, allowedPrefixes, documentLength: s.text.length },
       providerFor(diagnostic),
       signal,
     );
@@ -1154,11 +1204,7 @@ export function createSession(
       if (signal.aborted || historyRevisions.get(records) !== historyRevision) return undefined;
       const prepared = prepare(s, outbound, records);
       // A predicted insertion position has no current VS Code CompletionList.
-      if (
-        shortlistEnabled() &&
-        prepared.route === "continuation" &&
-        atFimInsertionPoint(s, outbound)
-      )
+      if (!dependencies.request && shortlistEnabled() && prepared.route === "continuation")
         return undefined;
       const diagnostic = beginScope("speculative");
       const state = { settledWithoutCandidate: false, continuation: false, cursorEdit: false };
@@ -1199,29 +1245,23 @@ export function createSession(
             }),
             signal,
           );
-        } else if (
-          request.route === "continuation" &&
-          (!request.context.active.text || isBlankInsertionLine(s))
-        ) {
-          const result = await requestCompletionResult(
-            { ...request.context, languageId: s.languageId },
-            providerFor(diagnostic),
+        } else if (request.route === "continuation") {
+          const result = await requestInsertion(
+            s,
+            request.context,
+            diagnostic,
             signal,
+            "predicted",
           );
-          if (result.status === "edit") {
-            edit = { start: result.edit.offset, end: result.edit.offset, text: result.edit.text };
-            state.continuation = true;
-          } else if (result.status === "suppressed") reason = "suppressed";
-          else if (result.status === "invalid") reason = "invalid-response";
-          else if (result.status === "provider_failure")
-            reason = providerReason(result.providerStatus);
+          edit = result.edit;
+          reason = result.reason;
+          state.continuation = !!edit;
         } else {
           const cursor =
-            request.route === "continuation" ||
-            (s.selection.start === s.selection.end &&
-              !request.records.some(
-                (record) => record.fileId === s.uri && record.afterText === s.text,
-              ));
+            s.selection.start === s.selection.end &&
+            !request.records.some(
+              (record) => record.fileId === s.uri && record.afterText === s.text,
+            );
           const result = cursor
             ? await generateCursorEdit(
                 editRequest(s, request),
@@ -1238,7 +1278,13 @@ export function createSession(
             freshClosed(contextStamps.get(request.context)) &&
             s.selection.start === s.selection.end
           ) {
-            const fallback = await requestInsertion(s, request.context, diagnostic, signal);
+            const fallback = await requestInsertion(
+              s,
+              request.context,
+              diagnostic,
+              signal,
+              "predicted",
+            );
             edit = fallback.edit;
             reason = fallback.reason;
             if (edit) {
@@ -1433,6 +1479,14 @@ export function createSession(
       allows: (intent) => !dependencies.request && intent.route === "continuation",
       retry: () => scheduleAutomatic(0),
       expired: () => {
+        const live = snapshot();
+        const arrival = isForegroundEligible(live)
+          ? settleUnreportedInsertion(live, navigationExpected)
+          : undefined;
+        if (arrival) {
+          scheduleAutomatic(0, arrival);
+          return;
+        }
         documentSelectionPending = navigationExpected;
         navigationExpected = undefined;
       },
@@ -1475,7 +1529,7 @@ export function createSession(
     history: async (s) => boundedHistory(snapshotChecks.get(s)),
     intent: async (outbound, records, s, kind) => {
       if (historyRevisions.get(records) !== historyRevision) return undefined;
-      const route = prepare(s, outbound, records, kind).route;
+      const route = prepare(s, outbound, records, kind, pendingTrigger?.insertedSpan).route;
       const diagnostic = attemptScopes.get(s)!;
       diagnostic.record("routing", { route });
       return { context: outbound, records, kind, diagnostic, route };
@@ -1519,7 +1573,7 @@ export function createSession(
       try {
         let edit: ForegroundEdit | undefined;
         let reason: DiagnosticReason = "no-edit";
-        const fallbackAtCursor = async () => {
+        const insertAtCursor = async () => {
           const fallback = await requestInsertion(s, intent.context, intent.diagnostic, signal);
           reason = fallback.reason;
           failed = fallback.failed;
@@ -1534,18 +1588,12 @@ export function createSession(
             }),
             signal,
           );
-        else if (
-          intent.route === "continuation" &&
-          (intent.kind === "manual" || atFimInsertionPoint(s, intent.context))
-        ) {
-          edit = await fallbackAtCursor();
+        else if (intent.route === "continuation") {
+          edit = await insertAtCursor();
         } else if (
           intent.kind !== "manual" &&
-          (intent.route === "continuation" ||
-            (s.selection.start === s.selection.end &&
-              !intent.records.some(
-                (record) => record.fileId === s.uri && record.afterText === s.text,
-              )))
+          s.selection.start === s.selection.end &&
+          !intent.records.some((record) => record.fileId === s.uri && record.afterText === s.text)
         ) {
           const result = await generateCursorEdit(
             editRequest(s, intent),
@@ -1561,7 +1609,7 @@ export function createSession(
             isSameForegroundSnapshot(s, snapshot()) &&
             s.selection.start === s.selection.end
           ) {
-            edit = await fallbackAtCursor();
+            edit = await insertAtCursor();
           } else if (result.status === "edit") {
             edit = minimizeCursorEdit(result.edit);
             cursorEditAttempts.add(s);
@@ -1609,7 +1657,7 @@ export function createSession(
           const startFallback = () => {
             owner.resolveFirst = undefined;
             discardSequence(owner);
-            void fallbackAtCursor().then(resolveFirst, () => resolveFirst(undefined));
+            void insertAtCursor().then(resolveFirst, () => resolveFirst(undefined));
           };
           foregroundRequests++;
           void generateNextEdits(
@@ -1930,6 +1978,7 @@ export function createSession(
       if (debounce) clearTimeout(debounce);
       debounce = undefined;
       documentSelectionPending = undefined;
+      if (navigationExpected?.insertionStart !== undefined) navigationExpected = undefined;
       pendingReuse = undefined;
       retireNative();
       coordinator.invalidate();
@@ -2246,7 +2295,7 @@ export function createSession(
           invalidationEpoch === epoch + 1
         ) {
           documentSelectionPending = selection;
-          scheduleAutomatic();
+          scheduleAutomatic(automaticDelayMs, intent?.insertion);
         }
       }
     }),
@@ -2377,28 +2426,29 @@ export function createSession(
           ? undefined
           : current;
       const change = event.contentChanges.length === 1 ? event.contentChanges[0] : undefined;
-      // VS Code can insert both parentheses in one change, with the caret
-      // between them. Request against the new suffix in that case.
-      const pairedParentheses = change?.rangeLength === 0 && change.text.endsWith("()");
+      const insertionStart =
+        event.reason === undefined && change?.rangeLength === 0 && change.text.length > 0
+          ? change.rangeOffset
+          : undefined;
+      const placement = change && {
+        insertionStart,
+        cursor: change.rangeOffset + change.text.length,
+      };
       const liveAfterChange = coordinator.canRetainTyping() ? snapshot() : undefined;
       if (
         !old &&
         event.reason === undefined &&
         v.window.activeTextEditor?.document === d &&
         change &&
+        placement &&
         liveAfterChange &&
-        !(
-          pairedParentheses &&
-          liveAfterChange.cursor === change.rangeOffset + change.text.length - 1
-        ) &&
+        // A caret placed inside a single insertion has a new suffix.
+        !insertionArrival(liveAfterChange, placement) &&
         coordinator.typing(
           {
             ...liveAfterChange,
-            cursor: change.rangeOffset + change.text.length,
-            selection: {
-              start: change.rangeOffset + change.text.length,
-              end: change.rangeOffset + change.text.length,
-            },
+            cursor: placement.cursor,
+            selection: { start: placement.cursor, end: placement.cursor },
           },
           [
             {
@@ -2410,12 +2460,8 @@ export function createSession(
           liveAfterChange,
         )
       ) {
-        navigationExpected = {
-          editor: liveAfterChange.editor,
-          version: liveAfterChange.version,
-          cursor: change.rangeOffset + change.text.length,
-          insidePair: pairedParentheses,
-        };
+        documentSelectionPending = undefined;
+        navigationExpected = expectedAfterChange(liveAfterChange, placement);
         return;
       }
       pendingReuse = undefined;
@@ -2507,16 +2553,11 @@ export function createSession(
           })),
         };
       }
-      if (next && change)
-        documentSelectionPending = {
-          editor: next.editor,
-          version: next.version,
-          cursor: change.rangeOffset + change.text.length,
-          insidePair: pairedParentheses,
-          interimCursor:
-            change.rangeLength === 0 && change.text.length > 0 ? change.rangeOffset : undefined,
-        };
-      scheduleAutomatic();
+      const arrival = next && placement ? insertionArrival(next, placement) : undefined;
+      if (arrival) pendingReuse = undefined;
+      if (next && placement)
+        documentSelectionPending = expectedAfterChange(next, placement, arrival);
+      scheduleAutomatic(automaticDelayMs, arrival);
     }),
     v.window.onDidChangeTextEditorSelection(async (event) => {
       if (event.textEditor !== v.window.activeTextEditor) return;
@@ -2534,10 +2575,17 @@ export function createSession(
         )
           return;
         scheduledBlankSelection = undefined;
-        if (coordinator.typingSelection()) {
+        const typing = live && coordinator.typingSelection(live);
+        const followsTypingSelection =
+          event.kind === undefined || event.kind === v.TextEditorSelectionChangeKind?.Keyboard;
+        if (typing === "settled") {
           navigationExpected = undefined;
           return;
         }
+        if (typing === "interim" && followsTypingSelection) return;
+        const scheduledInsertion = automaticIntent?.insertion;
+        if (scheduledInsertion && isSameForegroundSnapshot(scheduledInsertion.snapshot, live))
+          return;
         const evidence = nativeEvidence;
         if (evidence) {
           const expectedCursor =
@@ -2558,13 +2606,13 @@ export function createSession(
         }
         const expectedDocument =
           documentSelectionPending ??
-          (navigationExpected?.insidePair ? navigationExpected : undefined);
+          (navigationExpected?.insertionStart !== undefined ? navigationExpected : undefined);
         if (
           live &&
           documentSelectionPending &&
           live.editor === documentSelectionPending.editor &&
           live.version === documentSelectionPending.version &&
-          live.cursor === documentSelectionPending.interimCursor &&
+          live.cursor === documentSelectionPending.insertionStart &&
           live.cursor !== documentSelectionPending.cursor &&
           live.selection.start === live.cursor &&
           live.selection.end === live.cursor
@@ -2576,15 +2624,19 @@ export function createSession(
           debounce = undefined;
           return;
         }
-        const followsDocument =
-          !!live &&
-          !!expectedDocument &&
+        const matchingDocument =
+          live &&
+          expectedDocument &&
           live.editor === expectedDocument.editor &&
           live.version === expectedDocument.version &&
-          (live.cursor === expectedDocument.cursor ||
-            (expectedDocument.insidePair && live.cursor === expectedDocument.cursor - 1)) &&
           live.selection.start === live.cursor &&
           live.selection.end === live.cursor;
+        const inserted =
+          matchingDocument && followsTypingSelection
+            ? insertionArrival(live, expectedDocument)
+            : undefined;
+        const followsDocument =
+          matchingDocument && (live.cursor === expectedDocument.cursor || !!inserted);
         documentSelectionPending = undefined;
         const expected = navigationExpected;
         navigationExpected = undefined;
@@ -2738,11 +2790,11 @@ export function createSession(
           isBlankInsertionLine(live)
         ) {
           scheduledBlankSelection = live;
-          scheduleAutomatic();
+          scheduleAutomatic(automaticDelayMs, inserted);
         } else if (hadPreview) {
           scope = undefined;
           coordinator.contextExited();
-        } else if (followsDocument) scheduleAutomatic();
+        } else if (followsDocument) scheduleAutomatic(automaticDelayMs, inserted);
       }
     }),
     v.window.onDidChangeActiveTextEditor((editor) => {
@@ -2801,9 +2853,9 @@ export function createSession(
       documentSelectionPending = undefined;
     return documentSelectionPending;
   }
-  function scheduleAutomatic(delay = automaticDelayMs) {
+  function scheduleAutomatic(delay = automaticDelayMs, insertion?: InsertionArrival) {
     clearTimeout(debounce);
-    const intent = {};
+    const intent = { insertion };
     automaticIntent = intent;
     const current = snapshot();
     diagnosticProjection = current && projectDiagnostics(current);
@@ -2826,6 +2878,13 @@ export function createSession(
       return Promise.resolve();
     const currentSnapshot = snapshot();
     const eligible = isForegroundEligible(currentSnapshot) && controls.canRequest();
+    const insertion =
+      (eligible &&
+        settleUnreportedInsertion(
+          currentSnapshot,
+          currentDocumentSelection() ?? navigationExpected,
+        )) ||
+      automaticIntent?.insertion;
     if (
       eligible &&
       pendingTrigger &&
@@ -2846,6 +2905,7 @@ export function createSession(
       clearTimeout(debounce);
       debounce = undefined;
       documentSelectionPending = undefined;
+      if (navigationExpected?.insertionStart !== undefined) navigationExpected = undefined;
       pendingReuse = undefined;
     }
     if (pendingTrigger)
@@ -2870,6 +2930,10 @@ export function createSession(
       snapshot: currentSnapshot,
       scope,
       promise,
+      insertedSpan:
+        insertion && isSameForegroundSnapshot(insertion.snapshot, currentSnapshot)
+          ? insertion.span
+          : undefined,
     };
     pendingTrigger = attempt;
     attempt.scope.record("eligibility", { reason: "eligible" });

@@ -11,9 +11,8 @@
     ],
     "guidedInsertion": "g",
     "guidedDocument": "console.log;",
-    "outOfShortlistReply": ["g", "ger"],
+    "outOfShortlistReply": ["console.lo", "gger", ";"],
     "unchangedDocument": "console.lo;",
-    "fallbackInsertion": "okup",
     "fallbackDocument": "console.lookup;"
   },
   "disabled": {
@@ -22,13 +21,13 @@
     "insertion": "log",
     "completedDocument": "console.log(42);"
   },
-  "closedDuringStartup": {
+  "invalidatedDuringStartup": {
     "source": "console."
   },
   "anticipatedBlankLine": {
     "source": "a\n  \nnext",
     "acceptedEdit": { "start": 1, "end": 1, "text": ";" },
-    "insertion": "const value = 42;",
+    "reply": "a;\nconst value = 42;  \nnext",
     "completedDocument": "a;\nconst value = 42;  \nnext"
   }
 }

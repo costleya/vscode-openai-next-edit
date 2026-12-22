@@ -5,85 +5,36 @@
       "name": "preserves an escape inside a regular expression",
       "prefix": "const matcher = ",
       "suffix": "\n}",
-      "response": "/\\n/;"
+      "response": "const matcher = /\\n/;",
+      "expected": "/\\n/;"
     },
     {
-      "name": "preserves an escape when an earlier regex makes the source ambiguous",
-      "prefix": "const matcher = /abc/;\nconsole.",
-      "suffix": "\n}",
-      "response": "log(value);\\n  reset();"
-    },
-    {
-      "name": "preserves an escape in markup",
+      "name": "preserves a markup escape inside the insertion",
       "prefix": "const view = ",
       "suffix": "\n}",
-      "response": "<div>\\n</div>;"
+      "response": "const view = <div>\\n</div>;",
+      "expected": "<div>\\n</div>;"
     },
     {
-      "name": "preserves an escape in a legacy HTML comment",
+      "name": "preserves an escaped newline in a legacy HTML comment",
       "prefix": "<!-- legacy comment ",
       "suffix": "\n}",
-      "response": "\\n"
+      "response": "<!-- legacy comment \\n",
+      "expected": "\\n"
     },
     {
-      "name": "recognizes a terminal marker after a private field in javascript",
-      "prefix": "class Example { read() { return this.",
-      "suffix": "; } }",
-      "response": "#value<|fim_suffix|>",
-      "expected": "#value"
-    },
-    {
-      "name": "handles leading dot after process",
+      "name": "rejects missing echo spans instead of guessing the intended member",
       "prefix": "  process.",
-      "suffix": "}",
-      "response": ".stdout.write(value);\n",
-      "expected": "stdout.write(value);\n"
+      "suffix": "\n}",
+      "response": ".stdout.write(value);",
+      "status": "invalid"
     },
     {
-      "name": "handles leading dot after comparison block",
-      "prefix": "if (count < limit) {\n  process.",
-      "suffix": "}",
-      "response": ".stdout.write(value);\n",
-      "expected": "stdout.write(value);\n"
-    },
-    {
-      "name": "handles leading dot after comparison",
-      "prefix": "const hasCapacity = count < limit\nconsole.log(hasCapacity)\n  process.",
-      "suffix": "}",
-      "response": ".stdout.write(value);\n",
-      "expected": "stdout.write(value);\n"
-    },
-    {
-      "name": "handles leading dot after quoted tag",
-      "prefix": "console.log('<div>');\n  process.",
-      "suffix": "}",
-      "response": ".stdout.write(value);\n",
-      "expected": "stdout.write(value);\n"
-    },
-    {
-      "name": "handles leading dot after JSX tag",
-      "prefix": "const view = <div>\n  process.",
-      "suffix": "}",
-      "response": ".stdout.write(value);\n"
-    },
-    {
-      "name": "handles leading dot after JSX comment",
-      "prefix": "const view = <div /* comment */>\n  process.",
-      "suffix": "}",
-      "response": ".stdout.write(value);\n"
-    },
-    {
-      "name": "handles leading dot after JSX attribute",
-      "prefix": "const view = <div className=\"example\">\n  process.",
-      "suffix": "}",
-      "response": ".stdout.write(value);\n"
-    },
-    {
-      "name": "normalizes repeated console warn",
+      "name": "does not remove repeated member text inside exact echo spans",
       "prefix": "  console.warn",
       "suffix": "\n}",
-      "response": ".warn(message);",
-      "expected": "(message);"
+      "response": "  console.warn.warn(message);",
+      "expected": ".warn(message);"
     }
   ]
 }

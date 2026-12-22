@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   createForegroundCoordinator,
   isForegroundEligible,
+  type ForegroundEdit,
   type ForegroundHost,
   type ForegroundSnapshot,
 } from "../src/lifecycle/index";
@@ -138,12 +139,349 @@ describe("foreground coordinator", () => {
     };
     expect(h.coordinator.typing(second, [{ start: 6, end: 6, text: "Y" }], first)).toBe(true);
     h.set(second);
-    expect(h.coordinator.typingSelection()).toBe(true);
+    expect(h.coordinator.typingSelection()).toBe("settled");
     await work;
     expect(h.host.present).toHaveBeenCalledWith(
       { start: 7, end: 7, text: "Z" },
       expect.objectContaining({ version: 3 }),
     );
+  });
+
+  it.each(["request", "validation"] as const)(
+    "retains a pending %s through two document changes before the caret catches up",
+    async (phase) => {
+      vi.useFakeTimers();
+      const h = setup();
+      const prefix = "export const text = tools.";
+      const pending = deferred<ForegroundEdit>();
+      const started = deferred<void>();
+      const validated = deferred<void>();
+      const validation = deferred<ForegroundEdit>();
+      const original = {
+        ...h.get(),
+        text: `${prefix};`,
+        cursor: 26,
+        selection: { start: 26, end: 26 },
+      };
+      h.set(original);
+      h.host.typing = {
+        allows: () => true,
+        current: () => true,
+        retry: vi.fn(),
+        transfer: vi.fn(),
+        expired: vi.fn(),
+      };
+      vi.mocked(h.host.request).mockImplementation(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      h.host.validate = vi.fn(async (candidate) => candidate);
+      if (phase === "validation") {
+        vi.mocked(h.host.validate).mockImplementationOnce(() => {
+          validated.resolve();
+          return validation.promise;
+        });
+      }
+
+      const response = { start: 26, end: 26, text: "convert()" };
+      const work = h.coordinator.trigger("manual");
+      const finished = vi.fn();
+      void work.then(finished);
+      await started.promise;
+      if (phase === "validation") {
+        pending.resolve(response);
+        await validated.promise;
+      }
+
+      const firstLive = { ...original, version: 2, text: `${prefix}c;` };
+      const firstExpected = { ...firstLive, cursor: 27, selection: { start: 27, end: 27 } };
+      h.set(firstLive);
+      expect(
+        h.coordinator.typing(firstExpected, [{ start: 26, end: 26, text: "c" }], firstLive),
+      ).toBe(true);
+
+      const secondLive = { ...original, version: 3, text: `${prefix}co;` };
+      const secondExpected = { ...secondLive, cursor: 28, selection: { start: 28, end: 28 } };
+      h.set(secondLive);
+      expect(
+        h.coordinator.typing(secondExpected, [{ start: 27, end: 27, text: "o" }], secondLive),
+      ).toBe(true);
+      if (phase === "request") pending.resolve(response);
+      else validation.resolve(response);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(finished).not.toHaveBeenCalled();
+      expect(h.host.present).not.toHaveBeenCalled();
+
+      const interim = { ...secondLive, cursor: 27, selection: { start: 27, end: 27 } };
+      h.set(interim);
+      expect(h.coordinator.typingSelection()).toBe("interim");
+      expect(h.coordinator.typingSelection(secondLive)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(finished).not.toHaveBeenCalled();
+      expect(h.host.validate).toHaveBeenCalledTimes(Number(phase === "validation"));
+      expect(h.host.present).not.toHaveBeenCalled();
+
+      h.set(secondExpected);
+      expect(h.coordinator.typingSelection()).toBe("settled");
+      expect(h.coordinator.typingSelection(interim)).toBeUndefined();
+      await work;
+
+      const remainder = { start: 28, end: 28, text: "nvert()" };
+      expect(h.host.request).toHaveBeenCalledTimes(1);
+      expect(h.host.typing.retry).not.toHaveBeenCalled();
+      expect(h.host.typing.expired).not.toHaveBeenCalled();
+      expect(h.host.validate).toHaveBeenLastCalledWith(
+        remainder,
+        secondExpected,
+        original,
+        expect.any(AbortSignal),
+      );
+      expect(h.host.present).toHaveBeenCalledExactlyOnceWith(remainder, secondExpected);
+    },
+  );
+
+  it.each([
+    { prefix: "hello", typed: "co", interim: "interim" },
+    { prefix: "hello\r", typed: "\nco", interim: undefined },
+  ])(
+    "recognizes only valid caret offsets after typing $typed",
+    async ({ prefix, typed, interim }) => {
+      const h = setup();
+      const pending = deferred<ForegroundEdit>();
+      const started = deferred<void>();
+      const start = prefix.length;
+      const original = {
+        ...h.get(),
+        text: `${prefix} world`,
+        cursor: start,
+        selection: { start, end: start },
+      };
+      h.set(original);
+      const current = vi.fn(() => true);
+      h.host.typing = {
+        allows: () => true,
+        current,
+        retry: vi.fn(),
+        transfer: vi.fn(),
+        expired: vi.fn(),
+      };
+      vi.mocked(h.host.request).mockImplementation(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      const work = h.coordinator.trigger("manual");
+      await started.promise;
+
+      const lagging = { ...original, version: 2, text: `${prefix}${typed} world` };
+      const caret = start + typed.length;
+      const expected = { ...lagging, cursor: caret, selection: { start: caret, end: caret } };
+      h.set(lagging);
+      expect(h.coordinator.typing(expected, [{ start, end: start, text: typed }], lagging)).toBe(
+        true,
+      );
+      expect(h.coordinator.typingSelection()).toBe(interim);
+      for (const unrelated of [
+        original,
+        { ...lagging, editor: 2 },
+        { ...lagging, text: `${prefix}${typed} elsewhere` },
+        { ...lagging, configurationRevision: 2 },
+        { ...lagging, selection: { start: start - 1, end: start } },
+        { ...lagging, selection: { start, end: start + 1 } },
+        { ...lagging, cursor: caret - 1, selection: { start: caret - 1, end: caret - 1 } },
+      ]) {
+        expect(h.coordinator.typingSelection(unrelated)).toBeUndefined();
+      }
+      current.mockReturnValue(false);
+      expect(h.coordinator.typingSelection(lagging)).toBeUndefined();
+      expect(h.coordinator.typingSelection(expected)).toBeUndefined();
+      current.mockReturnValue(true);
+
+      h.set(expected);
+      expect(h.coordinator.typingSelection()).toBe("settled");
+      expect(h.coordinator.typingSelection(lagging)).toBeUndefined();
+      pending.resolve({ start, end: start, text: `${typed}nvert()` });
+      await work;
+      expect(h.host.present).toHaveBeenCalledExactlyOnceWith(
+        { start: caret, end: caret, text: "nvert()" },
+        expected,
+      );
+    },
+  );
+
+  it.each(["invalidates", "advances"] as const)(
+    "discards a selection observation when its freshness check reentrantly %s the request",
+    async (change) => {
+      const h = setup();
+      const pending = deferred<ForegroundEdit>();
+      const started = deferred<void>();
+      const current = vi.fn(() => true);
+      h.host.typing = {
+        allows: () => true,
+        current,
+        retry: vi.fn(),
+        transfer: vi.fn(),
+        expired: vi.fn(),
+      };
+      vi.mocked(h.host.request).mockImplementation(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      const work = h.coordinator.trigger("manual");
+      await started.promise;
+
+      const firstLive = { ...h.get(), version: 2, text: "helloX world" };
+      const firstExpected = { ...firstLive, cursor: 6, selection: { start: 6, end: 6 } };
+      h.set(firstLive);
+      expect(
+        h.coordinator.typing(firstExpected, [{ start: 5, end: 5, text: "X" }], firstLive),
+      ).toBe(true);
+
+      const secondLive = { ...firstExpected, version: 3, text: "helloXY world" };
+      const secondExpected = { ...secondLive, cursor: 7, selection: { start: 7, end: 7 } };
+      const retained = vi.fn();
+      current.mockImplementationOnce(() => {
+        if (change === "invalidates") h.coordinator.invalidate();
+        else {
+          h.set(secondLive);
+          retained(
+            h.coordinator.typing(secondExpected, [{ start: 6, end: 6, text: "Y" }], secondLive),
+          );
+        }
+        return true;
+      });
+      h.set(firstExpected);
+      expect(h.coordinator.typingSelection()).toBeUndefined();
+
+      if (change === "advances") {
+        expect(retained).toHaveBeenCalledExactlyOnceWith(true);
+        expect(h.coordinator.typingSelection()).toBe("interim");
+        h.set(secondExpected);
+        expect(h.coordinator.typingSelection()).toBe("settled");
+      }
+      pending.resolve({ start: 5, end: 5, text: "XYZ" });
+      await work;
+      if (change === "advances") {
+        expect(h.host.present).toHaveBeenCalledExactlyOnceWith(
+          { start: 7, end: 7, text: "Z" },
+          secondExpected,
+        );
+      } else expect(h.host.present).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rebases from dispatch through a backspace and typing during validation", async () => {
+    const h = setup();
+    const pending = deferred<ForegroundEdit>();
+    const started = deferred<void>();
+    const entered = deferred<ForegroundEdit>();
+    const validation = deferred<ForegroundEdit>();
+    const dispatch = h.get();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    vi.mocked(h.host.request).mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    h.host.validate = vi.fn(async (edit) => edit);
+    vi.mocked(h.host.validate).mockImplementationOnce((edit) => {
+      entered.resolve(edit);
+      return validation.promise;
+    });
+
+    function change(edit: ForegroundEdit) {
+      const previous = h.get();
+      const cursor = edit.start + edit.text.length;
+      const next = {
+        ...previous,
+        version: previous.version + 1,
+        text: previous.text.slice(0, edit.start) + edit.text + previous.text.slice(edit.end),
+        cursor,
+        selection: { start: cursor, end: cursor },
+      };
+      h.set(next);
+      expect(h.coordinator.typing(next, [edit], next)).toBe(true);
+      return next;
+    }
+
+    const work = h.coordinator.trigger("manual");
+    await started.promise;
+    expect(h.coordinator.typingSelection()).toBeUndefined();
+    change({ start: 5, end: 5, text: "X" });
+    pending.resolve({ start: 5, end: 5, text: "XXY" });
+    const validatedAtFirstCaret = await entered.promise;
+    expect(validatedAtFirstCaret).toEqual({ start: 6, end: 6, text: "XY" });
+
+    change({ start: 4, end: 6, text: "" });
+    const current = change({ start: 4, end: 4, text: "oXX" });
+    validation.resolve(validatedAtFirstCaret);
+    await work;
+
+    const remainder = { start: 7, end: 7, text: "Y" };
+    expect(h.host.request).toHaveBeenCalledTimes(1);
+    expect(h.host.typing.retry).not.toHaveBeenCalled();
+    expect(h.host.validate).toHaveBeenCalledTimes(2);
+    expect(h.host.validate).toHaveBeenLastCalledWith(
+      remainder,
+      current,
+      dispatch,
+      expect.any(AbortSignal),
+    );
+    expect(h.host.present).toHaveBeenCalledExactlyOnceWith(remainder, current);
+    expect(await h.coordinator.accept()).toBe(true);
+    expect(h.host.apply).toHaveBeenCalledExactlyOnceWith(remainder, current);
+  });
+
+  it.each([
+    { typed: "..hi", retry: false },
+    { typed: ".hi", retry: true },
+  ])("settles a retained range response after typing $typed", async ({ typed, retry }) => {
+    const h = setup();
+    const pending = deferred<ForegroundEdit>();
+    const started = deferred<void>();
+    const origin = {
+      ...h.get(),
+      languageId: "rust",
+      text: "(low)",
+      cursor: 4,
+      selection: { start: 4, end: 4 },
+    };
+    h.set(origin);
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    vi.mocked(h.host.request).mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+
+    const work = h.coordinator.trigger("manual");
+    await started.promise;
+    const cursor = origin.cursor + typed.length;
+    const current = {
+      ...origin,
+      version: origin.version + 1,
+      text: `(low${typed})`,
+      cursor,
+      selection: { start: cursor, end: cursor },
+    };
+    h.set(current);
+    expect(h.coordinator.typing(current, [{ start: 4, end: 4, text: typed }], current)).toBe(true);
+    pending.resolve({ start: 4, end: 4, text: "..hi" });
+    await work;
+
+    expect(h.host.typing.retry).toHaveBeenCalledTimes(Number(retry));
+    expect(h.host.request).toHaveBeenCalledTimes(1);
+    expect(h.host.present).not.toHaveBeenCalled();
+    expect(await h.coordinator.accept()).toBe(false);
   });
 
   it("rechecks the live snapshot when a typing notification races with a request result", async () => {
@@ -228,6 +566,46 @@ describe("foreground coordinator", () => {
 
     expect(reads).toBe(2);
     expect(h.host.present).not.toHaveBeenCalled();
+  });
+
+  it("stops before validation when reading the settled caret invalidates the request", async () => {
+    const h = setup();
+    const response = deferred<ForegroundEdit>();
+    const requested = deferred<AbortSignal>();
+    h.host.typing = {
+      allows: () => true,
+      current: () => true,
+      retry: vi.fn(),
+      transfer: vi.fn(),
+      expired: vi.fn(),
+    };
+    h.host.validate = vi.fn(async (candidate) => candidate);
+    vi.mocked(h.host.request).mockImplementation((_intent, _snapshot, signal) => {
+      requested.resolve(signal);
+      return response.promise;
+    });
+    const work = h.coordinator.trigger("manual");
+    const signal = await requested.promise;
+    const settled = {
+      ...h.get(),
+      version: 2,
+      text: "helloX world",
+      cursor: 6,
+      selection: { start: 6, end: 6 },
+    };
+    h.set(settled);
+    expect(h.coordinator.typing(settled, [{ start: 5, end: 5, text: "X" }], settled)).toBe(true);
+    vi.spyOn(h.host, "snapshot").mockImplementationOnce(() => {
+      h.coordinator.invalidate();
+      return settled;
+    });
+    response.resolve({ start: 5, end: 5, text: "XYZ" });
+    await work;
+
+    expect(signal.aborted).toBe(true);
+    expect(h.host.validate).not.toHaveBeenCalled();
+    expect(h.host.present).not.toHaveBeenCalled();
+    expect(h.host.typing.retry).not.toHaveBeenCalled();
   });
 
   it("revalidates a retained continuation when typing advances during validation", async () => {

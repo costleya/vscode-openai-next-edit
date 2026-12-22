@@ -5,15 +5,16 @@
       "name": "preserves literal no-completion text in typescriptreact source",
       "prefix": "const view = <p>",
       "suffix": "</p>;",
-      "response": "No completion.",
+      "response": "const view = <p>No completion.</p>;",
+      "expected": "No completion.",
       "status": "edit"
     },
     {
-      "name": "recognizes a terminal marker after a private field in typescriptreact",
-      "prefix": "class Example { read() { return this.",
-      "suffix": "; } }",
-      "response": "#value<|fim_suffix|>",
-      "expected": "#value"
+      "name": "completes a component name between matching anchor spans",
+      "prefix": "const view = <But",
+      "suffix": "on disabled />;",
+      "response": "const view = <Button disabled />;",
+      "expected": "t"
     }
   ]
 }

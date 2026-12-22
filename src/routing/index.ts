@@ -1,4 +1,5 @@
 import type { HistoryRecord } from "../history";
+import type { TextRange } from "../context";
 
 export type EditIntent = "continuation" | "next-edit";
 
@@ -8,6 +9,8 @@ export interface IntentInput {
   readonly selection: { readonly anchor: number; readonly active: number };
   readonly history: readonly HistoryRecord[];
   readonly automatic?: boolean;
+  /** A single insertion whose caret placement is still being handled by the editor. */
+  readonly insertedSpan?: Readonly<TextRange>;
 }
 
 const expressionEnd = /^(?:[)}\]]\s*)*;?$/;
@@ -29,6 +32,8 @@ export function chooseIntent(input: IntentInput): EditIntent {
   if (selection.anchor !== selection.active) return "next-edit";
 
   const cursor = Math.max(0, Math.min(text.length, selection.active));
+  if (input.insertedSpan && input.insertedSpan.start < cursor && cursor < input.insertedSpan.end)
+    return "continuation";
   const lineStart = cursor === 0 ? 0 : text.lastIndexOf("\n", cursor - 1) + 1;
   const lineEnd = text.indexOf("\n", cursor);
   const beforeCursor = text.slice(lineStart, cursor);
@@ -65,12 +70,6 @@ export function chooseIntent(input: IntentInput): EditIntent {
   }
   if (recent.changes.length !== 1) return "next-edit";
   const change = recent.changes[0]!;
-  if (
-    recent.kind === "insertion" &&
-    change.insertedText.endsWith("()") &&
-    change.offset + change.insertedText.length === cursor + 1
-  )
-    return "continuation";
   if (change.offset + change.insertedText.length !== cursor) return "next-edit";
 
   // A character extending an existing identifier is a local completion even

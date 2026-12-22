@@ -138,7 +138,9 @@ history document for `cal-abstain-02`. The #45 datasets also remain available
 to the existing runner. Use each scenario's `judge` rubric when manually
 reviewing edits the comparison leaves unjudged.
 The second continuation case opens a related file. The production
-continuation request serializes the active document's prefix and suffix.
+continuation request serializes the [cursor span](completion.md), surrounding
+context and approved related excerpts. Historical measurements below used
+the prompts in effect at the time of each experiment.
 
 Live inference requires `--live` and an inherited `OPENAI_API_KEY`. Load the
 key through your usual local credential source before running the command.

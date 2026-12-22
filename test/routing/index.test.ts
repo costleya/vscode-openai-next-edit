@@ -207,6 +207,33 @@ describe("intent routing", () => {
   });
 
   it.each([
+    ["()", 1],
+    ["[]", 1],
+    ["[1]", 2],
+    ['""', 1],
+  ] as const)("continues when the caret is inside an insertion of %j", (text, inside) => {
+    const doc = editor("const value = ");
+    const offset = doc.text.length;
+    doc.edit(offset, 0, text);
+    const input = {
+      fileId,
+      text: doc.text,
+      history: doc.records,
+      insertedSpan: { start: offset, end: offset + text.length },
+    };
+    const interior = offset + inside;
+    expect(chooseIntent({ ...input, selection: { anchor: interior, active: interior } })).toBe(
+      "continuation",
+    );
+    expect(chooseIntent({ ...input, selection: { anchor: offset, active: offset } })).toBe(
+      "next-edit",
+    );
+    expect(chooseIntent({ ...input, selection: { anchor: offset, active: interior } })).toBe(
+      "next-edit",
+    );
+  });
+
+  it.each([
     ["const stream = process", "process"],
     ["const stream = process;", "process"],
     ["consume(process)", "process"],

@@ -5,7 +5,8 @@
       "name": "preserves literal no-completion text in yaml source",
       "prefix": "message: ",
       "suffix": "\n",
-      "response": "No completion.",
+      "response": "message: No completion.",
+      "expected": "No completion.",
       "status": "edit"
     }
   ]

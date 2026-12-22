@@ -4,17 +4,20 @@
     {
       "name": "completes interpolation while preserving spaces and surrounding text",
       "start": 0,
-      "source": "<template>\n  <p>こんにちは {{ user.na⟦me  ⟧}}!</p>\n</template>\n"
+      "source": "<template>\n  <p>こんにちは {{ user.na⟦me  ⟧}}!</p>\n</template>\n",
+      "response": "  <p>こんにちは {{ user.name  }}!</p>"
     },
     {
       "name": "completes a binding expression before its closing quote and tag",
       "start": 0,
-      "source": "<template>\n  <button :disabled=\"!form.⟦canSubmit⟧\">Save</button>\n</template>\n"
+      "source": "<template>\n  <button :disabled=\"!form.⟦canSubmit⟧\">Save</button>\n</template>\n",
+      "response": "  <button :disabled=\"!form.canSubmit\">Save</button>"
     },
     {
       "name": "preserves a literal backslash-n in template text",
       "start": 0,
-      "source": "<template>\n  <p>Write ⟦first\\nsecond⟧</p>\n</template>\n"
+      "source": "<template>\n  <p>Write ⟦first\\nsecond⟧</p>\n</template>\n",
+      "response": "  <p>Write first\\nsecond</p>"
     }
   ],
   "cases": [
@@ -22,7 +25,8 @@
       "name": "preserves an escaped newline in a template text fragment",
       "prefix": "  ",
       "suffix": "\n}",
-      "response": "start();\\n  finish();"
+      "response": "  start();\\n  finish();\n}",
+      "expected": "start();\\n  finish();"
     }
   ]
 }

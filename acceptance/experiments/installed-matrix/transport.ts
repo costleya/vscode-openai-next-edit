@@ -6,6 +6,26 @@ function outputText(value: string | Record<string, unknown>): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
+function spanAnchors(input: unknown) {
+  const live = Array.isArray(input) ? input[0]?.content?.at(-1)?.text : input;
+  if (typeof live !== "string") return undefined;
+  try {
+    const { before, after, suffix, prefix, prefixBeforeStable, prefixAfterStable } =
+      JSON.parse(live);
+    if (
+      typeof before !== "string" ||
+      typeof after !== "string" ||
+      typeof suffix !== "string" ||
+      (typeof prefix !== "string" &&
+        (typeof prefixBeforeStable !== "string" || typeof prefixAfterStable !== "string"))
+    )
+      return undefined;
+    return { before, after };
+  } catch {
+    return undefined;
+  }
+}
+
 export function install(
   record: (name: string, details: Record<string, unknown>) => void,
   allowed: () => boolean,
@@ -67,6 +87,7 @@ export function install(
     const continuationContract = instructions.includes("<|no_completion|>");
     const formatName = body.text?.format?.name;
     const nextEditContract = formatName === "next_edit" || formatName === "next_edit_sequence";
+    const anchors = continuationContract ? spanAnchors(body.input) : undefined;
     const sequence = count;
     const selected = variant;
     const selectedMatchRoute = matchRoute;
@@ -80,6 +101,7 @@ export function install(
       sequence,
       variant: selected,
       routeContract: requestRoute,
+      spanContract: anchors !== undefined && body.text?.format === undefined,
       containsExcludedRunbookMarker: input.includes("SYNTHETIC_EXCLUDED_MARKER_30_91E6"),
       methodPost: true,
       modelExpected: requestRoute !== "unknown" && body.model === modelForRoute(requestRoute),
@@ -108,7 +130,13 @@ export function install(
         : fixtures.noSuggestionContinuation;
     };
     const formatPayload = (payload: string | Record<string, unknown>) => {
-      if (!nextEditContract || typeof payload === "string") return payload;
+      // Fixture strings represent insertions. Echo the anchors on the simulated wire.
+      if (typeof payload === "string") {
+        if (anchors && payload !== fixtures.noSuggestionContinuation)
+          return anchors.before + payload + anchors.after;
+        return payload;
+      }
+      if (!nextEditContract) return payload;
       const edit = payload.kind === "no_edit" ? null : payload;
       return formatName === "next_edit_sequence" ? { edits: edit ? [edit] : [] } : { edit };
     };

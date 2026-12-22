@@ -5,7 +5,8 @@
       "name": "preserves literal no-completion text in html source",
       "prefix": "<p>",
       "suffix": "</p>",
-      "response": "No completion.",
+      "response": "<p>No completion.</p>",
+      "expected": "No completion.",
       "status": "edit"
     }
   ]

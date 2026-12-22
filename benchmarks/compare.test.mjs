@@ -169,7 +169,8 @@ test("injected transport sees the serialized variants and inherited credential",
           bodies.push(body);
           assert.equal(init.headers.Authorization, "Bearer " + process.env.OPENAI_API_KEY);
           seen.push({ model: body.model, promptRevision: "sha256:" + createHash("sha256").update(body.instructions).digest("hex") });
-          return Response.json({ status: "completed", output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: JSON.stringify({ edit: null }) }] }] });
+          const text = body.text.format ? JSON.stringify({ edit: null }) : "<|no_completion|>";
+          return Response.json({ status: "completed", output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text }] }] });
         }});
         assert.equal(seen.length, report.cases.length * 2);
         assert.deepEqual(seen, report.cases.flatMap(pair => pair.order.map(key => pair[key].request)));
@@ -178,6 +179,10 @@ test("injected transport sees the serialized variants and inherited credential",
           const first = pair[pair.order[0]].request;
           const second = pair[pair.order[1]].request;
           assert.deepEqual(bodies[i].input, bodies[i + 1].input);
+          if (pair.a.route === "continuation") {
+            assert.equal(pair.a.status, "abstention");
+            assert.equal(pair.b.status, "abstention");
+          }
           if (mode === "model") {
             assert.equal(pair.a.request.model, "alpha"); assert.equal(pair.b.request.model, "beta");
             assert.equal(first.promptRevision, second.promptRevision);

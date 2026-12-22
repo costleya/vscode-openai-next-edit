@@ -2,47 +2,33 @@
   "languageId": "rust",
   "cases": [
     {
+      "name": "completes a member reference in a cropped excerpt",
+      "prefix": "    let deadline = tracker.deadline();\n    if tracker.dead",
+      "suffix": " > deadline {\n        return;\n    }\n",
+      "start": 100,
+      "response": "    if tracker.deadline() > deadline {",
+      "expected": "line()"
+    },
+    {
       "name": "completes only the selected member between Rust namespace separators",
       "prefix": "fn main() {\n    let counts = std::collections::HashM",
       "suffix": "::new();\n}\n",
       "allowedPrefixes": ["ap"],
       "requests": [
         {
-          "response": "ap",
-          "status": "edit",
-          "assertPrompt": true
+          "response": "counts = std::collections::HashMap::new();",
+          "expected": "ap",
+          "status": "edit"
         },
         {
-          "response": "ultimap",
+          "response": "counts = std::collections::HashMultimap::new();",
           "status": "suppressed"
         },
         {
-          "response": "apEntry",
+          "response": "counts = std::collections::HashMapEntry::new();",
           "status": "suppressed"
         }
       ]
-    },
-    {
-      "name": "recovers an exact object-field replay in rust",
-      "prefix": "configure(Options { enabled: ",
-      "suffix": ");",
-      "response": "{ enabled: true, retries: 2 }",
-      "expected": "true, retries: 2 }",
-      "status": "edit"
-    },
-    {
-      "name": "recovers a replayed cursor-line member prefix",
-      "prefix": "values.pu",
-      "suffix": "\n",
-      "start": 100,
-      "response": "values.push(value);",
-      "expected": "sh(value);"
-    },
-    {
-      "name": "handles leading dot after process",
-      "prefix": "  process.",
-      "suffix": "}",
-      "response": ".stdout.write(value);\n"
     }
   ]
 }

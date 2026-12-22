@@ -2,6 +2,7 @@
   "texts": {
     "continuation": ", 2",
     "cachedContinuation": ", 2",
+    "rustMember": "l",
     "expressionEdit": {
       "kind": "edit",
       "anchor": ");",

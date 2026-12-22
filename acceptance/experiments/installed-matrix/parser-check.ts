@@ -85,6 +85,7 @@ import { generateNextEdit } from "../../../src/edits/index";
     assert.equal(completionRequests.length, 1);
     assert.equal(completionRequests[0].variant, noSuggestionVariant);
     assert.equal(completionRequests[0].routeContract, "continuation");
+    assert.equal(completionRequests[0].spanContract, true);
     assert.equal(completionRequests[0].modelExpected, true);
     assert.equal(transportFixtures.noSuggestionContinuation, "<|no_completion|>");
 
@@ -111,8 +112,46 @@ import { generateNextEdit } from "../../../src/edits/index";
     assert.equal(nextEditRequests.length, 1);
     assert.equal(nextEditRequests[0].variant, noSuggestionVariant);
     assert.equal(nextEditRequests[0].routeContract, "next-edit");
+    assert.equal(nextEditRequests[0].spanContract, false);
     assert.equal(nextEditRequests[0].modelExpected, true);
     process.stdout.write("noSuggestion: no_edit on continuation and next-edit routes\n");
+
+    for (const { variant, languageId, path, text, cursor, insertion, expected } of [
+      {
+        variant: "continuation",
+        languageId: "typescript",
+        path: "synthetic.ts",
+        text: "const value = Math.max(0);\n",
+        cursor: 24,
+        insertion: ", 2",
+        expected: "const value = Math.max(0, 2);\n",
+      },
+      {
+        variant: "rustMember",
+        languageId: "rust",
+        path: "synthetic.rs",
+        text: "fn read() {\r\n    let item = bin.sot();\r\n}\r\n",
+        cursor: 33,
+        insertion: "l",
+        expected: "fn read() {\r\n    let item = bin.slot();\r\n}\r\n",
+      },
+    ]) {
+      transport.select(variant);
+      const result = await requestCompletionResult(
+        {
+          languageId,
+          active: { root: 0, path, text, start: 0 },
+          cursor,
+          selection: { start: cursor, end: cursor },
+          related: [],
+          diagnostics: [],
+        },
+        provider,
+      );
+      assert.deepEqual(result, { status: "edit", edit: { offset: cursor, text: insertion } });
+      assert.equal(text.slice(0, cursor) + result.edit.text + text.slice(cursor), expected);
+      process.stdout.write(`${variant}: anchored completion\n`);
+    }
 
     transport.select("multilinePython");
     const pythonPrefix = "def double(value):\n    ";
@@ -225,27 +264,29 @@ import { generateNextEdit } from "../../../src/edits/index";
       "def double(value):\n    doubled = value * 2\n    return doubled\n",
     );
     process.stdout.write("multilinePythonEdit: edit\n");
+    const callRequest = {
+      input: JSON.stringify({
+        prefix: "",
+        before: "function double(value: number) {\n    ",
+        after: "\n}\nconst follow = old;",
+        suffix: "\n",
+      }),
+      instructions: "<|no_completion|>",
+    };
+    const expectedCallSpan =
+      "function double(value: number) {\n    calculate()\n}\nconst follow = old;";
     transport.select("callThenFollowup");
-    const followResponse = await provider.request({
-      input: "synthetic",
-      instructions: "<|no_completion|>",
-    });
+    const followResponse = await provider.request(callRequest);
     assert.equal(followResponse.status, "completed");
-    assert.equal(followResponse.text, "calculate()");
+    assert.equal(followResponse.text, expectedCallSpan);
     transport.select("callThenRewrite");
-    const callResponse = await provider.request({
-      input: "synthetic",
-      instructions: "<|no_completion|>",
-    });
+    const callResponse = await provider.request(callRequest);
     assert.equal(callResponse.status, "completed");
-    assert.equal(callResponse.text, "calculate()");
+    assert.equal(callResponse.text, expectedCallSpan);
     process.stdout.write("callThenRewrite: continuation completed\n");
     transport.select("callThenFollowupHold");
-    const heldContinuation = await provider.request({
-      input: "synthetic",
-      instructions: "<|no_completion|>",
-    });
-    assert.equal(heldContinuation.text, "calculate()");
+    const heldContinuation = await provider.request(callRequest);
+    assert.equal(heldContinuation.text, expectedCallSpan);
     const heldText = "function double(value: number) {\n    calculate()\n}\nconst follow = old;\n";
     const heldSnapshot = {
       uri: "file:///synthetic.ts",

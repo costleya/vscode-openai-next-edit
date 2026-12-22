@@ -5,7 +5,8 @@
       "name": "preserves literal no-completion text in sql source",
       "prefix": "-- ",
       "suffix": "\n",
-      "response": "No completion.",
+      "response": "-- No completion.",
+      "expected": "No completion.",
       "status": "edit"
     }
   ]

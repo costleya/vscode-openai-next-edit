@@ -25,13 +25,21 @@ repeated trigger. The first trigger's kind is passed to intent routing.
   Pass the abort signal to the provider and return an edit only for a complete,
   validated result. An absent context, intent, or result ends the request.
 - A foreground request on the `continuation` route (fill-in-the-middle) can
-  survive consecutive insertions at its cursor. A diagnostics update alone
-  keeps the request running while its editor state and context remain valid.
-  Once the response arrives, compare its insertion with all the text typed
-  since dispatch. Present the remaining suffix at the current cursor
+  survive consecutive insertions and verified same-line Backspace edits
+  at its cursor. A diagnostics update alone keeps the request running while
+  its editor state and context remain valid.
+  Once the response arrives, [verify the returned span](completion.md) against
+  the original snapshot and compare the proposed document with the latest
+  verified snapshot. Present the remaining insertion at the current cursor
   on a match, or clear the suggestion if typing consumed it. On divergence,
   request a fresh suggestion for the current document. Typing still cancels an
   in-flight `next-edit` request, even when it would have proposed an insertion.
+- VS Code can report several document changes before the corresponding
+  caret movements. For example, typing `co` can produce both changes before
+  the caret reaches the end of `c`. While the caret catches up, keep the
+  request pending at verified intermediate positions. Only show the
+  remainder once the caret reaches the final position. Moving back after
+  that point counts as navigation.
 - Invalidate pending work on other edits, close or editor switch, unrelated
   selection or focus changes, and changes to eligibility, configuration, or
   credentials. Call `dispose()` on deactivation.

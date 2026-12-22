@@ -654,7 +654,15 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
                 },
               }
             : {}),
-          input: "synthetic fixture request",
+          input:
+            route === "continuation"
+              ? JSON.stringify({
+                  prefix: "",
+                  before: "const value = Math.max(0",
+                  after: ");",
+                  suffix: "\n",
+                })
+              : "synthetic fixture request",
         }),
       });
       const body = (await response.json()) as {
@@ -691,9 +699,9 @@ const makeDocument = (uri: FixtureUri, text: string): TextDocument => ({
     await commands.get("nextEditMatrix.transport")!();
     choice = undefined;
     await commands.get("nextEditMatrix.prepare")!();
-    assert.equal(await requestTransport("continuation"), transportFixtures.texts.continuation);
+    assert.equal(await requestTransport("continuation"), "const value = Math.max(0, 2);");
     await commands.get("nextEditMatrix.transport")!();
-    assert.equal(await requestTransport("continuation"), transportFixtures.texts.continuation);
+    assert.equal(await requestTransport("continuation"), "const value = Math.max(0, 2);");
     choice = "deletion";
     await commands.get("nextEditMatrix.prepare")!();
     assert.equal(

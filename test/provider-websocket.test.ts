@@ -572,8 +572,8 @@ describe("Responses WebSocket transport", () => {
   it("sends the direct completion and next-edit route models over the production transport", async () => {
     vi.stubGlobal("WebSocket", FakeSocket);
     const provider = createModelProvider({ getApiKey: () => "key" });
-    const text = "const x = ;";
-    const cursor = "const x = ".length;
+    const text = "// Existing code\nconst x = ;\nconst y = x;";
+    const cursor = text.indexOf(";");
     const selection = { start: cursor, end: cursor };
     const context = {
       active: { root: 0, path: "test.ts", text, start: 0 },
@@ -593,13 +593,24 @@ describe("Responses WebSocket transport", () => {
       expect(socket.sent[0]).toMatchObject({ model: "gpt-6-luna", service_tier: "fast" });
       expect(socket.sent[0].text).toEqual({ verbosity: "low" });
       expect(socket.sent[0].text).not.toHaveProperty("format");
-      socket.message({ type: "response.completed", response: completed("<|no_completion|>") });
-      await completion;
+      expect(JSON.parse(String(socket.sent[0].input))).toEqual({
+        languageId: "typescript",
+        prefix: "// Existing code\n",
+        before: "const x = ",
+        after: ";",
+        suffix: "\nconst y = x;",
+      });
+      socket.message({ type: "response.completed", response: completed("const x = 1;") });
+      expect(await completion).toEqual({ status: "edit", edit: { offset: cursor, text: "1" } });
       const edit = generateNextEdit({ snapshot, context, history: [] }, provider);
       await socket.untilSent(2);
-      expect(socket.sent[1]).toMatchObject({ model: "gpt-6.1-terra", service_tier: "fast" });
-      socket.message({ type: "response.completed", response: completed('{"kind":"no_edit"}') });
-      await edit;
+      expect(socket.sent[1]).toMatchObject({
+        model: "gpt-6.1-terra",
+        service_tier: "fast",
+        text: { format: { type: "json_schema", name: "next_edit", strict: true } },
+      });
+      socket.message({ type: "response.completed", response: completed('{"edit":null}') });
+      expect(await edit).toMatchObject({ status: "no_edit" });
     } finally {
       provider.dispose();
     }

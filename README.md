@@ -21,6 +21,12 @@ sensitive file out of requests, add a matching ignore rule or exclusion.
 Suggestion generation uses a persistent OpenAI Responses API WebSocket, with HTTPS as a
 fallback if the socket cannot open.
 
+For a [fill-in-the-middle completion](docs/completion.md), the extension
+captures the text on both sides of the cursor and asks the model to return
+that span with the gap filled. It checks both ends exactly and offers only the
+new text. If you keep typing while the request runs, the preview skips
+characters you've already entered. This works the same way across languages.
+
 IntelliSense-guided fill-in-the-middle (FIM) completions are enabled by
 default. On eligible requests, the extension asks VS Code for completions
 at the cursor and sends plain candidate text and nearby active-file code to
