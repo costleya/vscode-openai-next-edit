@@ -13,7 +13,7 @@
   "revisions": {
     "vitest-daemon": {
       "url": "https://github.com/costleya/vitest-daemon.git",
-      "revision": "0b75e27632bd0a03c60ea578e7005a66b2b49287"
+      "revision": "221db20ac5be2067076b5e251042937bfe0da692"
     }
   },
   "files": [
