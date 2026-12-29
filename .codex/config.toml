@@ -3,7 +3,7 @@
 [mcp_servers.serena]
 command = "serena"
 startup_timeout_sec = 15
-args = ["start-mcp-server","--project-from-cwd","--context=codex","--agent-interface=tools","--open-web-dashboard","false"]
+args = ["start-mcp-server","--project-from-cwd","--context=codex","--agent-interface=tools","--enable-web-dashboard","false"]
 # END s-obvious-dev-plugins mcp_servers.serena
 
 # BEGIN s-obvious-dev-plugins navigation-hooks
