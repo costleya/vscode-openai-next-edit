@@ -9,7 +9,7 @@
   },
   "plugin": "s-obvious-dev-plugins",
   "version": "0.2.0",
-  "templateRevision": "71dd4fb0a4d6b8bfc64422491069067a6946406e76bc09c85aa7d1788af1b34a",
+  "templateRevision": "b03f472ed83585413d10f05fcde16eb76b0019f25e647694308df700d3cf37b7",
   "revisions": {
     "vitest-daemon": {
       "url": "https://github.com/costleya/vitest-daemon.git",
@@ -33,7 +33,7 @@
     },
     {
       "file": ".codex/config.toml",
-      "content": "\n# BEGIN s-obvious-dev-plugins mcp_servers.serena\n[mcp_servers.serena]\ncommand = \"serena\"\nstartup_timeout_sec = 15\nargs = [\"start-mcp-server\",\"--project-from-cwd\",\"--context=codex\",\"--agent-interface=tools\",\"--open-web-dashboard\",\"false\"]\n# END s-obvious-dev-plugins mcp_servers.serena\n"
+      "content": "\n# BEGIN s-obvious-dev-plugins mcp_servers.serena\n[mcp_servers.serena]\ncommand = \"serena\"\nstartup_timeout_sec = 15\nargs = [\"start-mcp-server\",\"--project-from-cwd\",\"--context=codex\",\"--agent-interface=tools\",\"--enable-web-dashboard\",\"false\"]\n# END s-obvious-dev-plugins mcp_servers.serena\n"
     },
     {
       "file": ".codex/config.toml",
